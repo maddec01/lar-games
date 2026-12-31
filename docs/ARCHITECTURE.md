@@ -125,10 +125,11 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `wine_prefix_path TEXT` (local isolated prefix path or custom local override)
    - `custom_executable_path TEXT`
    - `rom_hash TEXT`
+   - `provisional_key TEXT` (records the folder-scoped provisional ROM key so promoted ROMs match cleanly on rescan)
    - `last_verified_at REAL`
-   - `UNIQUE(game_id, build_variant, install_owner)` — allows macOS & Windows builds, and Steam-managed & Lar-managed copies, to coexist cleanly. Default selection precedence when both owners exist for a build: prefer `steam` over `lar` for macOS builds, and `lar` over `steam` for Windows builds unless overridden.
+   - Partial unique indexes: `UNIQUE(game_id, build_variant, install_owner) WHERE build_variant != 'rom'` (so macOS & Windows builds and Steam-managed & Lar-managed copies coexist cleanly with default precedence `steam` over `lar` for macOS and `lar` over `steam` for Windows) and `UNIQUE(game_id, build_variant, install_owner, install_path) WHERE build_variant = 'rom'` (so multi-copy ROM merges preserve every path and `play_sessions.installation_id` link).
 
-3. **`game_overrides` (synced portable overrides)**
+4. **`game_overrides` (synced portable overrides)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT UNIQUE NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `preferred_build TEXT`, `runner_id TEXT`, `display_policy TEXT`
@@ -136,7 +137,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `custom_save_paths_json TEXT` (logical/portable save path specs)
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`, `device_id TEXT NOT NULL`
 
-4. **`play_sessions` (append-only, synced; local tracking fields excluded from sync)**
+5. **`play_sessions` (append-only, synced; local tracking fields excluded from sync)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `installation_id TEXT REFERENCES game_installations(id) ON DELETE SET NULL` *(local-only, excluded from sync)*
@@ -144,10 +145,10 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `started_at REAL NOT NULL`, `ended_at REAL`, `sleep_excluded_seconds INTEGER NOT NULL DEFAULT 0`
    - `duration_seconds INTEGER NOT NULL DEFAULT 0`
    - `exit_code INTEGER`, `status TEXT NOT NULL` (`launching` | `running` | `completed` | `interrupted`)
-   - Local live-tracking fields *(excluded from sync, persisted BEFORE process dispatch for crash/restart reattach)*: `launch_strategy TEXT NOT NULL` (`childProcess` | `appBundle` | `steamHandoff` | `winePrefix`), `tracked_pid INTEGER`, `tracked_pid_start_time REAL`, `tracked_bundle_id TEXT`, `tracked_executable_path TEXT`, `tracked_wine_prefix TEXT`, `pinned_runtime_path TEXT`, `protected_save_roots_json TEXT`
+   - Local live-tracking fields *(excluded from sync, persisted BEFORE process dispatch for crash/restart reattach)*: `launch_strategy TEXT NOT NULL` (`child_process` | `app_bundle` | `steam_handoff` | `wine_prefix`), `tracked_pid INTEGER`, `tracked_pid_start_time REAL`, `tracked_bundle_id TEXT`, `tracked_executable_path TEXT`, `tracked_wine_prefix TEXT`, `pinned_runtime_path TEXT`, `protected_save_roots_json TEXT`
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`
 
-5. **`achievements` (synced, account-scoped, separate softcore/hardcore timestamps)**
+6. **`achievements` (synced, account-scoped, separate softcore/hardcore timestamps)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `provider TEXT NOT NULL` (`steam` | `retroachievements`)
@@ -159,7 +160,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`, `device_id TEXT NOT NULL`
    - `UNIQUE(game_id, provider, account_id, external_id)`
 
-6. **`save_snapshots` (synced metadata)**
+7. **`save_snapshots` (synced metadata)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `device_id TEXT NOT NULL`, `created_at REAL NOT NULL`
@@ -169,7 +170,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `manifest_json TEXT NOT NULL` (includes per-root `status`: `captured` | `unavailable` | `empty`), `note TEXT`
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`
 
-7. **`library_folders` & `sync_state` (machine-local)**
+8. **`library_folders` & `sync_state` (machine-local)**
    - `library_folders(id, path UNIQUE, kind, system_hint, created_at)`
    - `sync_state(provider_id PRIMARY KEY, last_cursor, last_synced_at)`
 
@@ -268,14 +269,14 @@ Global display modes:
 2. **Fullscreen + Menu Bar (`fullscreenWithMenuBar`)**: Borderless/sized window filling the display frame below the macOS menu bar (`screen.frame` minus top menu bar height, distinct from `visibleFrame` which also excludes the Dock).
 3. **Couch Fullscreen (`couchFullscreen`)**: Edge-to-edge fullscreen built for gamepads and TVs.
 
-Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approximate` until live verification in PR 3 confirms the macOS menu bar stays visible and interactive):
+Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approximate` until live verification in PR 4 confirms the macOS menu bar stays visible and interactive):
 
 | Runner | Desktop Window | Fullscreen + Menu Bar | Couch Fullscreen |
 | --- | --- | --- | --- |
 | **RetroArch** | Supported (`video_fullscreen="false"`) | Approximate (windowed-maximized below menu bar via `video_fullscreen="false"` + explicit `video_windowed_position_*`/`video_window_custom_size_*`, because upstream macOS `ui_cocoa.m` enters a native fullscreen Space whenever `video_fullscreen="true"`) | Supported (`video_fullscreen="true"`) |
 | **Dolphin** | Supported (`Fullscreen=False`) | Approximate (sized windowed frame below menu bar, because Qt's `showFullScreen()` enters a macOS Space even with `BorderlessFullscreen=True`) | Supported (`Fullscreen=True`) |
 | **PPSSPP** | Supported (windowed) | Approximate (windowed fallback; PPSSPP CLI only exposes windowed vs `--fullscreen`) | Supported (`--fullscreen`) |
-| **Windows Proton/FEX** | Supported (windowed / Wine desktop) | Approximate until live-verified in PR 3 (Wine virtual desktop / borderless sized below menu bar) | Supported (fullscreen) |
+| **Windows Proton/FEX** | Supported (windowed / Wine desktop) | Approximate until live-verified in PR 4 (Wine virtual desktop / borderless sized below menu bar) | Supported (fullscreen) |
 | **Native macOS** | Supported (app default) | Approximate (best-effort CLI/config + optional Accessibility `AXUIElement` positioning below menu bar when permission is granted; graceful fallback when ungranted) | Approximate (best-effort CLI/config or app fullscreen) |
 | **Switch (detected)** | Supported (windowed) | Approximate (windowed fallback) | Supported (`--fullscreen`) |
 

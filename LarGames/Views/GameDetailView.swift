@@ -7,150 +7,214 @@ struct GameDetailView: View {
     let libraryGame: LibraryGame
     let onBack: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var heroImage: NSImage?
     @State private var logoImage: NSImage?
     @State private var showingOverrides = false
     @State private var launchNote: String?
 
+    private var accentColor: Color {
+        LarTheme.accent(for: colorScheme)
+    }
+
     private var effectiveDisplayPolicy: DisplayPolicy {
         libraryGame.override?.displayPolicy ?? appState.globalDisplayPolicy
     }
 
+    private var heroArtworkPath: String? {
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero])
+    }
+
+    private var logoArtworkPath: String? {
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.logo])
+    }
+
+    private var artworkTaskID: String {
+        let heroTs = libraryGame.artwork[.hero]?.updatedAt.timeIntervalSince1970 ?? 0
+        let logoTs = libraryGame.artwork[.logo]?.updatedAt.timeIntervalSince1970 ?? 0
+        return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(logoArtworkPath ?? "")|\(logoTs)"
+    }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 22) {
                 heroHeader
                 actionBar
                 infoGrid
                 installationsSection
             }
             .padding(24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
                 libraryGame: libraryGame,
                 globalDisplayPolicy: appState.globalDisplayPolicy,
                 onSave: { updated, instID, customExe, customPrefix in
-                    Task {
-                        await appState.saveOverride(
-                            updated,
-                            installationID: instID,
-                            customExecutablePath: customExe,
-                            winePrefixPath: customPrefix
-                        )
-                    }
+                    await appState.saveOverride(
+                        updated,
+                        installationID: instID,
+                        customExecutablePath: customExe,
+                        winePrefixPath: customPrefix
+                    )
                 },
-                onReset: {
-                    Task {
-                        await appState.clearOverride(
-                            gameID: libraryGame.id,
-                            installationID: libraryGame.primaryInstallation?.id
-                        )
-                    }
+                onReset: { instID in
+                    await appState.clearOverride(
+                        gameID: libraryGame.id,
+                        installationID: instID
+                    )
                 }
             )
         }
-        .task(id: libraryGame.id) {
+        .onChange(of: libraryGame.id) { _, _ in
+            launchNote = nil
+        }
+        .task(id: artworkTaskID) {
             heroImage = nil
             logoImage = nil
-            if let heroPath = libraryGame.artwork[.hero]?.localCachePath {
-                heroImage = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1200)
+            if let heroPath = heroArtworkPath {
+                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1200)
+                guard !Task.isCancelled else { return }
+                heroImage = loaded
             }
-            if let logoPath = libraryGame.artwork[.logo]?.localCachePath {
-                logoImage = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 600)
+            if let logoPath = logoArtworkPath {
+                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 600)
+                guard !Task.isCancelled else { return }
+                logoImage = loaded
             }
         }
     }
 
     private var heroHeader: some View {
-        ZStack(alignment: .bottomLeading) {
-            Group {
+        let hue = DeterministicColorSeed.hue(for: libraryGame.game.syncID)
+        // Color.clear fixes the width to the container and height to 260pt BEFORE overlaying `.fill`,
+        // preventing ultra-wide Steam heroes (1920x620) from widening the ScrollView on narrower windows.
+        return Color.clear
+            .frame(height: 260)
+            .overlay {
                 if let heroImage {
                     Image(nsImage: heroImage)
                         .resizable()
+                        .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
                 } else {
-                    LinearGradient(
-                        colors: [
-                            Color(red: 0.24, green: 0.13, blue: 0.20),
-                            Color(red: 0.12, green: 0.16, blue: 0.28),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                    ZStack {
+                        LinearGradient(
+                            colors: [
+                                Color(hue: hue, saturation: 0.42, brightness: 0.30),
+                                Color(hue: (hue + 0.08).truncatingRemainder(dividingBy: 1.0), saturation: 0.34, brightness: 0.14),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        RadialGradient(
+                            colors: [accentColor.opacity(0.22), Color.clear],
+                            center: .topTrailing,
+                            startRadius: 20,
+                            endRadius: 340
+                        )
+                    }
                 }
             }
-            .frame(height: 240)
-            .clipped()
-            .overlay(
+            .overlay {
                 LinearGradient(
-                    colors: [.clear, .black.opacity(0.75)],
+                    stops: [
+                        .init(color: .black.opacity(0.28), location: 0.0),
+                        .init(color: .black.opacity(0.18), location: 0.35),
+                        .init(color: .black.opacity(0.80), location: 1.0),
+                    ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Button {
-                        onBack()
-                    } label: {
-                        Label("Library", systemImage: "chevron.left")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.white)
-                    Spacer()
-                }
-                .padding(.bottom, 8)
-
-                Spacer()
-
-                if let logoImage {
-                    Image(nsImage: logoImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: 320, maxHeight: 72, alignment: .leading)
-                } else {
-                    Text(libraryGame.game.title)
-                        .font(.system(size: 30, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-
-                HStack(spacing: 10) {
-                    Label(libraryGame.game.platformSystem.displayName, systemImage: libraryGame.game.platformSystem.sfSymbolName)
-                    if let primary = libraryGame.primaryInstallation {
-                        Text("·")
-                        Text(buildLabel(primary))
-                    }
-                    if libraryGame.hasUpdateAvailable {
-                        Text("·")
-                        Label("Update Available", systemImage: "arrow.down.circle.fill")
-                            .foregroundStyle(.orange)
-                    }
-                }
-                .font(.callout)
-                .foregroundStyle(.white.opacity(0.85))
             }
-            .padding(20)
-        }
-        .frame(height: 240)
+            .overlay(alignment: .topLeading) {
+                Button {
+                    onBack()
+                } label: {
+                    Label("Library", systemImage: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(.black.opacity(0.45))
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
+                        )
+                }
+                .buttonStyle(.plain)
+                .padding(18)
+            }
+            .overlay(alignment: .bottomLeading) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let logoImage {
+                        Image(nsImage: logoImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 320, maxHeight: 74, alignment: .leading)
+                            .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
+                    } else {
+                        Text(libraryGame.game.title)
+                            .font(.system(size: 32, weight: .bold))
+                            .foregroundStyle(.white)
+                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                            .lineLimit(2)
+                    }
+
+                    HStack(spacing: 10) {
+                        Label(libraryGame.game.platformSystem.displayName, systemImage: libraryGame.game.platformSystem.sfSymbolName)
+                        if let primary = libraryGame.primaryInstallation {
+                            Text("·")
+                            Text(buildLabel(primary))
+                        } else {
+                            Text("·")
+                            Text("Not Installed")
+                        }
+                        if libraryGame.hasUpdateAvailable {
+                            Text("·")
+                            Label("Update Available", systemImage: "arrow.down.circle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                }
+                .padding(22)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+            }
     }
 
     private var actionBar: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 Button {
-                    launchNote = "Execution engine connects in PR 4 — target resolved: \(libraryGame.primaryInstallation?.executablePath ?? libraryGame.primaryInstallation?.installPath ?? "Not installed")"
+                    if let primary = libraryGame.primaryInstallation {
+                        let target = primary.customExecutablePath ?? primary.executablePath ?? primary.installPath
+                        launchNote = "Game launching is coming soon. Resolved target: \(target)"
+                    } else {
+                        launchNote = "Remote installation is coming soon."
+                    }
                 } label: {
                     Label(libraryGame.isInstalled ? "Play" : "Install", systemImage: libraryGame.isInstalled ? "play.fill" : "arrow.down.circle")
                         .font(.headline)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(LarTheme.brandFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(.white.opacity(0.18), lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
+                .buttonStyle(.plain)
 
                 Button {
                     Task { await appState.toggleFavorite(gameID: libraryGame.id) }
@@ -175,19 +239,33 @@ struct GameDetailView: View {
             }
 
             if let launchNote {
-                Text(launchNote)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(.secondary)
+                    Text(launchNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
             }
         }
     }
 
     private var infoGrid: some View {
-        HStack(spacing: 16) {
-            statCard(title: "Playtime", value: AppState.formatPlaytime(seconds: libraryGame.combinedPlaytimeSeconds), icon: "clock")
+        HStack(spacing: 14) {
+            statCard(
+                title: "Playtime",
+                value: AppState.formatPlaytime(seconds: libraryGame.combinedPlaytimeSeconds),
+                icon: "clock",
+                subtitle: libraryGame.lastPlayedAt.map { "Last played \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "No recorded sessions"
+            )
             statCard(
                 title: "Display Mode",
                 value: effectiveDisplayPolicy.title,
@@ -196,9 +274,9 @@ struct GameDetailView: View {
             )
             statCard(
                 title: "Save Vault",
-                value: "Ready",
+                value: "Not Configured",
                 icon: "externaldrive.badge.checkmark",
-                subtitle: "Snapshots wired in PR 5"
+                subtitle: "Automatic snapshots coming soon"
             )
         }
     }
@@ -210,15 +288,24 @@ struct GameDetailView: View {
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.headline)
+                .lineLimit(1)
             if let subtitle {
                 Text(subtitle)
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.04)))
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        }
     }
 
     private var installationsSection: some View {
@@ -230,12 +317,28 @@ struct GameDetailView: View {
                 Text("Not currently installed on this Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.55))
+                    )
             } else {
                 ForEach(libraryGame.installations) { inst in
-                    HStack {
+                    HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(buildLabel(inst))
-                                .font(.subheadline.weight(.semibold))
+                            HStack(spacing: 8) {
+                                Text(buildLabel(inst))
+                                    .font(.subheadline.weight(.semibold))
+                                if inst.id == libraryGame.primaryInstallation?.id && libraryGame.installations.count > 1 {
+                                    Text("Primary")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(accentColor)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)))
+                                }
+                            }
                             Text(inst.installPath)
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
@@ -244,13 +347,23 @@ struct GameDetailView: View {
                         }
                         Spacer()
                         Button("Reveal in Finder") {
-                            NSWorkspace.shared.selectFile(inst.executablePath ?? inst.installPath, inFileViewerRootedAtPath: "")
+                            NSWorkspace.shared.selectFile(
+                                inst.customExecutablePath ?? inst.executablePath ?? inst.installPath,
+                                inFileViewerRootedAtPath: ""
+                            )
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
                     .padding(12)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.035)))
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    }
                 }
             }
         }

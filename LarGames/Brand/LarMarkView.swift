@@ -66,6 +66,23 @@ struct LarMarkView: View {
     }
 }
 
+/// Adaptive Lar brand theme helpers preserving the exact Lar cobalt hue (OKLCH 264°).
+enum LarTheme {
+    /// Exact Lar family accent (#355292) for the mark block, solid buttons, and Light mode highlights.
+    static let brandFill = Color(
+        red: LarBrandGeometry.accentSRGB.r,
+        green: LarBrandGeometry.accentSRGB.g,
+        blue: LarBrandGeometry.accentSRGB.b
+    )
+
+    /// High-contrast interactive tint on the same cobalt hue (darker in Light mode, luminous in Dark mode).
+    static func accent(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark
+            ? Color(red: 0x6F / 255.0, green: 0x93 / 255.0, blue: 0xE8 / 255.0)
+            : brandFill
+    }
+}
+
 /// Lockup: [mark]ar Games, flush with cap height per `lar-brand/brand/SPEC.md`.
 struct LarLockupView: View {
     var fontSize: CGFloat = 18

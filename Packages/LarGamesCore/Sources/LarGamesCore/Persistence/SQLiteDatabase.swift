@@ -42,6 +42,11 @@ public struct SQLiteRow: Sendable {
     public func bool(_ column: String) -> Bool {
         (int64(column) ?? 0) != 0
     }
+
+    public func data(_ column: String) -> Data? {
+        guard case let .blob(d) = values[column] else { return nil }
+        return d
+    }
 }
 
 public enum SQLiteError: Error, LocalizedError, Sendable {
@@ -49,6 +54,7 @@ public enum SQLiteError: Error, LocalizedError, Sendable {
     case prepareFailed(String)
     case stepFailed(String)
     case migrationFailed(String)
+    case transactionClosed
 
     public var errorDescription: String? {
         switch self {
@@ -56,6 +62,7 @@ public enum SQLiteError: Error, LocalizedError, Sendable {
         case let .prepareFailed(msg): return "SQLite prepare failed: \(msg)"
         case let .stepFailed(msg): return "SQLite execution failed: \(msg)"
         case let .migrationFailed(msg): return "SQLite migration failed: \(msg)"
+        case .transactionClosed: return "SQLite transaction connection used outside its active transaction scope"
         }
     }
 }
@@ -63,7 +70,7 @@ public enum SQLiteError: Error, LocalizedError, Sendable {
 private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 /// Thread-safe actor over Apple's system libsqlite3 with WAL mode, foreign keys,
-/// single-transaction boundaries, and forward-only schema migrations.
+/// scoped single-transaction boundaries, and locked forward-only schema migrations.
 public actor SQLiteDatabase {
     private nonisolated(unsafe) var db: OpaquePointer?
     public let path: String
@@ -85,9 +92,10 @@ public actor SQLiteDatabase {
         }
         self.db = opened
 
+        // Configure busy_timeout FIRST so WAL setup and initial migrations wait on locks instead of failing immediately.
+        try Self.execUnchecked(opened, sql: "PRAGMA busy_timeout = 5000;")
         try Self.execUnchecked(opened, sql: "PRAGMA journal_mode = WAL;")
         try Self.execUnchecked(opened, sql: "PRAGMA foreign_keys = ON;")
-        try Self.execUnchecked(opened, sql: "PRAGMA busy_timeout = 5000;")
         try Self.runMigrations(on: opened)
     }
 
@@ -109,59 +117,34 @@ public actor SQLiteDatabase {
 
     public func query(_ sql: String, parameters: [SQLiteValue] = []) throws -> [SQLiteRow] {
         guard let db else { throw SQLiteError.stepFailed("Database closed") }
-        let stmt = try Self.prepare(db, sql: sql, parameters: parameters)
-        defer { sqlite3_finalize(stmt) }
-
-        var rows: [SQLiteRow] = []
-        let columnCount = sqlite3_column_count(stmt)
-        while true {
-            let rc = sqlite3_step(stmt)
-            if rc == SQLITE_ROW {
-                var dict: [String: SQLiteValue] = [:]
-                dict.reserveCapacity(Int(columnCount))
-                for idx in 0..<columnCount {
-                    guard let namePtr = sqlite3_column_name(stmt, idx) else { continue }
-                    let name = String(cString: namePtr)
-                    switch sqlite3_column_type(stmt, idx) {
-                    case SQLITE_NULL:
-                        dict[name] = .null
-                    case SQLITE_INTEGER:
-                        dict[name] = .integer(sqlite3_column_int64(stmt, idx))
-                    case SQLITE_FLOAT:
-                        dict[name] = .real(sqlite3_column_double(stmt, idx))
-                    case SQLITE_TEXT:
-                        if let ptr = sqlite3_column_text(stmt, idx) {
-                            dict[name] = .text(String(cString: ptr))
-                        } else {
-                            dict[name] = .text("")
-                        }
-                    case SQLITE_BLOB:
-                        let length = Int(sqlite3_column_bytes(stmt, idx))
-                        if let ptr = sqlite3_column_blob(stmt, idx), length > 0 {
-                            dict[name] = .blob(Data(bytes: ptr, count: length))
-                        } else {
-                            dict[name] = .blob(Data())
-                        }
-                    default:
-                        dict[name] = .null
-                    }
-                }
-                rows.append(SQLiteRow(values: dict))
-            } else if rc == SQLITE_DONE {
-                break
-            } else {
-                throw SQLiteError.stepFailed(String(cString: sqlite3_errmsg(db)))
-            }
-        }
-        return rows
+        return try Self.queryUnchecked(db, sql: sql, parameters: parameters)
     }
 
-    /// Runs a synchronous SQLite batch inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
-    public func inTransaction<T: Sendable>(_ body: @Sendable (TransactionConnection) throws -> T) throws -> T {
+    /// Runs a synchronous SQLite write batch inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+    /// `TransactionConnection` is non-Sendable and invalidated on return so it cannot outlive the transaction.
+    public func inTransaction<T: Sendable>(_ body: (TransactionConnection) throws -> T) throws -> T {
         guard let db else { throw SQLiteError.stepFailed("Database closed") }
         try Self.execUnchecked(db, sql: "BEGIN IMMEDIATE;")
+        let tx = TransactionConnection(db: db)
+        defer { tx.invalidate() }
         do {
-            let tx = TransactionConnection(db: db)
+            let result = try body(tx)
+            try Self.execUnchecked(db, sql: "COMMIT;")
+            return result
+        } catch {
+            _ = try? Self.execUnchecked(db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    /// Runs a synchronous multi-query read inside a single `BEGIN DEFERRED ... COMMIT` snapshot transaction
+    /// so related tables are read consistently without actor-hop interleaving.
+    public func inReadTransaction<T: Sendable>(_ body: (TransactionConnection) throws -> T) throws -> T {
+        guard let db else { throw SQLiteError.stepFailed("Database closed") }
+        try Self.execUnchecked(db, sql: "BEGIN DEFERRED;")
+        let tx = TransactionConnection(db: db)
+        defer { tx.invalidate() }
+        do {
             let result = try body(tx)
             try Self.execUnchecked(db, sql: "COMMIT;")
             return result
@@ -208,8 +191,14 @@ public actor SQLiteDatabase {
             case let .text(value):
                 bindRC = sqlite3_bind_text(prepared, bindIndex, value, -1, sqliteTransient)
             case let .blob(data):
-                bindRC = data.withUnsafeBytes { raw in
-                    sqlite3_bind_blob(prepared, bindIndex, raw.baseAddress, Int32(data.count), sqliteTransient)
+                if data.isEmpty {
+                    // Pass a non-null pointer with length 0 so SQLite stores an empty BLOB rather than NULL.
+                    var emptyByte: UInt8 = 0
+                    bindRC = sqlite3_bind_blob(prepared, bindIndex, &emptyByte, 0, sqliteTransient)
+                } else {
+                    bindRC = data.withUnsafeBytes { raw in
+                        sqlite3_bind_blob(prepared, bindIndex, raw.baseAddress, Int32(data.count), sqliteTransient)
+                    }
                 }
             }
             if bindRC != SQLITE_OK {
@@ -221,35 +210,40 @@ public actor SQLiteDatabase {
     }
 
     private static func runMigrations(on db: OpaquePointer) throws {
-        try execUnchecked(db, sql: """
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at REAL NOT NULL
-            );
-        """)
+        // Acquire the write lock BEFORE inspecting schema_migrations so concurrent first opens never race.
+        try execUnchecked(db, sql: "BEGIN IMMEDIATE;")
+        do {
+            try execUnchecked(db, sql: """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at REAL NOT NULL
+                );
+            """)
 
-        let appliedVersions = try queryUnchecked(db, sql: "SELECT version FROM schema_migrations;")
-            .compactMap { $0.int("version") }
-        let appliedSet = Set(appliedVersions)
+            let appliedVersions = try queryUnchecked(db, sql: "SELECT version FROM schema_migrations;")
+                .compactMap { $0.int("version") }
+            let appliedSet = Set(appliedVersions)
 
-        for migration in SchemaMigrations.all where !appliedSet.contains(migration.version) {
-            try execUnchecked(db, sql: "BEGIN IMMEDIATE;")
-            do {
-                try execUnchecked(db, sql: migration.sql)
-                let stmt = try prepare(
-                    db,
-                    sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);",
-                    parameters: [.integer(Int64(migration.version)), .real(Date().timeIntervalSince1970)]
-                )
-                defer { sqlite3_finalize(stmt) }
-                guard sqlite3_step(stmt) == SQLITE_DONE else {
-                    throw SQLiteError.migrationFailed(String(cString: sqlite3_errmsg(db)))
+            for migration in SchemaMigrations.all where !appliedSet.contains(migration.version) {
+                do {
+                    try execUnchecked(db, sql: migration.sql)
+                    let stmt = try prepare(
+                        db,
+                        sql: "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?);",
+                        parameters: [.integer(Int64(migration.version)), .real(Date().timeIntervalSince1970)]
+                    )
+                    defer { sqlite3_finalize(stmt) }
+                    guard sqlite3_step(stmt) == SQLITE_DONE else {
+                        throw SQLiteError.migrationFailed(String(cString: sqlite3_errmsg(db)))
+                    }
+                } catch {
+                    throw SQLiteError.migrationFailed("v\(migration.version): \(error.localizedDescription)")
                 }
-                try execUnchecked(db, sql: "COMMIT;")
-            } catch {
-                _ = try? execUnchecked(db, sql: "ROLLBACK;")
-                throw SQLiteError.migrationFailed("v\(migration.version): \(error.localizedDescription)")
             }
+            try execUnchecked(db, sql: "COMMIT;")
+        } catch {
+            _ = try? execUnchecked(db, sql: "ROLLBACK;")
+            throw error
         }
     }
 
@@ -262,6 +256,7 @@ public actor SQLiteDatabase {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
                 var dict: [String: SQLiteValue] = [:]
+                dict.reserveCapacity(Int(columnCount))
                 for idx in 0..<columnCount {
                     guard let namePtr = sqlite3_column_name(stmt, idx) else { continue }
                     let name = String(cString: namePtr)
@@ -273,8 +268,11 @@ public actor SQLiteDatabase {
                         dict[name] = .text(sqlite3_column_text(stmt, idx).map { String(cString: $0) } ?? "")
                     case SQLITE_BLOB:
                         let len = Int(sqlite3_column_bytes(stmt, idx))
-                        let data = sqlite3_column_blob(stmt, idx).map { Data(bytes: $0, count: len) } ?? Data()
-                        dict[name] = .blob(data)
+                        if let ptr = sqlite3_column_blob(stmt, idx), len > 0 {
+                            dict[name] = .blob(Data(bytes: ptr, count: len))
+                        } else {
+                            dict[name] = .blob(Data())
+                        }
                     default: dict[name] = .null
                     }
                 }
@@ -289,10 +287,21 @@ public actor SQLiteDatabase {
     }
 }
 
-public struct TransactionConnection: @unchecked Sendable {
-    fileprivate let db: OpaquePointer
+/// Scoped, non-Sendable handle valid strictly inside `inTransaction` / `inReadTransaction`.
+public final class TransactionConnection {
+    private let db: OpaquePointer
+    private var isActive: Bool = true
+
+    fileprivate init(db: OpaquePointer) {
+        self.db = db
+    }
+
+    fileprivate func invalidate() {
+        isActive = false
+    }
 
     public func execute(_ sql: String, parameters: [SQLiteValue] = []) throws {
+        guard isActive else { throw SQLiteError.transactionClosed }
         let stmt = try SQLiteDatabase.prepare(db, sql: sql, parameters: parameters)
         defer { sqlite3_finalize(stmt) }
         let rc = sqlite3_step(stmt)
@@ -302,7 +311,8 @@ public struct TransactionConnection: @unchecked Sendable {
     }
 
     public func query(_ sql: String, parameters: [SQLiteValue] = []) throws -> [SQLiteRow] {
-        try SQLiteDatabase.queryUnchecked(db, sql: sql, parameters: parameters)
+        guard isActive else { throw SQLiteError.transactionClosed }
+        return try SQLiteDatabase.queryUnchecked(db, sql: sql, parameters: parameters)
     }
 }
 
@@ -358,9 +368,19 @@ private enum SchemaMigrations {
                 wine_prefix_path TEXT,
                 custom_executable_path TEXT,
                 rom_hash TEXT,
-                last_verified_at REAL,
-                UNIQUE(game_id, build_variant, install_owner)
+                provisional_key TEXT,
+                last_verified_at REAL
             );
+
+            CREATE UNIQUE INDEX idx_installations_non_rom_unique
+                ON game_installations(game_id, build_variant, install_owner)
+                WHERE build_variant != 'rom';
+            CREATE UNIQUE INDEX idx_installations_rom_unique
+                ON game_installations(game_id, build_variant, install_owner, install_path)
+                WHERE build_variant = 'rom';
+            CREATE INDEX idx_installations_rom_path
+                ON game_installations(install_path)
+                WHERE build_variant = 'rom';
 
             CREATE TABLE game_overrides (
                 id TEXT PRIMARY KEY,

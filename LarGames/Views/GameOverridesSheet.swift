@@ -2,11 +2,13 @@ import LarGamesCore
 import SwiftUI
 
 /// Unobtrusive power-user override sheet tucked cleanly behind Game Detail.
+/// Preserves argument boundaries (one argument per line), dynamically targets the installation
+/// matching the active build selection, and commits override + local paths atomically.
 struct GameOverridesSheet: View {
     let libraryGame: LibraryGame
     let globalDisplayPolicy: DisplayPolicy
-    let onSave: (GameOverride, String?, String?, String?) -> Void
-    let onReset: () -> Void
+    let onSave: (GameOverride, String?, String?, String?) async -> String?
+    let onReset: (String?) async -> String?
 
     @Environment(\.dismiss) private var dismiss
 
@@ -20,12 +22,14 @@ struct GameOverridesSheet: View {
     @State private var customSavePathsText: String
     @State private var customExecutablePath: String
     @State private var winePrefixPath: String
+    @State private var isSaving = false
+    @State private var saveError: String?
 
     init(
         libraryGame: LibraryGame,
         globalDisplayPolicy: DisplayPolicy,
-        onSave: @escaping (GameOverride, String?, String?, String?) -> Void,
-        onReset: @escaping () -> Void
+        onSave: @escaping (GameOverride, String?, String?, String?) async -> String?,
+        onReset: @escaping (String?) async -> String?
     ) {
         self.libraryGame = libraryGame
         self.globalDisplayPolicy = globalDisplayPolicy
@@ -33,14 +37,16 @@ struct GameOverridesSheet: View {
         self.onReset = onReset
 
         let ov = libraryGame.override
-        let primary = libraryGame.primaryInstallation
+        let initialBuild = ov?.preferredBuild ?? libraryGame.game.preferredBuild
+        let targetInst = libraryGame.installation(for: initialBuild)
 
-        _preferredBuild = State(initialValue: ov?.preferredBuild ?? libraryGame.game.preferredBuild)
+        _preferredBuild = State(initialValue: initialBuild)
         _useCustomRunner = State(initialValue: ov?.runnerID != nil)
         _runnerID = State(initialValue: ov?.runnerID ?? .nativeMacOS)
         _useCustomDisplayPolicy = State(initialValue: ov?.displayPolicy != nil)
         _displayPolicy = State(initialValue: ov?.displayPolicy ?? globalDisplayPolicy)
-        _launchArgsText = State(initialValue: (ov?.launchArgs ?? []).joined(separator: " "))
+        // One argument per line so paths and flags containing spaces are preserved verbatim.
+        _launchArgsText = State(initialValue: (ov?.launchArgs ?? []).joined(separator: "\n"))
         _envVarsText = State(
             initialValue: (ov?.envVars ?? [:])
                 .sorted { $0.key < $1.key }
@@ -48,8 +54,12 @@ struct GameOverridesSheet: View {
                 .joined(separator: "\n")
         )
         _customSavePathsText = State(initialValue: (ov?.customSavePaths ?? []).joined(separator: "\n"))
-        _customExecutablePath = State(initialValue: primary?.customExecutablePath ?? "")
-        _winePrefixPath = State(initialValue: primary?.winePrefixPath ?? "")
+        _customExecutablePath = State(initialValue: targetInst?.customExecutablePath ?? "")
+        _winePrefixPath = State(initialValue: targetInst?.winePrefixPath ?? "")
+    }
+
+    private var targetInstallation: GameInstallation? {
+        libraryGame.installation(for: preferredBuild)
     }
 
     var body: some View {
@@ -61,17 +71,33 @@ struct GameOverridesSheet: View {
                     Text(libraryGame.game.title)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 Spacer()
                 Button("Reset to Defaults") {
-                    onReset()
-                    dismiss()
+                    Task { await performReset() }
                 }
+                .disabled(isSaving)
                 .controlSize(.small)
             }
             .padding(16)
 
             Divider()
+
+            if let saveError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(saveError)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.12))
+                Divider()
+            }
 
             Form {
                 Section("Build & Runner") {
@@ -80,6 +106,11 @@ struct GameOverridesSheet: View {
                             ForEach(PreferredBuild.allCases) { build in
                                 Text(build.title).tag(build)
                             }
+                        }
+                        .onChange(of: preferredBuild) { _, newBuild in
+                            let inst = libraryGame.installation(for: newBuild)
+                            customExecutablePath = inst?.customExecutablePath ?? ""
+                            winePrefixPath = inst?.winePrefixPath ?? ""
                         }
                     }
 
@@ -105,17 +136,29 @@ struct GameOverridesSheet: View {
                 }
 
                 Section("Launch Arguments & Environment") {
-                    TextField("Arguments (space-separated)", text: $launchArgsText)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Launch Arguments (one argument per line; spaces inside a line are preserved)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $launchArgsText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(height: 54)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                            )
+                    }
+
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Allowlisted Environment Variables (KEY=VALUE per line)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $envVarsText)
                             .font(.system(.caption, design: .monospaced))
-                            .frame(height: 68)
+                            .frame(height: 62)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                     }
                 }
@@ -127,18 +170,18 @@ struct GameOverridesSheet: View {
                             .foregroundStyle(.secondary)
                         TextEditor(text: $customSavePathsText)
                             .font(.system(.caption, design: .monospaced))
-                            .frame(height: 56)
+                            .frame(height: 54)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                     }
                 }
 
-                if libraryGame.primaryInstallation != nil {
-                    Section("Local Paths (This Mac Only)") {
+                if let target = targetInstallation {
+                    Section("Local Paths (This Mac Only — \(target.buildVariant.rawValue.uppercased()))") {
                         TextField("Custom Executable Path", text: $customExecutablePath)
-                        if libraryGame.primaryInstallation?.buildVariant == .windows {
+                        if target.buildVariant == .windows {
                             TextField("Custom Wine Prefix Path", text: $winePrefixPath)
                         }
                     }
@@ -149,51 +192,86 @@ struct GameOverridesSheet: View {
             Divider()
 
             HStack {
+                if isSaving {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }
+                    .disabled(isSaving)
                     .keyboardShortcut(.cancelAction)
                 Button("Save Options") {
-                    let args = launchArgsText
-                        .split(whereSeparator: \.isWhitespace)
-                        .map(String.init)
-                    var env: [String: String] = [:]
-                    for line in envVarsText.split(whereSeparator: \.isNewline) {
-                        let trimmed = line.trimmingCharacters(in: .whitespaces)
-                        guard let eq = trimmed.firstIndex(of: "=") else { continue }
-                        let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
-                        let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                        if !key.isEmpty { env[key] = val }
-                    }
-                    let savePaths = customSavePathsText
-                        .split(whereSeparator: \.isNewline)
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty }
-
-                    let existing = libraryGame.override
-                    let updated = GameOverride(
-                        id: existing?.id ?? UUID().uuidString.lowercased(),
-                        syncID: existing?.syncID ?? UUID().uuidString.lowercased(),
-                        gameID: libraryGame.game.id,
-                        preferredBuild: preferredBuild == .auto ? nil : preferredBuild,
-                        runnerID: useCustomRunner ? runnerID : nil,
-                        displayPolicy: useCustomDisplayPolicy ? displayPolicy : nil,
-                        launchArgs: args,
-                        envVars: env,
-                        customSavePaths: savePaths
-                    )
-                    onSave(
-                        updated,
-                        libraryGame.primaryInstallation?.id,
-                        customExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines),
-                        winePrefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-                    dismiss()
+                    Task { await performSave() }
                 }
+                .disabled(isSaving)
                 .keyboardShortcut(.defaultAction)
                 .buttonStyle(.borderedProminent)
             }
             .padding(16)
         }
-        .frame(width: 540, height: 610)
+        .frame(width: 550, height: 640)
+    }
+
+    private func performSave() async {
+        isSaving = true
+        saveError = nil
+        defer { isSaving = false }
+
+        let args = launchArgsText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        var env: [String: String] = [:]
+        for line in envVarsText.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
+            let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { env[key] = val }
+        }
+
+        let savePaths = customSavePathsText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+
+        let existing = libraryGame.override
+        let updated = GameOverride(
+            id: existing?.id ?? UUID().uuidString.lowercased(),
+            syncID: existing?.syncID ?? UUID().uuidString.lowercased(),
+            gameID: libraryGame.game.id,
+            preferredBuild: preferredBuild == .auto ? nil : preferredBuild,
+            runnerID: useCustomRunner ? runnerID : nil,
+            displayPolicy: useCustomDisplayPolicy ? displayPolicy : nil,
+            launchArgs: args,
+            envVars: env,
+            customSavePaths: savePaths
+        )
+
+        let error = await onSave(
+            updated,
+            targetInstallation?.id,
+            customExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines),
+            winePrefixPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+        if let error {
+            saveError = error
+        } else {
+            dismiss()
+        }
+    }
+
+    private func performReset() async {
+        isSaving = true
+        saveError = nil
+        defer { isSaving = false }
+
+        let error = await onReset(targetInstallation?.id)
+        if let error {
+            saveError = error
+        } else {
+            dismiss()
+        }
     }
 }

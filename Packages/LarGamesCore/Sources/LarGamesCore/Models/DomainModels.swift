@@ -231,6 +231,7 @@ public struct GameInstallation: Codable, Sendable, Equatable, Identifiable {
     public var winePrefixPath: String?
     public var customExecutablePath: String?
     public var romHash: String?
+    public var provisionalKey: String?
     public var lastVerifiedAt: Date?
 
     public init(
@@ -245,6 +246,7 @@ public struct GameInstallation: Codable, Sendable, Equatable, Identifiable {
         winePrefixPath: String? = nil,
         customExecutablePath: String? = nil,
         romHash: String? = nil,
+        provisionalKey: String? = nil,
         lastVerifiedAt: Date? = Date()
     ) {
         self.id = id
@@ -258,6 +260,7 @@ public struct GameInstallation: Codable, Sendable, Equatable, Identifiable {
         self.winePrefixPath = winePrefixPath
         self.customExecutablePath = customExecutablePath
         self.romHash = romHash
+        self.provisionalKey = provisionalKey
         self.lastVerifiedAt = lastVerifiedAt
     }
 }
@@ -458,15 +461,23 @@ public struct LibraryFolder: Codable, Sendable, Equatable, Identifiable {
     public var systemHint: PlatformSystem?
     public var createdAt: Date
 
+    /// Deterministic folder identity derived from kind + canonical path so removing and re-adding
+    /// the same folder preserves identical provisional ROM keys without duplicating library rows.
+    public static func deterministicID(kind: LibraryFolderKind, path: String) -> String {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        return SyncIDGenerator.uuidV5(for: "folder:\(kind.rawValue):\(normalized)")
+    }
+
     public init(
-        id: String = UUID().uuidString.lowercased(),
+        id: String? = nil,
         path: String,
         kind: LibraryFolderKind,
         systemHint: PlatformSystem? = nil,
         createdAt: Date = Date()
     ) {
-        self.id = id
-        self.path = path
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        self.id = id ?? Self.deterministicID(kind: kind, path: normalized)
+        self.path = normalized
         self.kind = kind
         self.systemHint = systemHint
         self.createdAt = createdAt
@@ -511,9 +522,9 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
         override?.preferredBuild ?? game.preferredBuild
     }
 
-    /// Selects the primary installation respecting user build preference and dual-owner precedence
+    /// Selects the primary installation for a given build preference respecting dual-owner precedence
     /// (`steam` over `lar` for macOS builds; `lar` over `steam` for Windows builds).
-    public var primaryInstallation: GameInstallation? {
+    public func installation(for preference: PreferredBuild) -> GameInstallation? {
         guard !installations.isEmpty else { return nil }
 
         func pickBest(for variant: BuildVariant) -> GameInstallation? {
@@ -533,7 +544,7 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
             }
         }
 
-        switch effectivePreferredBuild {
+        switch preference {
         case .macOS:
             return pickBest(for: .macOS) ?? pickBest(for: .windows) ?? pickBest(for: .rom)
         case .windows:
@@ -541,6 +552,10 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
         case .auto:
             return pickBest(for: .macOS) ?? pickBest(for: .windows) ?? pickBest(for: .rom)
         }
+    }
+
+    public var primaryInstallation: GameInstallation? {
+        installation(for: effectivePreferredBuild)
     }
 
     public var combinedPlaytimeSeconds: Int {

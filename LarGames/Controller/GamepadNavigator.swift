@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import GameController
 import Observation
@@ -15,7 +16,9 @@ enum GamepadCommand: Sendable {
 }
 
 /// Event-driven Apple GameController listener supporting DualSense, Xbox, and Nintendo controllers.
-/// Uses zero polling timers — subscribes strictly to connection notifications and input callbacks.
+/// Uses zero polling timers — subscribes strictly to connection notifications and input callbacks,
+/// filters analog deadzone before hopping to `@MainActor`, and ignores input while modal sheets
+/// or Settings windows are active.
 @MainActor
 @Observable
 final class GamepadNavigator {
@@ -56,14 +59,18 @@ final class GamepadNavigator {
         }
         observers.removeAll()
         for controller in GCController.controllers() {
-            controller.extendedGamepad?.dpad.valueChangedHandler = nil
-            controller.extendedGamepad?.leftThumbstick.valueChangedHandler = nil
-            controller.extendedGamepad?.buttonA.pressedChangedHandler = nil
-            controller.extendedGamepad?.buttonB.pressedChangedHandler = nil
-            controller.extendedGamepad?.leftShoulder.pressedChangedHandler = nil
-            controller.extendedGamepad?.rightShoulder.pressedChangedHandler = nil
-            controller.extendedGamepad?.buttonMenu.pressedChangedHandler = nil
-            controller.extendedGamepad?.buttonHome?.pressedChangedHandler = nil
+            guard let pad = controller.extendedGamepad else { continue }
+            pad.dpad.up.pressedChangedHandler = nil
+            pad.dpad.down.pressedChangedHandler = nil
+            pad.dpad.left.pressedChangedHandler = nil
+            pad.dpad.right.pressedChangedHandler = nil
+            pad.leftThumbstick.valueChangedHandler = nil
+            pad.buttonA.pressedChangedHandler = nil
+            pad.buttonB.pressedChangedHandler = nil
+            pad.leftShoulder.pressedChangedHandler = nil
+            pad.rightShoulder.pressedChangedHandler = nil
+            pad.buttonMenu.pressedChangedHandler = nil
+            pad.buttonHome?.pressedChangedHandler = nil
         }
     }
 
@@ -78,33 +85,39 @@ final class GamepadNavigator {
     private func bind(_ controller: GCController) {
         guard let pad = controller.extendedGamepad else { return }
 
-        pad.dpad.valueChangedHandler = { [weak self] _, x, y in
-            Task { @MainActor in
-                if x < -0.5 { self?.emit(.moveLeft) }
-                else if x > 0.5 { self?.emit(.moveRight) }
-                else if y > 0.5 { self?.emit(.moveUp) }
-                else if y < -0.5 { self?.emit(.moveDown) }
-            }
+        // Use individual pressedChangedHandlers so diagonal releases never emit duplicate moves.
+        pad.dpad.left.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.moveLeft) }
+        }
+        pad.dpad.right.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.moveRight) }
+        }
+        pad.dpad.up.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.moveUp) }
+        }
+        pad.dpad.down.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.moveDown) }
         }
 
+        // Filter thumbstick deadzone BEFORE scheduling any MainActor task to avoid idle drift churn.
         pad.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in
+            guard abs(x) > 0.7 || abs(y) > 0.7 else { return }
+            let command: GamepadCommand
+            if abs(x) >= abs(y) {
+                command = x < 0 ? .moveLeft : .moveRight
+            } else {
+                command = y > 0 ? .moveUp : .moveDown
+            }
             Task { @MainActor in
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
                 guard now - self.lastStickEventTime >= self.stickDebounceInterval else { return }
-                if x < -0.7 {
-                    self.lastStickEventTime = now
-                    self.emit(.moveLeft)
-                } else if x > 0.7 {
-                    self.lastStickEventTime = now
-                    self.emit(.moveRight)
-                } else if y > 0.7 {
-                    self.lastStickEventTime = now
-                    self.emit(.moveUp)
-                } else if y < -0.7 {
-                    self.lastStickEventTime = now
-                    self.emit(.moveDown)
-                }
+                self.lastStickEventTime = now
+                self.emit(command)
             }
         }
 
@@ -135,6 +148,12 @@ final class GamepadNavigator {
     }
 
     private func emit(_ command: GamepadCommand) {
+        // Ignore controller navigation when the app is inactive, a modal sheet is open, or Settings is key.
+        guard NSApp.isActive,
+              let keyWindow = NSApp.keyWindow,
+              keyWindow.attachedSheet == nil,
+              !keyWindow.title.localizedCaseInsensitiveContains("settings")
+        else { return }
         onCommand?(command)
     }
 }

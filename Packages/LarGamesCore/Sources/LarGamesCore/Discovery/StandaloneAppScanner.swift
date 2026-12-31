@@ -5,23 +5,37 @@ public struct StandaloneAppScanner: Sendable {
     public init() {}
 
     public func scan(folders: [LibraryFolder], fileManager: FileManager = .default) -> [DiscoveredGameItem] {
+        scanWithRoots(folders: folders, fileManager: fileManager).items
+    }
+
+    public func scanWithRoots(folders: [LibraryFolder], fileManager: FileManager = .default) -> ScanBatchResult {
         var results: [DiscoveredGameItem] = []
+        var scopes: [ScannedRootScope] = []
 
         for folder in folders where folder.kind == .standaloneApps {
-            let rootURL = URL(fileURLWithPath: folder.path, isDirectory: true)
+            let configuredURL = URL(fileURLWithPath: folder.path, isDirectory: true).standardizedFileURL
+            let resolvedURL = configuredURL.resolvingSymlinksInPath().standardizedFileURL
             guard let entries = try? fileManager.contentsOfDirectory(
-                at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                at: resolvedURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            for appURL in entries where appURL.pathExtension.lowercased() == "app" {
+            scopes.append(ScannedRootScope(source: .standalone, installOwner: .user, rootPath: resolvedURL.path))
+            if configuredURL.path != resolvedURL.path {
+                scopes.append(ScannedRootScope(source: .standalone, installOwner: .user, rootPath: configuredURL.path))
+            }
+
+            for appURL in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+                where appURL.pathExtension.lowercased() == "app" {
+                let values = try? appURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
                 guard let item = inspectAppBundle(at: appURL, fileManager: fileManager) else { continue }
                 results.append(item)
             }
         }
 
-        return results
+        return ScanBatchResult(items: results, scannedScopes: scopes)
     }
 
     public func inspectAppBundle(at appURL: URL, fileManager: FileManager = .default) -> DiscoveredGameItem? {
@@ -57,12 +71,12 @@ public struct StandaloneAppScanner: Sendable {
             steamAppID: nil,
             buildVariant: .macOS,
             installOwner: .user,
-            installPath: appURL.path,
-            executablePath: appURL.path,
+            installPath: appURL.standardizedFileURL.path,
+            executablePath: appURL.standardizedFileURL.path,
             installedBuildID: nil,
             updateRequired: false,
             romHash: nil,
-            localArtworkHints: [.icon: appURL.path]
+            localArtworkHints: [.icon: appURL.standardizedFileURL.path]
         )
     }
 }

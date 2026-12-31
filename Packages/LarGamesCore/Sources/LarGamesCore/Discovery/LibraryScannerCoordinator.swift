@@ -1,7 +1,8 @@
 import Foundation
 
 /// Coordinates all read-only library scanners (Steam, standalone macOS apps, ROM folders)
-/// and reconciles discovered titles into `LibraryRepository` in a single transaction.
+/// and reconciles discovered titles + mount-safe removal pruning into `LibraryRepository`
+/// in a single transaction.
 public struct LibraryScanSummary: Sendable, Equatable {
     public let steamCount: Int
     public let standaloneCount: Int
@@ -37,19 +38,23 @@ public actor LibraryScannerCoordinator {
             .filter { $0.kind == .steam }
             .map { URL(fileURLWithPath: $0.path, isDirectory: true) }
 
-        let steamItems = steamScanner.scan(extraRoots: extraSteamRoots)
-        let standaloneItems = standaloneScanner.scan(folders: folders)
-        let romItems = romScanner.scan(folders: folders)
+        let steamBatch = steamScanner.scanWithRoots(extraRoots: extraSteamRoots)
+        let standaloneBatch = standaloneScanner.scanWithRoots(folders: folders)
+        let romBatch = romScanner.scanWithRoots(folders: folders)
 
-        let combined = steamItems + standaloneItems + romItems
-        if !combined.isEmpty {
-            try await repository.reconcileDiscoveredItems(combined)
+        let combinedItems = steamBatch.items + standaloneBatch.items + romBatch.items
+        let combinedScopes = steamBatch.scannedScopes + standaloneBatch.scannedScopes + romBatch.scannedScopes
+
+        // Always reconcile when either items OR successfully enumerated roots exist so emptied
+        // folders cleanly retire removed installations while unmounted drives remain untouched.
+        if !combinedItems.isEmpty || !combinedScopes.isEmpty {
+            try await repository.reconcileDiscoveredItems(combinedItems, scannedScopes: combinedScopes)
         }
 
         return LibraryScanSummary(
-            steamCount: steamItems.count,
-            standaloneCount: standaloneItems.count,
-            romCount: romItems.count,
+            steamCount: steamBatch.items.count,
+            standaloneCount: standaloneBatch.items.count,
+            romCount: romBatch.items.count,
             durationSeconds: Date().timeIntervalSince(start)
         )
     }

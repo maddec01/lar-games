@@ -8,7 +8,7 @@ struct LarGamesApp: App {
     @State private var gamepad = GamepadNavigator()
 
     var body: some Scene {
-        WindowGroup("Lar Games") {
+        Window("Lar Games", id: "main") {
             MainWindowView(appState: appState, gamepad: gamepad)
                 .frame(minWidth: 880, minHeight: 560)
         }
@@ -26,6 +26,13 @@ struct LarGamesApp: App {
                     Task { await appState.scanLibrary() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
+
+                Button(appState.isCouchModeActive ? "Exit Couch Mode" : "Enter Couch Mode") {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        appState.isCouchModeActive.toggle()
+                    }
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
             }
         }
 

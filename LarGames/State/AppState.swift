@@ -89,6 +89,7 @@ final class AppState {
     let paths: LarGamesPaths
     private var repository: LibraryRepository?
     private var scanner: LibraryScannerCoordinator?
+    private var pendingRescan = false
 
     var games: [LibraryGame] = []
     var folders: [LibraryFolder] = []
@@ -134,6 +135,22 @@ final class AppState {
         }
     }
 
+    /// Preview/screenshot initializer with pre-populated in-memory state (zero disk I/O).
+    init(
+        previewGames: [LibraryGame],
+        previewFolders: [LibraryFolder] = [],
+        displayPolicy: DisplayPolicy = .fullscreenWithMenuBar,
+        gridAspectMode: GridAspectMode = .uniformPoster
+    ) {
+        self.paths = .defaultLocal()
+        self.repository = nil
+        self.scanner = nil
+        self.games = previewGames
+        self.folders = previewFolders
+        self.globalDisplayPolicy = displayPolicy
+        self.gridAspectMode = gridAspectMode
+    }
+
     func bootstrap() async {
         await reloadFromDatabase()
         await scanLibrary()
@@ -152,17 +169,28 @@ final class AppState {
     }
 
     func scanLibrary() async {
-        guard let scanner, !isScanning else { return }
+        guard let scanner else { return }
+        if isScanning {
+            // Queue one coalesced follow-up scan so folders added mid-scan are never missed.
+            pendingRescan = true
+            return
+        }
+
         isScanning = true
         errorMessage = nil
-        defer { isScanning = false }
-        do {
-            let summary = try await scanner.scanAll()
-            self.lastScanSummary = summary
-            await reloadFromDatabase()
-        } catch {
-            self.errorMessage = "Library scan failed: \(error.localizedDescription)"
-        }
+
+        repeat {
+            pendingRescan = false
+            do {
+                let summary = try await scanner.scanAll()
+                self.lastScanSummary = summary
+                await reloadFromDatabase()
+            } catch {
+                self.errorMessage = "Library scan failed: \(error.localizedDescription)"
+            }
+        } while pendingRescan
+
+        isScanning = false
     }
 
     func addFolder(url: URL, kind: LibraryFolderKind, systemHint: PlatformSystem? = nil) async {
@@ -197,43 +225,55 @@ final class AppState {
         }
     }
 
+    /// Atomically saves per-game overrides and machine-local installation paths.
+    /// Returns an error message string if persistence failed, or `nil` on success.
     func saveOverride(
         _ override: GameOverride,
         installationID: String?,
         customExecutablePath: String?,
         winePrefixPath: String?
-    ) async {
-        guard let repository else { return }
+    ) async -> String? {
+        guard let repository else {
+            return "Local library database is unavailable."
+        }
         do {
-            try await repository.saveOverride(override)
-            if let installationID {
-                try await repository.updateLocalInstallationPaths(
-                    installationID: installationID,
-                    customExecutablePath: customExecutablePath,
-                    winePrefixPath: winePrefixPath
-                )
-            }
+            try await repository.saveOverrideAndLocalPaths(
+                override,
+                installationID: installationID,
+                customExecutablePath: customExecutablePath,
+                winePrefixPath: winePrefixPath
+            )
             await reloadFromDatabase()
+            return nil
         } catch {
-            self.errorMessage = "Could not save overrides: \(error.localizedDescription)"
+            let msg = "Could not save options: \(error.localizedDescription)"
+            self.errorMessage = msg
+            return msg
         }
     }
 
-    func clearOverride(gameID: String, installationID: String?) async {
-        guard let repository else { return }
-        do {
-            try await repository.clearOverride(gameID: gameID)
-            if let installationID {
-                try await repository.updateLocalInstallationPaths(
-                    installationID: installationID,
-                    customExecutablePath: nil,
-                    winePrefixPath: nil
-                )
-            }
-            await reloadFromDatabase()
-        } catch {
-            self.errorMessage = "Could not reset overrides: \(error.localizedDescription)"
+    /// Atomically resets per-game overrides and clears machine-local installation paths.
+    /// Returns an error message string if persistence failed, or `nil` on success.
+    func clearOverride(gameID: String, installationID: String?) async -> String? {
+        guard let repository else {
+            return "Local library database is unavailable."
         }
+        do {
+            try await repository.clearOverrideAndLocalPaths(
+                gameID: gameID,
+                installationID: installationID
+            )
+            await reloadFromDatabase()
+            return nil
+        } catch {
+            let msg = "Could not reset options: \(error.localizedDescription)"
+            self.errorMessage = msg
+            return msg
+        }
+    }
+
+    func dismissError() {
+        errorMessage = nil
     }
 
     // MARK: - Filtered / Derived Views
