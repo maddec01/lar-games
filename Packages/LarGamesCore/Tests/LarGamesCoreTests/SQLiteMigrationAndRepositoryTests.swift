@@ -344,8 +344,12 @@ struct SQLiteMigrationAndRepositoryTests {
         #expect(hadesAfter.primaryInstallation?.id == hadesInstID)
         #expect(hadesAfter.primaryInstallation?.customExecutablePath == "/custom/hades")
 
-        // Replacing artwork at the same path refreshes persisted dimensions; changing to an unreadable path clears stale dimensions!
-        let coverPath = dir.appendingPathComponent("cover.png").path
+        // Replacing artwork at the same path refreshes persisted dimensions AND bumps updated_at on in-place file replacement!
+        let coverURL = dir.appendingPathComponent("cover.png")
+        let coverPath = coverURL.path
+        try Data("v1".utf8).write(to: coverURL)
+        let tArt1 = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: tArt1], ofItemAtPath: coverPath)
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(
                 canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
@@ -354,9 +358,25 @@ struct SQLiteMigrationAndRepositoryTests {
                 localArtworkHints: [.cover: coverPath],
                 artworkDimensions: [.cover: (width: 460, height: 215)]
             ),
-        ])
+        ], now: tArt1)
         let art1 = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
         #expect(art1.width == 460 && art1.height == 215)
+
+        // Same path, same dimensions, newer file mtime (in-place pixel replacement) MUST bump updated_at so mounted views reload!
+        let tArt1b = tArt1.addingTimeInterval(120)
+        try Data("v1-updated-pixels".utf8).write(to: coverURL)
+        try fm.setAttributes([.modificationDate: tArt1b], ofItemAtPath: coverPath)
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: realSteamCommon.appendingPathComponent("Hades").path,
+                localArtworkHints: [.cover: coverPath],
+                artworkDimensions: [.cover: (width: 460, height: 215)]
+            ),
+        ], now: tArt1b)
+        let art1b = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
+        #expect(art1b.updatedAt > art1.updatedAt)
 
         // Same path, new dimensions (e.g. user replaced 460x215 header with 600x900 poster)
         try await repo.reconcileDiscoveredItems([

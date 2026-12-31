@@ -96,34 +96,41 @@ public struct SteamLibraryScanner: Sendable {
         }
 
         for extra in extraFolders {
-            let normalizedURL = extra.url.lastPathComponent.lowercased() == "steamapps"
-                ? extra.url.deletingLastPathComponent()
-                : extra.url
+            let normalizedURL = Self.normalizedSteamRootURL(for: extra.url)
             appendIfPresent(normalizedURL, folderID: extra.folderID)
         }
 
         return roots
     }
 
+    /// Single canonical Steam root normalizer shared by discovery AND folder removal:
+    /// resolves symlinks first (so an alias like `Library Alias -> /Steam/steamapps` resolves to `/Steam`)
+    /// and strips a trailing `steamapps` component.
+    public static func normalizedSteamRootURL(for url: URL) -> URL {
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL
+        if resolved.lastPathComponent.lowercased() == "steamapps" {
+            return resolved.deletingLastPathComponent()
+        }
+        return resolved
+    }
+
     /// Returns the standardized and symlink-resolved `steamapps/common` paths for a configured Steam
-    /// library root OR direct `steamapps` directory, matching `discoverLibraryRootsWithFolderIDs` normalization.
+    /// library root, direct `steamapps` directory, or symlink alias pointing at either.
     public static func normalizedSteamCommonPaths(for folderPath: String) -> [String] {
         let rawURL = URL(fileURLWithPath: folderPath, isDirectory: true)
-        let candidateRoots: [URL] = [
-            rawURL.standardizedFileURL,
-            rawURL.resolvingSymlinksInPath().standardizedFileURL,
-        ]
+        let rawRoot = rawURL.standardizedFileURL.lastPathComponent.lowercased() == "steamapps"
+            ? rawURL.standardizedFileURL.deletingLastPathComponent()
+            : rawURL.standardizedFileURL
+        let resolvedRoot = normalizedSteamRootURL(for: rawURL)
+
         var paths: [String] = []
         var seen: Set<String> = []
         func appendPath(_ p: String) {
             if seen.insert(p).inserted { paths.append(p) }
         }
-        for root in candidateRoots {
-            let normalizedRoot = root.lastPathComponent.lowercased() == "steamapps"
-                ? root.deletingLastPathComponent()
-                : root
-            appendPath(normalizedRoot.path)
-            let common = normalizedRoot.appendingPathComponent("steamapps/common", isDirectory: true)
+        for root in [rawRoot, resolvedRoot] {
+            appendPath(root.path)
+            let common = root.appendingPathComponent("steamapps/common", isDirectory: true)
             appendPath(common.standardizedFileURL.path)
             appendPath(common.resolvingSymlinksInPath().standardizedFileURL.path)
         }
@@ -131,20 +138,38 @@ public struct SteamLibraryScanner: Sendable {
     }
 
     public func scan(extraRoots: [URL] = []) -> [DiscoveredGameItem] {
-        scanWithRoots(extraRoots: extraRoots).items
+        let batch = scanWithRoots(extraRoots: extraRoots)
+        var bestByAppID: [Int: (index: Int, isResolved: Bool)] = [:]
+        var deduped: [DiscoveredGameItem] = []
+        for item in batch.items {
+            if let appID = item.steamAppID {
+                if let existing = bestByAppID[appID] {
+                    if !existing.isResolved && item.isBuildResolved {
+                        deduped[existing.index] = item
+                        bestByAppID[appID] = (existing.index, true)
+                    }
+                    continue
+                }
+                bestByAppID[appID] = (deduped.count, item.isBuildResolved)
+            }
+            deduped.append(item)
+        }
+        return deduped
     }
 
     public func scanWithRoots(extraRoots: [URL] = []) -> ScanBatchResult {
         scanWithRoots(extraFolders: extraRoots.map { (url: $0, folderID: nil) })
     }
 
+    /// Scans all Steam libraries and returns per-library items and pruning scopes WITHOUT prematurely
+    /// dropping duplicate AppID candidates across libraries — `LibraryRepository.reconcileDiscoveredItems`
+    /// selects the winning candidate (preferring resolved over unresolved) AFTER validating active folders,
+    /// so removing a folder mid-scan can never erase a surviving library's installation or exclusions.
     public func scanWithRoots(extraFolders: [(url: URL, folderID: String?)]) -> ScanBatchResult {
         let roots = discoverLibraryRootsWithFolderIDs(extraFolders: extraFolders)
         let fm = FileManager.default
         var results: [DiscoveredGameItem] = []
         var scopes: [ScannedRootScope] = []
-        var discoveredByAppID: [Int: (index: Int, isResolved: Bool)] = [:]
-        var resolvedAppIDs: Set<Int> = []
 
         for entry in roots {
             let root = entry.url
@@ -166,24 +191,8 @@ public struct SteamLibraryScanner: Sendable {
             for fileURL in manifests {
                 switch parseManifestOutcome(fileURL: fileURL, commonDir: commonDir, libraryFolderID: entry.folderID, fileManager: fm) {
                 case let .parsed(item):
-                    if let appID = item.steamAppID {
-                        if let existing = discoveredByAppID[appID] {
-                            // Prefer a resolved candidate over an earlier unresolved manifest in another library.
-                            if !existing.isResolved && item.isBuildResolved {
-                                results[existing.index] = item
-                                discoveredByAppID[appID] = (existing.index, true)
-                                resolvedAppIDs.insert(appID)
-                                unparsedAppIDs.remove(appID)
-                            }
-                            continue
-                        }
-                        discoveredByAppID[appID] = (results.count, item.isBuildResolved)
-                        if item.isBuildResolved {
-                            resolvedAppIDs.insert(appID)
-                        } else {
-                            // Protect any existing installation for this AppID from pruning while unresolved.
-                            unparsedAppIDs.insert(appID)
-                        }
+                    if let appID = item.steamAppID, !item.isBuildResolved {
+                        unparsedAppIDs.insert(appID)
                     }
                     results.append(item)
                 case .excludedOrMissingInstallDir:
@@ -198,7 +207,7 @@ public struct SteamLibraryScanner: Sendable {
             }
 
             // Record this library's common/ directory as eligible for pruning, explicitly protecting any
-            // AppID whose manifest existed on disk but was unreadable or truncated mid-write.
+            // AppID whose manifest existed on disk but was unreadable, truncated, or unresolved.
             if !hadUnidentifiableReadFailure {
                 scopes.append(ScannedRootScope(
                     source: .steam,
@@ -208,23 +217,6 @@ public struct SteamLibraryScanner: Sendable {
                     excludedSubtrees: [],
                     excludedSteamAppIDs: unparsedAppIDs
                 ))
-            }
-        }
-
-        // If a later library supplied a resolved candidate for an AppID that was unresolved in an earlier
-        // library, remove that AppID from earlier scopes' exclusions so stale unresolved rows can reconcile.
-        if !resolvedAppIDs.isEmpty {
-            scopes = scopes.map { scope in
-                let remaining = scope.excludedSteamAppIDs.subtracting(resolvedAppIDs)
-                if remaining == scope.excludedSteamAppIDs { return scope }
-                return ScannedRootScope(
-                    source: scope.source,
-                    installOwner: scope.installOwner,
-                    rootPath: scope.rootPath,
-                    libraryFolderID: scope.libraryFolderID,
-                    excludedSubtrees: scope.excludedSubtrees,
-                    excludedSteamAppIDs: remaining
-                )
             }
         }
 

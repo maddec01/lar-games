@@ -157,13 +157,53 @@ public actor LibraryRepository {
             let activeFolderIDs = Set(
                 try tx.query("SELECT id FROM library_folders;").compactMap { $0.string("id") }
             )
-            let validItems = items.filter { item in
+            let rawValidItems = items.filter { item in
                 guard let folderID = item.libraryFolderID else { return true }
                 return activeFolderIDs.contains(folderID)
             }
-            let validScopes = scannedScopes.filter { scope in
-                guard let folderID = scope.libraryFolderID else { return true }
-                return activeFolderIDs.contains(folderID)
+
+            // Deduplicate Steam-owned candidates AFTER validating active folders:
+            // - Keep coexisting resolved builds of different variants (e.g. macOS + Windows).
+            // - Drop unresolved candidates whenever any resolved candidate exists for the same AppID.
+            // - Deduplicate identical `(appID, buildVariant)` resolved candidates and duplicate unresolved candidates.
+            var resolvedSteamAppIDs: Set<Int> = []
+            for item in rawValidItems where item.source == .steam && item.installOwner == .steam && item.isBuildResolved {
+                if let appID = item.steamAppID {
+                    resolvedSteamAppIDs.insert(appID)
+                }
+            }
+            var seenResolvedVariant: Set<String> = []
+            var seenUnresolvedAppID: Set<Int> = []
+            var validItems: [DiscoveredGameItem] = []
+            for item in rawValidItems {
+                if item.source == .steam, item.installOwner == .steam, let appID = item.steamAppID {
+                    if item.isBuildResolved {
+                        let key = "\(appID):\(item.buildVariant.rawValue)"
+                        guard seenResolvedVariant.insert(key).inserted else { continue }
+                    } else {
+                        guard !resolvedSteamAppIDs.contains(appID),
+                              seenUnresolvedAppID.insert(appID).inserted
+                        else { continue }
+                    }
+                }
+                validItems.append(item)
+            }
+
+            let validScopes: [ScannedRootScope] = scannedScopes.compactMap { scope in
+                if let folderID = scope.libraryFolderID, !activeFolderIDs.contains(folderID) {
+                    return nil
+                }
+                guard !resolvedSteamAppIDs.isEmpty else { return scope }
+                let remaining = scope.excludedSteamAppIDs.subtracting(resolvedSteamAppIDs)
+                if remaining == scope.excludedSteamAppIDs { return scope }
+                return ScannedRootScope(
+                    source: scope.source,
+                    installOwner: scope.installOwner,
+                    rootPath: scope.rootPath,
+                    libraryFolderID: scope.libraryFolderID,
+                    excludedSubtrees: scope.excludedSubtrees,
+                    excludedSteamAppIDs: remaining
+                )
             }
 
             struct DiscoveredGameUpdate {
@@ -252,10 +292,12 @@ public actor LibraryRepository {
                 }
 
                 // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
-                // until cached in PR 3), never overwriting user overrides, refreshing dimensions whenever
-                // artwork is replaced or resized, and leaving `updated_at` flat when nothing changed.
+                // until cached in PR 3), never overwriting user overrides, refreshing dimensions and
+                // `updated_at` whenever artwork is replaced (even at the same path/dimensions), and leaving
+                // `updated_at` flat when nothing changed.
                 for (slot, sourcePath) in item.localArtworkHints {
                     let dims = item.artworkDimensions[slot]
+                    let fileModTime = ImageHeaderProbe.modificationTimestamp(atPath: sourcePath)
                     let existingArt = try tx.query(
                         "SELECT id, source_url, width, height, is_user_override, updated_at FROM game_artwork WHERE game_id = ? AND slot = ?;",
                         parameters: [.text(gameID), .text(slot.rawValue)]
@@ -265,11 +307,14 @@ public actor LibraryRepository {
                         let sameSource = existingArt.string("source_url") == sourcePath
                         let existingW = existingArt.int("width")
                         let existingH = existingArt.int("height")
+                        let existingUpdatedAt = existingArt.double("updated_at") ?? 0
                         let newW = dims?.width
                         let newH = dims?.height
                         let dimsChanged = (newW != existingW) || (newH != existingH)
-                        if sameSource && !dimsChanged { continue }
+                        let fileModifiedInPlace = sameSource && (fileModTime.map { $0 > existingUpdatedAt + 0.0005 } ?? false)
+                        if sameSource && !dimsChanged && !fileModifiedInPlace { continue }
                         if let artID = existingArt.string("id") {
+                            let nextUpdatedAt = max(ts, fileModTime ?? ts)
                             try tx.execute(
                                 """
                                 UPDATE game_artwork
@@ -284,12 +329,13 @@ public actor LibraryRepository {
                                     .text(sourcePath),
                                     newW.map { .integer(Int64($0)) } ?? .null,
                                     newH.map { .integer(Int64($0)) } ?? .null,
-                                    .real(ts),
+                                    .real(nextUpdatedAt),
                                     .text(artID),
                                 ]
                             )
                         }
                     } else {
+                        let initialUpdatedAt = max(ts, fileModTime ?? ts)
                         try tx.execute(
                             """
                             INSERT INTO game_artwork (
@@ -304,7 +350,7 @@ public actor LibraryRepository {
                                 .text(sourcePath),
                                 dims.map { .integer(Int64($0.width)) } ?? .null,
                                 dims.map { .integer(Int64($0.height)) } ?? .null,
-                                .real(ts),
+                                .real(initialUpdatedAt),
                             ]
                         )
                     }
@@ -1086,28 +1132,19 @@ public actor LibraryRepository {
         tx: TransactionConnection
     ) throws -> String {
         // When build classification is unresolved (e.g. Steam mid-update, incomplete second library, or
-        // transiently unreadable dir), preserve any existing installation for this (game, owner) without
-        // overwriting its install_path, executable_path, build_variant, wine_prefix_path, or custom_executable_path!
+        // transiently unreadable dir):
+        // - If an existing installation lives at the SAME path, update only its build/update flags.
+        // - If an existing installation lives at a DIFFERENT path, preserve it completely untouched
+        //   (do NOT copy another library's installed_build_id or update_required onto it!).
         if !item.isBuildResolved, item.buildVariant != .rom {
-            let preservedAtPath = try tx.query(
+            if let preservedAtPath = try tx.query(
                 """
                 SELECT id FROM game_installations
                 WHERE game_id = ? AND install_owner = ? AND install_path = ?
                 LIMIT 1;
                 """,
                 parameters: [.text(gameID), .text(item.installOwner.rawValue), .text(item.installPath)]
-            ).first
-            let preservedExisting = try preservedAtPath ?? tx.query(
-                """
-                SELECT id FROM game_installations
-                WHERE game_id = ? AND install_owner = ?
-                ORDER BY last_verified_at DESC
-                LIMIT 1;
-                """,
-                parameters: [.text(gameID), .text(item.installOwner.rawValue)]
-            ).first
-
-            if let preserved = preservedExisting, let preservedID = preserved.string("id") {
+            ).first, let preservedID = preservedAtPath.string("id") {
                 try tx.execute(
                     """
                     UPDATE game_installations
@@ -1123,6 +1160,18 @@ public actor LibraryRepository {
                         .text(preservedID),
                     ]
                 )
+                return preservedID
+            }
+
+            if let preservedOtherPath = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND install_owner = ?
+                ORDER BY last_verified_at DESC
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.installOwner.rawValue)]
+            ).first, let preservedID = preservedOtherPath.string("id") {
                 return preservedID
             }
         }

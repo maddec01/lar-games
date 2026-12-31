@@ -1,8 +1,8 @@
 import Foundation
 import ImageIO
 
-/// Fast header-only image pixel dimension probe used during off-main-thread library discovery
-/// so UI shelf packing never reads file headers synchronously inside SwiftUI `body`.
+/// Fast header-only image pixel dimension and modification-stamp probe used during off-main-thread
+/// library discovery so UI shelf packing never reads file headers synchronously inside SwiftUI `body`.
 public enum ImageHeaderProbe: Sendable {
     public static func pixelDimensions(atPath path: String) -> (width: Int, height: Int)? {
         let url = URL(fileURLWithPath: path)
@@ -17,5 +17,12 @@ public enum ImageHeaderProbe: Sendable {
         else { return nil }
         let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
         return (orientation >= 5 && orientation <= 8) ? (h, w) : (w, h)
+    }
+
+    public static func modificationTimestamp(atPath path: String) -> Double? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let modDate = attrs[.modificationDate] as? Date
+        else { return nil }
+        return modDate.timeIntervalSince1970
     }
 }

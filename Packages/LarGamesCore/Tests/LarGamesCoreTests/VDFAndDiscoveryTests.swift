@@ -134,11 +134,19 @@ struct VDFAndDiscoveryTests {
         #expect(afterUnresolved.primaryInstallation?.buildVariant == .windows)
         #expect(afterUnresolved.primaryInstallation?.winePrefixPath == "/custom/star-prefix")
 
-        // When Library A has an unresolved manifest (DLL only, no .exe) and Library B has a resolved Windows copy
-        // for the same AppID, the resolved candidate MUST win deduplication and preserve executablePath!
+        // When Library A has an unresolved manifest and Library B has a resolved Windows copy for the same AppID:
+        // 1. If Library B is removed mid-scan before reconciliation, Library A's existing Windows install & prefix MUST survive!
+        // 2. When Library B stays active, Library B's resolved copy wins deduplication cleanly.
+        // 3. An unresolved duplicate at a different path NEVER overwrites Library A's build_id or update_required!
+        // 4. A symlink alias named `Library Alias -> libB/steamapps` discovers games identically to removal normalization.
         let libB = FileManager.default.temporaryDirectory
             .appendingPathComponent("lar-games-steam-b-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: libB) }
+        let libBAlias = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Library Alias-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: libB)
+            try? fm.removeItem(at: libBAlias)
+        }
         let libBSteamapps = libB.appendingPathComponent("steamapps", isDirectory: true)
         let libBExeDir = libBSteamapps.appendingPathComponent("common/StarGame/StarGame/Binaries/Win64", isDirectory: true)
         try fm.createDirectory(at: libBExeDir, withIntermediateDirectories: true)
@@ -153,9 +161,38 @@ struct VDFAndDiscoveryTests {
             "buildid" "1510068"
         }
         """.write(to: libBSteamapps.appendingPathComponent("appmanifest_22380.acf"), atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: libBAlias, withDestinationURL: libBSteamapps)
 
-        let multiBatch = scanner.scanWithRoots(extraRoots: [libB])
-        let winningStar = try #require(multiBatch.items.first { $0.steamAppID == 22380 })
+        // Verify symlink alias pointing directly to `steamapps` discovers StarGame identically
+        let aliasScanner = SteamLibraryScanner(defaultSteamRoot: root.appendingPathComponent("NoSteam"))
+        let aliasItems = aliasScanner.scan(extraRoots: [libBAlias])
+        #expect(aliasItems.contains { $0.steamAppID == 22380 && $0.isBuildResolved })
+
+        // Mid-scan removal race: Library B was configured during scan, then removed BEFORE reconcile
+        let libBFolder = LibraryFolder(path: libB.path, kind: .steam)
+        try await repo.addLibraryFolder(libBFolder)
+        let raceBatch = scanner.scanWithRoots(extraFolders: [(url: libB, folderID: libBFolder.id)])
+        try await repo.removeLibraryFolder(id: libBFolder.id)
+        try await repo.reconcileDiscoveredItems(raceBatch.items, scannedScopes: raceBatch.scannedScopes)
+        let afterMidScanRemove = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        #expect(afterMidScanRemove.primaryInstallation?.winePrefixPath == "/custom/star-prefix")
+        #expect(afterMidScanRemove.primaryInstallation?.installPath.contains(root.lastPathComponent) == true)
+
+        // Unresolved duplicate at a different path must NOT overwrite Library A's build_id or update_required
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:22380", title: "Star Game", source: .steam, platformSystem: .macOS,
+                steamAppID: 22380, buildVariant: .macOS, installOwner: .steam,
+                installPath: "/OtherLib/StarGame", installedBuildID: "999999", updateRequired: false, isBuildResolved: false
+            ),
+        ])
+        let afterOtherUnresolved = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        #expect(afterOtherUnresolved.primaryInstallation?.installedBuildID == "1510068")
+        #expect(afterOtherUnresolved.primaryInstallation?.updateRequired == true)
+
+        // Normal multi-library scan: resolved Library B wins over unresolved Library A
+        let resolvedItems = scanner.scan(extraRoots: [libB])
+        let winningStar = try #require(resolvedItems.first { $0.steamAppID == 22380 })
         #expect(winningStar.isBuildResolved == true)
         #expect(winningStar.executablePath?.hasSuffix("StarGame-Win64-Shipping.exe") == true)
         #expect(winningStar.installPath.contains(libB.lastPathComponent))
