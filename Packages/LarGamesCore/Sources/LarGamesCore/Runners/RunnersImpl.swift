@@ -1055,13 +1055,16 @@ public struct RetroArchRunner: GameRunner, Sendable {
         return specs
     }
 
-    /// Strips `-c`, attached `-c<path>`, grouped short flags containing `-c` (e.g. `-vc/path` or
-    /// `-vc /path` per RetroArch's `getopt_long` short optstring), `--config`, `--appendconfig`,
+    /// Strips `-c`, attached `-c<path>`, grouped short flags containing `-c` (e.g. `-vc/path`,
+    /// `-Hc /path` per RetroArch's `getopt_long` short optstring), `--config`, `--appendconfig`,
     /// and their unambiguous GNU `getopt_long` prefixes (`--conf*`, `--ap*`) from user/profile extra
     /// arguments so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
     private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
-        // RetroArch `getopt_long` short options that take NO argument (flags that can precede `c` in a group)
-        let noArgShortFlags: Set<Character> = ["h", "v", "f", "D", "F", "m", "n"]
+        // Exact RetroArch `getopt_long` short option table (`retroarch.c`):
+        // No-argument short flags that can precede `c` in a group:
+        let noArgShortFlags: Set<Character> = ["h", "v", "f", "D", "H", "V"]
+        // Short flags that consume an argument (either remaining chars in the same token or the next argv element):
+        let argShortFlags: Set<Character> = ["s", "S", "L", "C", "e", "U", "P", "F", "r", "R"]
         var result: [String] = []
         var i = 0
         var endOfOptions = false
@@ -1099,12 +1102,13 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 i += 1
                 continue
             }
-            // Short option or grouped short options (e.g. `-c`, `-c/path`, `-vc/path`, `-vc /path`)
+            // Short option or grouped short options (e.g. `-c`, `-c/path`, `-vc/path`, `-Hc /path`)
             if arg.hasPrefix("-") && arg.count >= 2 {
                 let body = Array(arg.dropFirst())
                 var safePrefix: [Character] = []
                 var strippedC = false
                 var cTakesNextArg = false
+                var consumesNextArgValue = false
                 for (idx, ch) in body.enumerated() {
                     if ch == "c" {
                         strippedC = true
@@ -1113,7 +1117,11 @@ public struct RetroArchRunner: GameRunner, Sendable {
                     } else if noArgShortFlags.contains(ch) {
                         safePrefix.append(ch)
                     } else {
-                        // Another short option that takes an argument (e.g. `-C`, `-L`, `-s`) consumes the rest of `arg`
+                        // Another short option that takes an argument consumes either the rest of `arg`
+                        // OR the next argv token (so `-s -- -c /evil` does NOT treat `--` as end-of-options!).
+                        if argShortFlags.contains(ch) && idx == body.count - 1 {
+                            consumesNextArgValue = true
+                        }
                         break
                     }
                 }
@@ -1124,6 +1132,14 @@ public struct RetroArchRunner: GameRunner, Sendable {
                     i += cTakesNextArg ? 2 : 1
                     continue
                 }
+                result.append(arg)
+                if consumesNextArgValue && i + 1 < args.count {
+                    result.append(args[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
             }
             result.append(arg)
             i += 1

@@ -1511,7 +1511,7 @@ final class AppState {
         do {
             let outcome = try await saveVaultManager.restoreSnapshot(snapshot, approvedSavePlan: plan)
             if snapshot.trigger == .preRestore && outcome.restoredFileCount == 0 && outcome.prunedFileCount == 0 {
-                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) because all live saves were modified since the restore. Undo remains available."
+                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (live saves were already modified or absent). Undo remains available."
             } else {
                 let fWord = outcome.restoredFileCount == 1 ? "file" : "files"
                 let promoNote = outcome.promotedToVault
@@ -1540,8 +1540,12 @@ final class AppState {
             )
             if outcome.undoSnapshotID == nil && outcome.restoredFileCount == 0 && outcome.deletedCreatedFileCount == 0 {
                 let cCount = outcome.preservedConflictPaths.count
-                let fWord = cCount == 1 ? "file" : "files"
-                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (preserved \(cCount) modified \(fWord)). Undo remains available."
+                if cCount > 0 {
+                    let fWord = cCount == 1 ? "file" : "files"
+                    saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (preserved \(cCount) modified \(fWord)). Undo remains available."
+                } else {
+                    saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (no matching files remained to restore or remove). Undo remains available."
+                }
             } else {
                 let cCount = outcome.preservedConflictPaths.count
                 let fWord = cCount == 1 ? "file" : "files"

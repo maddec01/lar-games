@@ -267,6 +267,7 @@ public struct SavePathResolver: Sendable {
     ) async -> ResolvedSavePlan {
         var specs: [SavePathSpec] = []
         var seenPaths: Set<String> = []
+        var seenRootIDs: Set<String> = []
         var unsupportedRegistry: [String] = []
         var usesSteamCloud = false
 
@@ -279,15 +280,23 @@ public struct SavePathResolver: Sendable {
 
         func appendUnique(_ spec: SavePathSpec) {
             let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
-            guard !norm.isEmpty, !seenPaths.contains(norm) else { return }
+            let canonical = DurableFileIO.resolveDeepestExistingPath(norm)
+            guard !norm.isEmpty,
+                  !seenPaths.contains(norm),
+                  !seenPaths.contains(canonical),
+                  !seenRootIDs.contains(spec.rootID) else { return }
             // Prevent overlapping nested `.gameScoped` roots (e.g. broad `drive_c/users` + specific Ludusavi subdir)
             // so the same physical file is NEVER snapshotted/restored/pruned twice under competing roots!
             if spec.isolation == .gameScoped {
-                if specs.contains(where: { $0.isolation == .gameScoped && pathsOverlap($0.path, norm) }) {
+                if specs.contains(where: {
+                    $0.isolation == .gameScoped && pathsOverlap(DurableFileIO.resolveDeepestExistingPath($0.path), canonical)
+                }) {
                     return
                 }
             }
             seenPaths.insert(norm)
+            seenPaths.insert(canonical)
+            seenRootIDs.insert(spec.rootID)
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
                 path: norm,

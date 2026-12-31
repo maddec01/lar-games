@@ -6,6 +6,7 @@ public enum SaveVaultError: Error, LocalizedError, Sendable {
     case noSaveRootsConfigured
     case savePlanGameMismatch(snapshotGameID: String, planGameID: String)
     case unapprovedSaveRoot(rootID: String)
+    case duplicateSaveRootID(rootID: String)
     case unapprovedSaveFile(rootID: String, relativePath: String)
     case undoSnapshotNotRestorable
     case undoAlreadyConsumed(restoreID: String)
@@ -26,6 +27,7 @@ public enum SaveVaultError: Error, LocalizedError, Sendable {
         case .noSaveRootsConfigured: return "No save locations are configured for this game."
         case let .savePlanGameMismatch(snapGame, planGame): return "Refusing to cross-bind save plan for game '\(planGame)' onto snapshot belonging to game '\(snapGame)'."
         case let .unapprovedSaveRoot(rootID): return "Refusing to restore unapproved save root '\(rootID)' not present in this Mac's declared save locations."
+        case let .duplicateSaveRootID(rootID): return "Refusing to bind ambiguous save plan containing duplicate root ID '\(rootID)'."
         case let .unapprovedSaveFile(rootID, rel): return "Refusing to write out-of-scope file '\(rel)' inside save root '\(rootID)'."
         case .undoSnapshotNotRestorable: return "Undo records are partial audit history and cannot be full-root restored."
         case .undoAlreadyConsumed: return "This pre-restore safety snapshot has already been undone."
@@ -272,10 +274,13 @@ public actor SaveVaultManager {
         )
 
         // Probe `oldRoot` strictly with POSIX `lstat` + `contentsOfDirectory` so an unreadable (`EACCES`)
-        // source vault is NEVER mistaken for an absent directory!
+        // or symlinked source vault is NEVER mistaken for an absent directory or redirected outside the vault!
         var oldRootStat = stat()
         let oldRootStatRC = Darwin.lstat(oldRoot.path, &oldRootStat)
         if oldRootStatRC == 0 {
+            if (oldRootStat.st_mode & S_IFMT) == S_IFLNK {
+                throw DurableIOError.symlinkRejected(path: oldRoot.path)
+            }
             _ = try fm.contentsOfDirectory(atPath: oldRoot.path)
         } else {
             let code = errno
@@ -290,14 +295,21 @@ public actor SaveVaultManager {
         try DurableFileIO.createDirectoryDurably(at: newURL, mode: 0o755)
         var migratedCount = 0
 
-        // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks,
-        // AND permission/I/O errors — returning `[]` ONLY on genuine `ENOENT`!).
+        // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks
+        // at BOTH the root directory and any child entry, AND permission/I/O errors — returning `[]` ONLY on genuine `ENOENT`!).
         func collectAllFilesStrictly(in rootDir: URL) throws -> [(relativePath: String, url: URL)] {
             var rootSt = stat()
             if Darwin.lstat(rootDir.path, &rootSt) != 0 {
                 let code = errno
                 if code == ENOENT { return [] }
                 throw DurableIOError.openFailed(path: rootDir.path, errno: code)
+            }
+            let rootType = rootSt.st_mode & S_IFMT
+            if rootType == S_IFLNK {
+                throw DurableIOError.symlinkRejected(path: rootDir.path)
+            }
+            guard rootType == S_IFDIR else {
+                throw DurableIOError.openFailed(path: rootDir.path, errno: ENOTDIR)
             }
             var found: [(String, URL)] = []
             func walk(dir: URL, relPrefix: String) throws {
@@ -656,8 +668,14 @@ public actor SaveVaultManager {
         }
 
         // Bind EVERY eligible manifest `rootID` strictly to its approved machine-local `SavePathSpec`!
-        // (Guarantees cross-Mac iCloud Vault portability AND blocks tampered manifest paths like `~/.ssh`!)
-        let specByRootID = Dictionary(uniqueKeysWithValues: approvedSavePlan.specs.map { ($0.rootID, $0) })
+        // Reject duplicate `rootID`s explicitly instead of trapping in `Dictionary(uniqueKeysWithValues:)`.
+        var specByRootID: [String: SavePathSpec] = [:]
+        for spec in approvedSavePlan.specs {
+            if specByRootID[spec.rootID] != nil {
+                throw SaveVaultError.duplicateSaveRootID(rootID: spec.rootID)
+            }
+            specByRootID[spec.rootID] = spec
+        }
         var approvedRoots: [ApprovedRestoreRoot] = []
         for root in manifest.roots {
             if root.status == .unavailable { continue }
@@ -1243,7 +1261,13 @@ public actor SaveVaultManager {
 
         // Bind undo roots AND current approved globPatterns to approvedSavePlan when provided
         // so Undo can NEVER write or delete outside the current approved root or glob scope!
-        let approvedByID = Dictionary(uniqueKeysWithValues: (approvedSavePlan?.specs ?? []).map { ($0.rootID, $0) })
+        var approvedByID: [String: SavePathSpec] = [:]
+        for spec in (approvedSavePlan?.specs ?? []) {
+            if approvedByID[spec.rootID] != nil {
+                throw SaveVaultError.duplicateSaveRootID(rootID: spec.rootID)
+            }
+            approvedByID[spec.rootID] = spec
+        }
         let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])] = try undoSet.roots.map { root in
             if approvedSavePlan != nil {
                 guard let spec = approvedByID[root.rootID] else {
@@ -1798,23 +1822,38 @@ public actor SaveVaultManager {
         var seenCorruptLockOwners: Set<String> = []
 
         for recoveryDir in entries {
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: recoveryDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            var dirStat = stat()
+            if Darwin.lstat(recoveryDir.path, &dirStat) != 0 {
+                let code = errno
+                if code == ENOENT { continue }
+                corruptedJournal += 1
+                unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                continue
+            }
+            guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { continue }
             let journalURL = recoveryDir.appendingPathComponent("restore-journal.json")
 
-            // Discard ONLY when `restore-journal.json` genuinely DOES NOT EXIST on disk!
-            if !fm.fileExists(atPath: journalURL.path) {
-                try? fm.removeItem(at: recoveryDir)
-                discardedPreparing += 1
+            // Discard ONLY when `lstat` confirms genuine `ENOENT`! Any permission/I/O error (e.g. `chmod 000`
+            // on a recovery subdirectory) MUST preserve the backup and engage the global recovery barrier!
+            var jStat = stat()
+            if Darwin.lstat(journalURL.path, &jStat) != 0 {
+                let code = errno
+                if code == ENOENT {
+                    try? fm.removeItem(at: recoveryDir)
+                    discardedPreparing += 1
+                } else {
+                    corruptedJournal += 1
+                    unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                }
                 continue
             }
 
             // If `restore-journal.json` EXISTS but fails to read or decode -> NEVER DELETE the backup directory,
             // AND preserve safety locks (game-specific ONLY if lock succeeds, else engage global barrier so we NEVER fail open)!
+            let corruptOwner = "corrupt-recovery-\(recoveryDir.lastPathComponent)"
             guard let journalData = try? Data(contentsOf: journalURL),
                   var journal = try? Self.decodeJournal(journalData) else {
                 corruptedJournal += 1
-                let corruptOwner = "corrupt-recovery-\(recoveryDir.lastPathComponent)"
                 let siblingManifestURL = recoveryDir.appendingPathComponent("pre-restore-manifest.json")
                 if let mData = try? Data(contentsOf: siblingManifestURL),
                    let m = try? JSONDecoder().decode(SaveSnapshotManifest.self, from: mData) {
@@ -1847,16 +1886,30 @@ public actor SaveVaultManager {
 
             case .applying:
                 let lockOwner = "recovery-\(journal.restoreID)"
-                do {
-                    try await sessionMonitor.acquireExternalLock(
-                        ownerID: lockOwner,
+                if activeCorruptLockOwners.contains(corruptOwner) {
+                    // Atomically transfer our own previously-held `corrupt-recovery-*` lock to `recovery-<id>`
+                    // in a single actor turn (ZERO unlocked gap, and never self-blocks on Re-Check after repair!).
+                    await sessionMonitor.upgradeExternalLockToPendingRecovery(
+                        fromOwnerID: corruptOwner,
+                        toOwnerID: lockOwner,
                         gameID: journal.gameID,
-                        protectedSaveRoots: journal.roots.map(\.canonicalPath),
-                        isPendingRecovery: true
+                        protectedSaveRoots: journal.roots.map(\.canonicalPath)
                     )
-                } catch {
-                    deferredApplying += 1
-                    continue
+                    activeCorruptLockOwners.remove(corruptOwner)
+                } else {
+                    do {
+                        try await sessionMonitor.acquireExternalLock(
+                            ownerID: lockOwner,
+                            gameID: journal.gameID,
+                            protectedSaveRoots: journal.roots.map(\.canonicalPath),
+                            isPendingRecovery: true
+                        )
+                    } catch {
+                        // Could not acquire recovery lock -> engage global safety barrier instead of leaving unprotected!
+                        deferredApplying += 1
+                        unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                        continue
+                    }
                 }
 
                 // Re-check after `await` in case the recovery dir was already resolved.

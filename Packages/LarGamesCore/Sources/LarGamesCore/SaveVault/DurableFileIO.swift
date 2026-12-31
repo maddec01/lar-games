@@ -66,11 +66,12 @@ public enum SaveRootIDGenerator: Sendable {
         expandedPath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
-        // Resolve symlinks so retargeting a custom symlink to another directory produces a NEW rootID
-        // (preventing cross-folder overwrites), while normalizing the user's home prefix to `~` so
-        // `~/...` custom paths remain portable across Macs with different usernames!
-        let resolved = URL(fileURLWithPath: expandedPath).resolvingSymlinksInPath().standardizedFileURL.path
-        let resolvedHome = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        // Resolve the deepest existing ancestor via `realpath` so:
+        // 1. Deleting a leaf save folder under a symlinked parent (`Link/Saves`) keeps the SAME rootID (restorable!).
+        // 2. Retargeting a custom symlink (`Link -> B`) produces a NEW rootID (blocking cross-folder overwrites!).
+        // 3. Normalizing the user's home prefix to `~` keeps `~/...` custom paths portable across Macs!
+        let resolved = DurableFileIO.resolveDeepestExistingPath(expandedPath)
+        let resolvedHome = DurableFileIO.resolveDeepestExistingPath(homeDirectory.path)
         let portableKey: String
         if resolved == resolvedHome {
             portableKey = "~"
@@ -219,6 +220,31 @@ public enum DurableFileIO: Sendable {
 
     public static func sha256Data(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Resolves symlinks on the deepest existing ancestor of `rawPath` via POSIX `realpath`,
+    /// then appends any non-existent trailing path components. Unlike `URL.resolvingSymlinksInPath()`,
+    /// this produces the exact same canonical path even after a leaf save directory is deleted!
+    public static func resolveDeepestExistingPath(_ rawPath: String) -> String {
+        let normalized = lexicallyNormalizePath(rawPath)
+        let comps = normalized.split(separator: "/").map(String.init)
+        var tail: [String] = []
+        var prefixCount = comps.count
+        while prefixCount > 0 {
+            let candidate = "/" + comps.prefix(prefixCount).joined(separator: "/")
+            if let realPtr = Darwin.realpath(candidate, nil) {
+                let realBase = String(cString: realPtr)
+                Darwin.free(realPtr)
+                if tail.isEmpty {
+                    return realBase
+                }
+                let suffix = tail.reversed().joined(separator: "/")
+                return realBase == "/" ? "/\(suffix)" : "\(realBase)/\(suffix)"
+            }
+            tail.append(comps[prefixCount - 1])
+            prefixCount -= 1
+        }
+        return normalized
     }
 
     /// Resolves symlinks (including intermediate symlinks) and detects BOTH unmounted `/Volumes/<Name>`

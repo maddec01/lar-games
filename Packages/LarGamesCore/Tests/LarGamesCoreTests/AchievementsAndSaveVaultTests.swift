@@ -423,6 +423,9 @@ struct AchievementsAndSaveVaultTests {
                 "-c/tmp/evil1.cfg",
                 "-vc/tmp/evil-grouped.cfg",
                 "-vc", "/tmp/evil-grouped-next.cfg",
+                "-Hc/tmp/evil-host-grouped.cfg",
+                "-vHc", "/tmp/evil-host-next.cfg",
+                "-s", "--", "-c", "/tmp/evil-after-s-dashdash.cfg",
                 "--conf=/tmp/evil2.cfg",
                 "--ap=/tmp/evil-abbrev.cfg",
                 "--app", "/tmp/evil-abbrev-next.cfg",
@@ -1025,14 +1028,31 @@ struct AchievementsAndSaveVaultTests {
         }
         #expect(try String(contentsOf: undoGlobDir.appendingPathComponent("OldName.srm"), encoding: .utf8) == "old-v1")
 
-        // 9. Retargeting a custom symlink changes its `custom-<hash>` rootID (blocking cross-folder restore!),
-        //    AND `~`-normalized custom paths produce identical IDs across different Mac usernames!
+        // 9. Deleted leaf save folder under a symlinked parent keeps SAME rootID (restorable!),
+        //    retargeting the symlink changes rootID, symlink alias deduplicates in resolver,
+        //    duplicate rootID throws cleanly, AND `~`-normalized paths match across Mac usernames!
         let symTargetA = root.appendingPathComponent("SymTargetA", isDirectory: true)
         let symTargetB = root.appendingPathComponent("SymTargetB", isDirectory: true)
         try FileManager.default.createDirectory(at: symTargetA, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: symTargetB, withIntermediateDirectories: true)
         let customLink = root.appendingPathComponent("CustomLink")
         try FileManager.default.createSymbolicLink(atPath: customLink.path, withDestinationPath: symTargetA.path)
+
+        let leafSaves = customLink.appendingPathComponent("Saves", isDirectory: true)
+        try FileManager.default.createDirectory(at: leafSaves, withIntermediateDirectories: true)
+        try Data("precious-leaf".utf8).write(to: leafSaves.appendingPathComponent("hero.sav"))
+        let leafPlanBefore = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSaves.path, symTargetA.appendingPathComponent("Saves").path]))
+        #expect(leafPlanBefore.specs.count == 1) // Alias deduplicated cleanly!
+        guard case let .created(leafSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: leafPlanBefore, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Leaf snap failed")
+            return
+        }
+        try FileManager.default.removeItem(at: leafSaves)
+        let leafPlanAfterDelete = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSaves.path]))
+        #expect(leafPlanBefore.specs[0].rootID == leafPlanAfterDelete.specs[0].rootID)
+        _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: leafPlanAfterDelete)
+        #expect(try String(contentsOf: leafSaves.appendingPathComponent("hero.sav"), encoding: .utf8) == "precious-leaf")
+
         let idBeforeRetarget = SaveRootIDGenerator.customRootID(expandedPath: customLink.path)
         try FileManager.default.removeItem(at: customLink)
         try FileManager.default.createSymbolicLink(atPath: customLink.path, withDestinationPath: symTargetB.path)
@@ -1042,8 +1062,16 @@ struct AchievementsAndSaveVaultTests {
         let idMacB = SaveRootIDGenerator.customRootID(expandedPath: "/Users/bob/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/bob"))
         #expect(idMacA == idMacB)
 
-        // 10. Offline / unreadable source vault migration MUST fail closed BEFORE switching `vaultRootURL`,
-        //     AND active global barrier MUST block `migrateVaultRoot`!
+        // Programmatic duplicate rootID throws cleanly instead of trapping!
+        let dupPlan = ResolvedSavePlan(gameID: gameB.id, specs: [
+            SavePathSpec(rootID: "dup", path: symTargetA.path, isolation: .gameScoped),
+            SavePathSpec(rootID: "dup", path: symTargetB.path, isolation: .gameScoped),
+        ])
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: dupPlan)
+        }
+
+        // 10. Offline, unreadable, or symlink-root source vault migration MUST fail closed BEFORE switching `vaultRootURL`!
         let prevVault = await vault.currentVaultRoot()
         let offlineSource = URL(fileURLWithPath: "/Volumes/LAR_OFFLINE_MIGRATE_SRC_999/Vault")
         await vault.setVaultRoot(offlineSource)
@@ -1065,6 +1093,19 @@ struct AchievementsAndSaveVaultTests {
         #expect(await vault.currentVaultRoot() == unreadableVault)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadableVault.path)
 
+        // Symlink at `manifests` root inside source vault MUST be rejected (never exfiltrating outside files)!
+        let outsideDir = root.appendingPathComponent("OutsideSecret", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        try Data("secret".utf8).write(to: outsideDir.appendingPathComponent("secret.txt"))
+        let symVault = root.appendingPathComponent("SymRootVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: symVault, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: symVault.appendingPathComponent("manifests").path, withDestinationPath: outsideDir.path)
+        await vault.setVaultRoot(symVault)
+        await #expect(throws: DurableIOError.self) {
+            _ = try await vault.migrateVaultRoot(to: newDest)
+        }
+        #expect(await vault.currentVaultRoot() == symVault)
+
         // Evicted `.icloud` blob inside source vault MUST also fail migration before switching!
         await vault.setVaultRoot(prevVault)
         let icloudStub = prevVault.appendingPathComponent("blobs/aa/.fakeblob.icloud")
@@ -1076,15 +1117,62 @@ struct AchievementsAndSaveVaultTests {
         #expect(await vault.currentVaultRoot() == prevVault)
         try FileManager.default.removeItem(at: icloudStub)
 
+        // 11. Corrupt -> repaired -> Re-Check atomically transfers `corrupt-recovery-*` lock to `recovery-*` and rolls back!
+        try Data("A-corrupt-repair".utf8).write(to: dirA.appendingPathComponent("a.sav"))
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(snapA, approvedSavePlan: planA, faultInjection: .failDuringApplyAndRollback)
+        }
+        let recDirCorrupt = try #require(
+            try FileManager.default.contentsOfDirectory(at: paths.restoreRecoveryDirectory, includingPropertiesForKeys: nil).first
+        )
+        let jCorruptURL = recDirCorrupt.appendingPathComponent("restore-journal.json")
+        let origJournalBytes = try Data(contentsOf: jCorruptURL)
+        // Write a valid sibling `pre-restore-manifest.json` so corrupt recovery acquires per-game `corrupt-recovery-*` lock!
+        let sibManifest = SaveSnapshotManifest(
+            gameID: gameA.id,
+            trigger: .preRestore,
+            roots: [SaveManifestRootEntry(rootID: "shared-id", canonicalPath: dirA.path, isolation: .gameScoped, status: .captured, fileCount: 1, totalBytes: 1)],
+            files: []
+        )
+        try JSONEncoder().encode(sibManifest).write(to: recDirCorrupt.appendingPathComponent("pre-restore-manifest.json"))
+        // Release the existing `recovery-*` lock (simulating restart) and corrupt the journal
+        let freshMonitor = ProcessSessionMonitor(repository: repo, runtimeManager: rtManager, paths: paths)
+        await freshMonitor.startupReconcile()
+        let freshVault = SaveVaultManager(repository: repo, sessionMonitor: freshMonitor, paths: paths, vaultRootURL: prevVault)
+        try Data("{corrupt".utf8).write(to: jCorruptURL)
+        let rCorrupt = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(rCorrupt.corruptedJournalCount == 1)
+        #expect(await freshMonitor.isGameLocked(gameA.id))
+        // Now repair the journal and click Re-Check -> MUST atomically transfer lock, roll back, and unlock!
+        try origJournalBytes.write(to: jCorruptURL)
+        let rRepaired = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(rRepaired.rolledBackApplyingCount == 1)
+        #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-corrupt-repair")
+        #expect(!(await freshMonitor.isGameLocked(gameA.id)))
+
+        // 12. Unreadable recovery subdirectory (`chmod 000`) MUST NOT be discarded and MUST engage global barrier!
+        let lockedSubdir = paths.restoreRecoveryDirectory.appendingPathComponent("locked-subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockedSubdir, withIntermediateDirectories: true)
+        try origJournalBytes.write(to: lockedSubdir.appendingPathComponent("restore-journal.json"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedSubdir.path)
+        let rLockedSub = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(rLockedSub.discardedPreparingCount == 0)
+        #expect(rLockedSub.corruptedJournalCount == 1)
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() != nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedSubdir.path)
+        try FileManager.default.removeItem(at: lockedSubdir)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() == nil)
+
         // Global barrier (unreadable `RestoreRecovery` dir) MUST fail closed & block `migrateVaultRoot`, then clear on restore!
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: paths.restoreRecoveryDirectory.path)
-        _ = await vault.reconcilePendingRecoveriesOnStartup()
-        #expect(await monitor.globalVaultRecoveryBarrier() != nil)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() != nil)
         await #expect(throws: RunnerError.self) {
-            _ = try await vault.migrateVaultRoot(to: newDest)
+            _ = try await freshVault.migrateVaultRoot(to: newDest)
         }
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.restoreRecoveryDirectory.path)
-        _ = await vault.reconcilePendingRecoveriesOnStartup()
-        #expect(await monitor.globalVaultRecoveryBarrier() == nil)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() == nil)
     }
 }
