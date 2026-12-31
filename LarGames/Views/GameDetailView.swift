@@ -75,6 +75,7 @@ struct GameDetailView: View {
             }
         }
         .ignoresSafeArea(.container, edges: .top)
+        .modifier(SoftTopScrollEdgeEffect())
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
                 libraryGame: libraryGame,
@@ -607,5 +608,19 @@ struct GameDetailView: View {
         case .windows: return "Windows ARM64 Runtime (\(inst.installOwner.rawValue.capitalized))"
         case .rom: return "\(libraryGame.game.platformSystem.displayName) ROM"
         }
+    }
+}
+
+private struct SoftTopScrollEdgeEffect: ViewModifier {
+    func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }

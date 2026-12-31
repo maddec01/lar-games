@@ -29,12 +29,18 @@ private struct MainWindowRegistrar: NSViewRepresentable {
 
     @MainActor
     private func applyChrome(to window: NSWindow) {
+        // Match `lar-apple`'s `LarWindowChrome`: configure the transparent unified title bar permanently
+        // on the main window so Game Detail never flashes a hard toolbar band on first open.
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.toolbarStyle = .unified
+
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(buttonType)?.isHidden = isCouchModeActive
         }
         window.toolbar?.isVisible = !isCouchModeActive
         window.titleVisibility = isCouchModeActive ? .hidden : .visible
-        window.titlebarAppearsTransparent = isCouchModeActive
     }
 }
 
@@ -109,10 +115,7 @@ struct MainWindowView: View {
             }
             .navigationTitle(activeNavigationTitle)
             .navigationSubtitle(activeNavigationSubtitle)
-            .toolbarBackgroundVisibility(
-                (appState.isCouchModeActive || detailGameID != nil) ? .hidden : .automatic,
-                for: .windowToolbar
-            )
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
         .navigationSplitViewStyle(.balanced)
         .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games")
@@ -155,6 +158,8 @@ struct MainWindowView: View {
             }
         }
         .toolbar(appState.isCouchModeActive ? .hidden : .visible, for: .windowToolbar)
+        .disabled(appState.isCouchModeActive)
+        .accessibilityHidden(appState.isCouchModeActive)
         .overlay {
             if appState.isCouchModeActive {
                 CouchModeOverlayView(
@@ -178,6 +183,7 @@ struct MainWindowView: View {
                         activeFocus = .couch
                     }
                 }
+                .onKeyPress(.tab) { return .handled }
                 .onKeyPress(.rightArrow) { handleGamepadCommand(.moveRight); return .handled }
                 .onKeyPress(.leftArrow) { handleGamepadCommand(.moveLeft); return .handled }
                 .onKeyPress(.downArrow) { handleGamepadCommand(.moveDown); return .handled }
@@ -645,7 +651,9 @@ private struct CouchModeOverlayView: View {
         let visibleGames = appState.filteredGames
         let detailGame = couchDetailGameID.flatMap { id in appState.games.first { $0.id == id } }
         let focusedGame = detailGame ?? MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
-        let focusedHeroPath = focusedGame.flatMap { LocalImageCache.resolveLocalPath(for: $0.artwork[.hero]) }
+        let focusedHeroRecord = focusedGame?.artwork[.hero]
+        let focusedHeroPath = focusedHeroRecord.flatMap { LocalImageCache.resolveLocalPath(for: $0) }
+        let focusedHeroTaskID = "\(focusedHeroPath ?? "none")|\(focusedHeroRecord?.updatedAt.timeIntervalSince1970 ?? 0)"
         let focusedPalette = focusedGame.map { CollectorPalette.swatch(for: $0.game.syncID) }
 
         ZStack {
@@ -746,11 +754,11 @@ private struct CouchModeOverlayView: View {
 
                 HStack(spacing: 24) {
                     if detailGame != nil {
-                        couchHint("D-Pad", label: "Select Action")
+                        couchHint("D-Pad / Arrows", label: "Select Action")
                         couchHint("A / Return", label: "Confirm")
                         couchHint("B / Esc", label: "Back to Shelf")
                     } else {
-                        couchHint("D-Pad", label: "Browse")
+                        couchHint("D-Pad / Arrows", label: "Browse")
                         couchHint("A / Return", label: "Open")
                         couchHint("B / Esc", label: "Exit")
                         couchHint("LB / RB", label: "Section")
@@ -769,7 +777,7 @@ private struct CouchModeOverlayView: View {
             guard newValue > 0, let detailGame else { return }
             triggerCouchPlay(for: detailGame)
         }
-        .task(id: focusedHeroPath) {
+        .task(id: focusedHeroTaskID) {
             guard let path = focusedHeroPath else {
                 backdropImage = nil
                 return
@@ -778,13 +786,12 @@ private struct CouchModeOverlayView: View {
             guard !Task.isCancelled else { return }
             backdropImage = img
         }
-        .task(id: visibleGames.map(\.id).joined(separator: ",")) {
+        .task(id: visibleGames.map { "\($0.id)=\($0.artwork[.cover]?.updatedAt.timeIntervalSince1970 ?? 0)" }.joined(separator: ",")) {
             var updates: [String: Double] = [:]
             for item in visibleGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],
                       record.width == nil || record.height == nil,
-                      let path = LocalImageCache.resolveLocalPath(for: record),
-                      probedAspects[item.id] == nil
+                      let path = LocalImageCache.resolveLocalPath(for: record)
                 else { continue }
                 if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
                     guard !Task.isCancelled else { return }

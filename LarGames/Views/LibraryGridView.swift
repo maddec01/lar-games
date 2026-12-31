@@ -50,15 +50,21 @@ final class LocalImageCache: @unchecked Sendable {
         return value > 0 ? value : nil
     }
 
-    /// Reads image pixel aspect ratio off the main thread via `ImageHeaderProbe` and caches it in memory.
+    /// Reads image pixel aspect ratio off the main thread via `ImageHeaderProbe`, keying the cache by
+    /// file mtime + size (or caller `versionToken`) so in-place image replacements refresh immediately.
     func probeAspectRatioAsync(atPath path: String, versionToken: String = "") async -> Double? {
-        let key = (versionToken.isEmpty ? path : "\(path)#\(versionToken)") as NSString
-        if let cached = aspectCache.object(forKey: key) {
-            let value = cached.doubleValue
-            return value > 0 ? value : nil
-        }
         return await Task.detached(priority: .utility) { [aspectCache] () -> Double? in
             if Task.isCancelled { return nil }
+            let stamp = versionToken.isEmpty ? Self.fileVersionStamp(atPath: path) : versionToken
+            let key = "\(path)#\(stamp)" as NSString
+            if let cached = aspectCache.object(forKey: key) {
+                let value = cached.doubleValue
+                if value > 0 {
+                    aspectCache.setObject(cached, forKey: path as NSString)
+                    return value
+                }
+                return nil
+            }
             let url = URL(fileURLWithPath: path)
             if url.pathExtension.lowercased() == "app" {
                 aspectCache.setObject(NSNumber(value: 1.0), forKey: key)
@@ -491,7 +497,7 @@ struct LibraryGridView: View {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon] else { return nil }
                 if let w = record.width, let h = record.height, w > 0, h > 0 { return nil }
                 guard let path = LocalImageCache.resolveLocalPath(for: record) else { return nil }
-                return "\(item.id)=\(path)"
+                return "\(item.id)=\(path)#\(record.updatedAt.timeIntervalSince1970)"
             }
             .joined(separator: "|")
 
@@ -553,8 +559,7 @@ struct LibraryGridView: View {
             for item in displayedGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],
                       record.width == nil || record.height == nil,
-                      let path = LocalImageCache.resolveLocalPath(for: record),
-                      probedAspects[item.id] == nil
+                      let path = LocalImageCache.resolveLocalPath(for: record)
                 else { continue }
                 if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
                     guard !Task.isCancelled else { return }
