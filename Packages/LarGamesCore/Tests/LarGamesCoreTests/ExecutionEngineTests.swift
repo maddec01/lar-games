@@ -1329,6 +1329,14 @@ struct ExecutionEngineTests {
             if let appID = profile.steamAppID {
                 #expect(appID > 0)
                 #expect(seenProfileAppIDs.insert(appID).inserted)
+                if let key = profile.canonicalKey {
+                    #expect(key == "steam:\(appID)")
+                }
+            }
+            if profile.preferredBuild == .macOS {
+                #expect(profile.runnerID == .nativeMacOS)
+            } else if profile.preferredBuild == .windows {
+                #expect(profile.runnerID == .windowsProton)
             }
             for (k, v) in profile.envVars {
                 try EnvironmentAllowlist.validate(key: k, value: v)
@@ -1339,6 +1347,7 @@ struct ExecutionEngineTests {
         let manifests = LudusaviManifestStore.curatedEntries
         #expect(manifests.count >= 20)
 
+        let allowedPlaceholders = ["<winAppData>", "<winLocalAppData>", "<winDocuments>", "<home>", "<game>", "<xdgConfig>"]
         var seenManifestAppIDs: Set<Int> = []
         let dummyHome = URL(fileURLWithPath: "/Users/testuser", isDirectory: true)
         let dummyPaths = LarGamesPaths(applicationSupportRoot: URL(fileURLWithPath: "/tmp/lar-manifest-check", isDirectory: true))
@@ -1350,6 +1359,12 @@ struct ExecutionEngineTests {
             #expect(seenManifestAppIDs.insert(entry.steamAppID).inserted)
             #expect(!entry.windowsPaths.isEmpty || !entry.macOSPaths.isEmpty)
 
+            for rawTemplate in (entry.windowsPaths + entry.macOSPaths) {
+                #expect(!rawTemplate.split(separator: "/").contains(".."))
+                #expect(!rawTemplate.hasPrefix("/"))
+                #expect(allowedPlaceholders.contains { rawTemplate.hasPrefix($0) })
+            }
+
             let game = GameRecord(
                 canonicalKey: "steam:\(entry.steamAppID)",
                 title: entry.title,
@@ -1357,18 +1372,21 @@ struct ExecutionEngineTests {
                 platformSystem: .macOS,
                 steamAppID: entry.steamAppID
             )
+            let gameInstallRoot = "/tmp/lar-games/\(entry.steamAppID)"
+            let expectedPrefixRoot = dummyPaths.prefixesDirectory.appendingPathComponent(game.id, isDirectory: true).standardizedFileURL.path
             if !entry.windowsPaths.isEmpty {
                 let winInst = GameInstallation(
                     gameID: game.id,
                     buildVariant: .windows,
                     installOwner: .lar,
-                    installPath: "/tmp/lar-games/\(entry.steamAppID)"
+                    installPath: gameInstallRoot
                 )
                 let expanded = store.expandPaths(for: game, installation: winInst, paths: dummyPaths, homeDirectory: dummyHome)
                 #expect(expanded.specs.count == entry.windowsPaths.count)
                 for spec in expanded.specs {
                     #expect(!spec.path.contains("<"))
-                    #expect(!spec.path.contains(".."))
+                    #expect(!spec.path.contains(">"))
+                    #expect(spec.path.hasPrefix(expectedPrefixRoot + "/") || spec.path.hasPrefix(gameInstallRoot + "/"))
                     #expect(spec.rootID.hasPrefix("ludusavi-windows-"))
                 }
             }
@@ -1377,13 +1395,14 @@ struct ExecutionEngineTests {
                     gameID: game.id,
                     buildVariant: .macOS,
                     installOwner: .steam,
-                    installPath: "/tmp/lar-games/\(entry.steamAppID)"
+                    installPath: gameInstallRoot
                 )
                 let expanded = store.expandPaths(for: game, installation: macInst, paths: dummyPaths, homeDirectory: dummyHome)
                 #expect(expanded.specs.count == entry.macOSPaths.count)
                 for spec in expanded.specs {
                     #expect(!spec.path.contains("<"))
-                    #expect(!spec.path.contains(".."))
+                    #expect(!spec.path.contains(">"))
+                    #expect(spec.path.hasPrefix(dummyHome.path + "/") || spec.path.hasPrefix(gameInstallRoot + "/"))
                     #expect(spec.rootID.hasPrefix("ludusavi-macos-"))
                 }
             }

@@ -219,7 +219,7 @@ public struct LudusaviManifestStore: Sendable {
             steamAppID: 588650,
             title: "Dead Cells",
             windowsPaths: ["<game>/save"],
-            macOSPaths: ["<home>/Library/Application Support/Dead Cells/save"],
+            macOSPaths: ["<game>/save", "<home>/Library/Application Support/Dead Cells/save"],
             usesSteamCloud: true
         ),
         LudusaviManifestEntry(
@@ -248,14 +248,21 @@ public struct LudusaviManifestStore: Sendable {
             steamAppID: 632470,
             title: "Disco Elysium",
             windowsPaths: ["<winLocalAppData>Low/ZAUM Studio/Disco Elysium/SaveGames"],
-            macOSPaths: ["<home>/Library/Application Support/com.zaumstudio.discoelysium/SaveGames"],
+            macOSPaths: [
+                "<home>/Library/Application Support/ZAUM Studio/Disco Elysium/SaveGames",
+                "<home>/Library/Application Support/com.zaumstudio.discoelysium/SaveGames",
+            ],
             usesSteamCloud: true
         ),
         LudusaviManifestEntry(
             steamAppID: 1868140,
             title: "DAVE THE DIVER",
             windowsPaths: ["<winLocalAppData>Low/nexon/DAVE THE DIVER/SteamSData"],
-            macOSPaths: ["<home>/Library/Application Support/com.nexon.davethediver/SteamSData"],
+            macOSPaths: [
+                "<home>/Library/Application Support/com.nexon.dave/DAVE THE DIVER/SData",
+                "<home>/Library/Application Support/nexon/DAVE THE DIVER/SData",
+                "<home>/Library/Application Support/nexon/DAVE THE DIVER/SteamSData",
+            ],
             usesSteamCloud: true
         ),
         LudusaviManifestEntry(
@@ -268,8 +275,15 @@ public struct LudusaviManifestStore: Sendable {
         LudusaviManifestEntry(
             steamAppID: 264710,
             title: "Subnautica",
-            windowsPaths: ["<winLocalAppData>Low/Unknown Worlds/Subnautica/Subnautica/SavedGames"],
-            macOSPaths: ["<home>/Library/Application Support/Unknown Worlds/Subnautica/Subnautica/SavedGames"],
+            windowsPaths: [
+                "<game>/SNAppData/SavedGames",
+                "<winLocalAppData>Low/Unknown Worlds/Subnautica/Subnautica/SavedGames",
+            ],
+            macOSPaths: [
+                "<game>/SNAppData/SavedGames",
+                "<game>/Subnautica.app/SNAppData/SavedGames",
+                "<home>/Library/Application Support/unity.Unknown Worlds.Subnautica/Subnautica/SavedGames",
+            ],
             usesSteamCloud: true
         ),
         LudusaviManifestEntry(
@@ -283,7 +297,10 @@ public struct LudusaviManifestStore: Sendable {
             steamAppID: 1627720,
             title: "Lies of P",
             windowsPaths: ["<game>/LiesofP/Saved/SaveGames"],
-            macOSPaths: ["<home>/Library/Application Support/Neowiz/LiesofP/Saved/SaveGames"],
+            macOSPaths: [
+                "<game>/LiesofP/Saved/SaveGames",
+                "<home>/Library/Containers/com.neowiz.game.lop/Data/Library/Application Support/Neowiz/LiesofP/Saved/SaveGames",
+            ],
             usesSteamCloud: true
         ),
         LudusaviManifestEntry(

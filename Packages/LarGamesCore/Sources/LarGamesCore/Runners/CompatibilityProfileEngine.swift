@@ -352,8 +352,7 @@ public struct CompatibilityProfileStore: Sendable {
             title: "Baldur's Gate 3",
             preferredBuild: .macOS,
             runnerID: .nativeMacOS,
-            launchArgs: ["--skip-launcher"],
-            notes: "Native Apple silicon Metal build; skips the external launcher."
+            notes: "Native Apple silicon Metal build. Add --skip-launcher in Steam launch options to bypass the Larian launcher."
         ),
         CompatibilityProfile(
             id: "steam-1145350-hades-2",
