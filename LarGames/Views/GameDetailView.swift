@@ -17,6 +17,7 @@ struct GameDetailView: View {
     @State private var coverImage: NSImage?
     @State private var logoImage: NSImage?
     @State private var showingOverrides = false
+    @State private var showingArtworkPicker = false
     @State private var launchNote: String?
 
     private var accentColor: Color {
@@ -32,24 +33,24 @@ struct GameDetailView: View {
     }
 
     private var heroArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var coverArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover])
-            ?? LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover], cacheRoot: appState.paths.artworkCacheDirectory)
+            ?? LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var logoArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.logo])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.logo], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var artworkTaskID: String {
         let heroTs = libraryGame.artwork[.hero]?.updatedAt.timeIntervalSince1970 ?? 0
-        let coverRecord = libraryGame.artwork[.cover] ?? libraryGame.artwork[.icon]
-        let coverTs = coverRecord?.updatedAt.timeIntervalSince1970 ?? 0
+        let coverTs = libraryGame.artwork[.cover]?.updatedAt.timeIntervalSince1970 ?? 0
+        let iconTs = libraryGame.artwork[.icon]?.updatedAt.timeIntervalSince1970 ?? 0
         let logoTs = libraryGame.artwork[.logo]?.updatedAt.timeIntervalSince1970 ?? 0
-        return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(coverArtworkPath ?? "")|\(coverTs)|\(logoArtworkPath ?? "")|\(logoTs)"
+        return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(coverArtworkPath ?? "")|\(coverTs)|\(iconTs)|\(logoArtworkPath ?? "")|\(logoTs)"
     }
 
     var body: some View {
@@ -77,6 +78,9 @@ struct GameDetailView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .modifier(SoftTopScrollEdgeEffect())
+        .sheet(isPresented: $showingArtworkPicker) {
+            ChangeArtworkSheet(appState: appState, libraryGame: libraryGame)
+        }
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
                 libraryGame: libraryGame,
@@ -344,7 +348,8 @@ struct GameDetailView: View {
                     libraryGame: libraryGame,
                     width: cardWidth,
                     height: cardHeight,
-                    isSelected: false
+                    isSelected: false,
+                    cacheRoot: appState.paths.artworkCacheDirectory
                 )
                 .shadow(color: palette.glow.opacity(0.22), radius: 14, y: 6)
 
@@ -433,6 +438,19 @@ struct GameDetailView: View {
                 .frame(height: 36)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                showingArtworkPicker = true
+            } label: {
+                Label("Change Artwork…", systemImage: "photo.on.rectangle.angled")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(secondaryText)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
             }
             .buttonStyle(.plain)
 

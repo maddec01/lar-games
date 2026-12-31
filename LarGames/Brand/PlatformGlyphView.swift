@@ -1,15 +1,67 @@
+import AppKit
 import LarGamesCore
 import SwiftUI
+
+private struct ConsoleArtPackPathKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+    var consoleArtPackPath: String? {
+        get { self[ConsoleArtPackPathKey.self] }
+        set { self[ConsoleArtPackPathKey.self] = newValue }
+    }
+}
 
 /// Bespoke, public-repo-safe minimalist geometric hardware silhouettes for every supported `PlatformSystem`.
 /// Built from pure SwiftUI `Shape` layers so every glyph natively inherits `.foregroundStyle` — including
 /// macOS sidebar tinting, automatic white selection inversion inside `List(.sidebar)`, and Light/Dark contrast.
+/// When a user configures an optional local Custom Console Art Pack in Settings → Artwork, renders the custom
+/// icon cleanly with seamless fallback to the built-in vector silhouette.
 struct PlatformGlyphView: View {
     let system: PlatformSystem
     var size: CGFloat = 15
     var color: Color? = nil
 
+    @Environment(\.consoleArtPackPath) private var customPackPath
+    @State private var customImage: NSImage?
+
     var body: some View {
+        Group {
+            if let customImage {
+                Image(nsImage: customImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: size, height: size)
+                    .accessibilityHidden(true)
+            } else {
+                vectorGlyph
+            }
+        }
+        .task(id: "\(system.rawValue)|\(customPackPath ?? "builtin")|\(Int(size))") {
+            guard let packRoot = customPackPath, !packRoot.isEmpty else {
+                customImage = nil
+                return
+            }
+            let targetSystem = system
+            let resolvedPath = await Task.detached(priority: .utility) {
+                ConsoleArtPackResolver.iconPath(for: targetSystem, in: packRoot)
+            }.value
+            guard !Task.isCancelled else { return }
+            guard let path = resolvedPath else {
+                customImage = nil
+                return
+            }
+            let maxPx = max(48, Int(size * 2.5))
+            let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: maxPx)
+            guard !Task.isCancelled else { return }
+            customImage = img
+        }
+    }
+
+    @ViewBuilder
+    private var vectorGlyph: some View {
         let lineWidth = max(1.1, size * 0.082)
         let strokeStyle = StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
 

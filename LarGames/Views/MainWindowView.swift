@@ -63,6 +63,7 @@ struct MainWindowView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var visibilityBeforeCouch: NavigationSplitViewVisibility?
     @State private var detailGameID: String?
+    @State private var artworkPickerGame: LibraryGame?
     @State private var couchDetailGameID: String?
     @State private var couchDetailAction: CouchDetailAction = .primary
     @State private var packedRows: [ShelfRow] = []
@@ -270,6 +271,10 @@ struct MainWindowView: View {
                 gamepad.mainWindow = window
             }
         )
+        .sheet(item: $artworkPickerGame) { game in
+            ChangeArtworkSheet(appState: appState, libraryGame: game)
+        }
+        .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .task {
             gamepad.onCommand = { command in
                 handleGamepadCommand(command)
@@ -472,6 +477,9 @@ struct MainWindowView: View {
                     packedRows: $packedRows,
                     onOpenDetail: { selected in
                         detailGameID = selected.id
+                    },
+                    onChangeArtwork: { selected in
+                        artworkPickerGame = selected
                     }
                 )
                 .focusable()
@@ -658,7 +666,9 @@ private struct CouchModeOverlayView: View {
         let detailGame = couchDetailGameID.flatMap { id in appState.games.first { $0.id == id } }
         let focusedGame = detailGame ?? MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
         let focusedHeroRecord = focusedGame?.artwork[.hero]
-        let focusedHeroPath = focusedHeroRecord.flatMap { LocalImageCache.resolveLocalPath(for: $0) }
+        let focusedHeroPath = focusedHeroRecord.flatMap {
+            LocalImageCache.resolveLocalPath(for: $0, cacheRoot: appState.paths.artworkCacheDirectory)
+        }
         let focusedHeroTaskID = "\(focusedHeroPath ?? "none")|\(focusedHeroRecord?.updatedAt.timeIntervalSince1970 ?? 0)"
         let focusedPalette = focusedGame.map { CollectorPalette.swatch(for: $0.game.syncID) }
 
@@ -801,7 +811,7 @@ private struct CouchModeOverlayView: View {
             for item in visibleGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],
                       record.width == nil || record.height == nil,
-                      let path = LocalImageCache.resolveLocalPath(for: record)
+                      let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory)
                 else { continue }
                 if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
                     guard !Task.isCancelled else { return }
@@ -906,7 +916,8 @@ private struct CouchModeOverlayView: View {
                                     libraryGame: item,
                                     width: cardWidth,
                                     height: rowHeight,
-                                    isSelected: isFocused
+                                    isSelected: isFocused,
+                                    cacheRoot: appState.paths.artworkCacheDirectory
                                 )
 
                                 // Uniform height & TV-legible size keep every card on a razor-flat horizontal baseline!
@@ -947,7 +958,8 @@ private struct CouchModeOverlayView: View {
                 libraryGame: game,
                 width: cardWidth,
                 height: cardHeight,
-                isSelected: false
+                isSelected: false,
+                cacheRoot: appState.paths.artworkCacheDirectory
             )
 
             VStack(alignment: .leading, spacing: 14) {
@@ -1082,7 +1094,7 @@ private struct CouchModeOverlayView: View {
             if let probed = probedAspects[item.id] {
                 return CGFloat(min(max(probed, 0.58), 2.15))
             }
-            if let path = LocalImageCache.resolveLocalPath(for: record),
+            if let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory),
                let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
                 return CGFloat(min(max(cached, 0.58), 2.15))
             }

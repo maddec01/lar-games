@@ -85,10 +85,14 @@ extension PlatformSystem {
 final class AppState {
     private static let displayPolicyKey = "works.lar.games.globalDisplayPolicy"
     private static let gridAspectModeKey = "works.lar.games.gridAspectMode"
+    private static let artworkProvidersKey = "works.lar.games.artworkProviders"
+    private static let customConsoleArtFolderKey = "works.lar.games.customConsoleArtFolder"
 
     let paths: LarGamesPaths
+    private let secretStore: any SecretStore
     private var repository: LibraryRepository?
     private var scanner: LibraryScannerCoordinator?
+    private var artworkManager: ArtworkManager?
     private var pendingRescan = false
 
     var games: [LibraryGame] = []
@@ -99,10 +103,14 @@ final class AppState {
     var filterMode: LibraryFilterMode = .all
     var sortMode: LibrarySortMode = .title
     var isScanning: Bool = false
+    var isScrapingArtwork: Bool = false
     var lastScanSummary: LibraryScanSummary?
     var statusMessage: String?
     var errorMessage: String?
     var isCouchModeActive: Bool = false
+    var artworkCacheBytes: Int64 = 0
+    /// Incremented whenever Keychain credentials change so Settings UI refreshes status badges cleanly.
+    var credentialsRevision: Int = 0
 
     var globalDisplayPolicy: DisplayPolicy {
         didSet {
@@ -116,43 +124,84 @@ final class AppState {
         }
     }
 
-    init(paths: LarGamesPaths = .defaultLocal()) {
+    var artworkProviderConfigs: [ArtworkProviderConfig] {
+        didSet {
+            if let data = try? JSONEncoder().encode(artworkProviderConfigs) {
+                UserDefaults.standard.set(data, forKey: Self.artworkProvidersKey)
+            }
+        }
+    }
+
+    var customConsoleArtFolderPath: String? {
+        didSet {
+            if let path = customConsoleArtFolderPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Self.customConsoleArtFolderKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customConsoleArtFolderKey)
+            }
+        }
+    }
+
+    init(paths: LarGamesPaths = .defaultLocal(), secretStore: any SecretStore = KeychainStore()) {
         self.paths = paths
+        self.secretStore = secretStore
         let savedPolicy = UserDefaults.standard.string(forKey: Self.displayPolicyKey)
             .flatMap(DisplayPolicy.init(rawValue:)) ?? .fullscreenWithMenuBar
         let savedAspect = UserDefaults.standard.string(forKey: Self.gridAspectModeKey)
             .flatMap(GridAspectMode.init(rawValue:)) ?? .nativeBoxShape
+        let savedConfigs: [ArtworkProviderConfig] = {
+            guard let data = UserDefaults.standard.data(forKey: Self.artworkProvidersKey),
+                  let decoded = try? JSONDecoder().decode([ArtworkProviderConfig].self, from: data)
+            else { return ArtworkProviderConfig.defaultConfigs }
+            return ArtworkProviderConfig.reconciled(decoded)
+        }()
+        let savedConsoleArt = UserDefaults.standard.string(forKey: Self.customConsoleArtFolderKey)
+
         self.globalDisplayPolicy = savedPolicy
         self.gridAspectMode = savedAspect
+        self.artworkProviderConfigs = savedConfigs
+        self.customConsoleArtFolderPath = savedConsoleArt
 
         do {
             let db = try SQLiteDatabase(path: paths.databaseURL.path)
             let repo = LibraryRepository(database: db)
             self.repository = repo
             self.scanner = LibraryScannerCoordinator(repository: repo)
+            let cache = ArtworkDiskCache(rootDirectory: paths.artworkCacheDirectory)
+            self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: secretStore)
         } catch {
             self.errorMessage = "Could not open local library database: \(error.localizedDescription)"
         }
     }
 
-    /// Preview/screenshot initializer with pre-populated in-memory state (zero disk I/O).
+    /// Preview/screenshot initializer with pre-populated in-memory state (zero disk or Keychain I/O).
     init(
         previewGames: [LibraryGame],
         previewFolders: [LibraryFolder] = [],
         displayPolicy: DisplayPolicy = .fullscreenWithMenuBar,
-        gridAspectMode: GridAspectMode = .nativeBoxShape
+        gridAspectMode: GridAspectMode = .nativeBoxShape,
+        artworkProviderConfigs: [ArtworkProviderConfig] = ArtworkProviderConfig.defaultConfigs,
+        previewSecrets: [String: String] = [:],
+        previewCacheBytes: Int64 = 18_400_000,
+        customConsoleArtFolderPath: String? = nil
     ) {
         self.paths = .defaultLocal()
+        self.secretStore = InMemorySecretStore(initial: previewSecrets)
         self.repository = nil
         self.scanner = nil
+        self.artworkManager = nil
         self.games = previewGames
         self.folders = previewFolders
         self.globalDisplayPolicy = displayPolicy
         self.gridAspectMode = gridAspectMode
+        self.artworkProviderConfigs = ArtworkProviderConfig.reconciled(artworkProviderConfigs)
+        self.artworkCacheBytes = previewCacheBytes
+        self.customConsoleArtFolderPath = customConsoleArtFolderPath
     }
 
     func bootstrap() async {
         await reloadFromDatabase()
+        await refreshArtworkCacheUsage()
         await scanLibrary()
     }
 
@@ -293,6 +342,138 @@ final class AppState {
         }
     }
 
+    // MARK: - Artwork Providers, Credentials & Cache
+
+    func fetchArtworkCandidates(for game: LibraryGame, slot: ArtworkSlot) async -> ArtworkFetchReport {
+        guard let artworkManager else {
+            return ArtworkFetchReport(candidates: [], providerErrors: [:])
+        }
+        return await artworkManager.fetchCandidates(for: game, slot: slot, configs: artworkProviderConfigs)
+    }
+
+    func applyArtworkCandidate(_ candidate: ArtworkCandidate, for game: LibraryGame, isUserOverride: Bool = true) async -> String? {
+        guard let artworkManager else { return "Artwork manager is unavailable." }
+        do {
+            _ = try await artworkManager.applyCandidate(candidate, for: game, isUserOverride: isUserOverride)
+            await reloadFromDatabase()
+            await refreshArtworkCacheUsage()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func applyCustomArtworkFile(url: URL, for game: LibraryGame, slot: ArtworkSlot) async -> String? {
+        guard let artworkManager else { return "Artwork manager is unavailable." }
+        do {
+            _ = try await artworkManager.applyCustomLocalImage(at: url, for: game, slot: slot)
+            await reloadFromDatabase()
+            await refreshArtworkCacheUsage()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func resetArtworkSlot(_ slot: ArtworkSlot, for game: LibraryGame) async -> String? {
+        guard let artworkManager else { return "Artwork manager is unavailable." }
+        do {
+            _ = try await artworkManager.resetSlot(slot, for: game, configs: artworkProviderConfigs)
+            await reloadFromDatabase()
+            await refreshArtworkCacheUsage()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func scrapeArtwork(for game: LibraryGame) async -> ArtworkScrapeSummary? {
+        guard let artworkManager else { return nil }
+        isScrapingArtwork = true
+        defer { isScrapingArtwork = false }
+        let summary = await artworkManager.scrapeAllSlots(for: game, configs: artworkProviderConfigs, overwriteNonUser: true)
+        await reloadFromDatabase()
+        await refreshArtworkCacheUsage()
+        return summary
+    }
+
+    func toggleArtworkProvider(_ id: ArtworkProviderID, enabled: Bool) {
+        var next = artworkProviderConfigs
+        if let idx = next.firstIndex(where: { $0.providerID == id }) {
+            next[idx].isEnabled = enabled
+            artworkProviderConfigs = next
+        }
+    }
+
+    func moveArtworkProvider(_ id: ArtworkProviderID, offset: Int) {
+        var next = artworkProviderConfigs
+        guard let idx = next.firstIndex(where: { $0.providerID == id }) else { return }
+        let dest = min(max(idx + offset, 0), next.count - 1)
+        guard dest != idx else { return }
+        let item = next.remove(at: idx)
+        next.insert(item, at: dest)
+        artworkProviderConfigs = next
+    }
+
+    func hasCredentials(for providerID: ArtworkProviderID) -> Bool {
+        _ = credentialsRevision
+        switch providerID {
+        case .local, .steamCDN, .libretroThumbnails, .userCustom:
+            return true
+        case .retroAchievements:
+            return secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
+                && secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsToken)
+        case .steamGridDB:
+            return secretStore.hasSecret(forAccount: KeychainAccount.steamGridDBAPIKey)
+        case .screenScraper:
+            return secretStore.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
+                && secretStore.hasSecret(forAccount: KeychainAccount.screenScraperPassword)
+        case .igdb:
+            return secretStore.hasSecret(forAccount: KeychainAccount.igdbClientID)
+                && secretStore.hasSecret(forAccount: KeychainAccount.igdbClientSecret)
+        }
+    }
+
+    func saveSecret(_ value: String, forAccount account: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Credential value cannot be empty." }
+        do {
+            try secretStore.setSecret(trimmed, forAccount: account)
+            credentialsRevision += 1
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func deleteSecrets(forAccounts accounts: [String]) -> String? {
+        do {
+            for account in accounts {
+                try secretStore.deleteSecret(forAccount: account)
+            }
+            credentialsRevision += 1
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func refreshArtworkCacheUsage() async {
+        guard let artworkManager else { return }
+        artworkCacheBytes = await artworkManager.cacheDiskUsageBytes()
+    }
+
+    func clearArtworkCache() async {
+        guard let artworkManager else { return }
+        do {
+            try await artworkManager.clearAutomatedCache()
+            await reloadFromDatabase()
+            await refreshArtworkCacheUsage()
+        } catch {
+            self.errorMessage = "Could not clear artwork cache: \(error.localizedDescription)"
+        }
+    }
+
     func dismissError() {
         errorMessage = nil
     }
@@ -368,5 +549,9 @@ final class AppState {
             return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
         }
         return "\(max(1, minutes))m"
+    }
+
+    static func formatByteCount(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
     }
 }

@@ -17,8 +17,8 @@ final class LocalImageCache: @unchecked Sendable {
 
     private let aspectCache = NSCache<NSString, NSNumber>()
 
-    /// Resolves an artwork record to a local file path (supporting both future relative `ArtworkCache/` paths
-    /// and local source file paths discovered by scanners).
+    /// Resolves an artwork record to a local file path (supporting both relative `ArtworkCache/` paths
+    /// with strict cache-root confinement and local source file paths discovered by scanners).
     static func resolveLocalPath(
         for record: GameArtworkRecord?,
         cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
@@ -26,7 +26,11 @@ final class LocalImageCache: @unchecked Sendable {
         guard let record else { return nil }
         if let rel = record.localCachePath, !rel.isEmpty {
             if rel.hasPrefix("/") { return rel }
-            return cacheRoot.appendingPathComponent(rel).path
+            let normalizedRoot = cacheRoot.standardizedFileURL
+            let candidate = normalizedRoot.appendingPathComponent(rel).standardizedFileURL
+            let prefix = normalizedRoot.path.hasSuffix("/") ? normalizedRoot.path : normalizedRoot.path + "/"
+            guard candidate.path.hasPrefix(prefix) else { return nil }
+            return candidate.path
         }
         if let source = record.sourceURL, source.hasPrefix("/") {
             return source
@@ -187,8 +191,11 @@ struct GameCoverArtworkView: View {
     let width: CGFloat
     let height: CGFloat
     let isSelected: Bool
+    var cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
     var onOpenDetail: (() -> Void)? = nil
     var onToggleFavorite: (() -> Void)? = nil
+    var onChangeArtwork: (() -> Void)? = nil
+    var onRescrapeArtwork: (() -> Void)? = nil
     var onHideGame: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -206,10 +213,10 @@ struct GameCoverArtworkView: View {
     }
 
     private var artworkSourcePath: String? {
-        if let coverPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover]) {
+        if let coverPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover], cacheRoot: cacheRoot) {
             return coverPath
         }
-        if let iconPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon]) {
+        if let iconPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon], cacheRoot: cacheRoot) {
             return iconPath
         }
         if let primary = libraryGame.primaryInstallation,
@@ -401,6 +408,15 @@ struct GameCoverArtworkView: View {
                         onToggleFavorite()
                     }
                 }
+                if onChangeArtwork != nil || onRescrapeArtwork != nil {
+                    Divider()
+                    if let onChangeArtwork {
+                        Button("Change Artwork…") { onChangeArtwork() }
+                    }
+                    if let onRescrapeArtwork {
+                        Button("Re-scrape Artwork") { onRescrapeArtwork() }
+                    }
+                }
                 if !libraryGame.isInstalled, let onHideGame {
                     Divider()
                     Button("Remove from Library", role: .destructive) { onHideGame() }
@@ -478,6 +494,7 @@ struct LibraryGridView: View {
     @Bindable var appState: AppState
     @Binding var packedRows: [ShelfRow]
     let onOpenDetail: (LibraryGame) -> Void
+    var onChangeArtwork: ((LibraryGame) -> Void)? = nil
 
     nonisolated static let shelfSpacing: CGFloat = 18
     nonisolated static let horizontalPadding: CGFloat = 24
@@ -502,7 +519,7 @@ struct LibraryGridView: View {
             .compactMap { item -> String? in
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon] else { return nil }
                 if let w = record.width, let h = record.height, w > 0, h > 0 { return nil }
-                guard let path = LocalImageCache.resolveLocalPath(for: record) else { return nil }
+                guard let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory) else { return nil }
                 return "\(item.id)=\(path)#\(record.updatedAt.timeIntervalSince1970)"
             }
             .joined(separator: "|")
@@ -581,7 +598,7 @@ struct LibraryGridView: View {
             for item in displayedGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],
                       record.width == nil || record.height == nil,
-                      let path = LocalImageCache.resolveLocalPath(for: record)
+                      let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory)
                 else { continue }
                 if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
                     guard !Task.isCancelled else { return }
@@ -603,12 +620,19 @@ struct LibraryGridView: View {
                 width: entry.width,
                 height: artworkHeight,
                 isSelected: appState.selectedGameID == item.id,
+                cacheRoot: appState.paths.artworkCacheDirectory,
                 onOpenDetail: {
                     appState.selectedGameID = item.id
                     onOpenDetail(item)
                 },
                 onToggleFavorite: {
                     Task { await appState.toggleFavorite(gameID: item.id) }
+                },
+                onChangeArtwork: onChangeArtwork.map { handler in
+                    { handler(item) }
+                },
+                onRescrapeArtwork: {
+                    Task { _ = await appState.scrapeArtwork(for: item) }
                 },
                 onHideGame: {
                     Task { await appState.hideGame(gameID: item.id) }
@@ -673,6 +697,15 @@ struct LibraryGridView: View {
             Button(item.game.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
                 Task { await appState.toggleFavorite(gameID: item.id) }
             }
+            Divider()
+            if let onChangeArtwork {
+                Button("Change Artwork…") {
+                    onChangeArtwork(item)
+                }
+            }
+            Button("Re-scrape Artwork") {
+                Task { _ = await appState.scrapeArtwork(for: item) }
+            }
             if !item.isInstalled {
                 Divider()
                 Button("Remove from Library", role: .destructive) {
@@ -714,7 +747,7 @@ struct LibraryGridView: View {
                     map[item.id] = Double(w) / Double(h)
                 } else if let probed = probedAspects[item.id] {
                     map[item.id] = probed
-                } else if let path = LocalImageCache.resolveLocalPath(for: record),
+                } else if let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory),
                           let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
                     map[item.id] = cached
                 }
