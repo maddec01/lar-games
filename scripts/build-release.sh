@@ -2,7 +2,8 @@
 # Builds Lar Games as an Apple silicon (arm64) macOS app, packages a .dmg
 # (with Applications shortcut) and .zip, writes SHA256SUMS, and (when signed)
 # signs with Developer ID + hardened runtime, notarizes, staples, and generates
-# the EdDSA-signed Sparkle appcast.xml.
+# the EdDSA-signed Sparkle appcast.xml using the checksum-verified SwiftPM
+# Sparkle artifact.
 #
 # Usage:
 #   bash scripts/build-release.sh [--unsigned] [--version <v>] [--build-number <n>]
@@ -13,8 +14,6 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Lar Games"
 ARTIFACT_PREFIX="lar-games"
-SPARKLE_VERSION="2.10.1"
-SPARKLE_TARBALL_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
 GITHUB_REPO="maddec01/lar-games"
 
 UNSIGNED=0
@@ -128,6 +127,10 @@ BUILT_APP="$DERIVED_DATA/Build/Products/Release/${APP_NAME}.app"
 STAGE_APP="$WORK_DIR/${APP_NAME}.app"
 cp -R "$BUILT_APP" "$STAGE_APP"
 
+echo "==> Embedding third-party notices (including Sparkle license)..."
+mkdir -p "$STAGE_APP/Contents/Resources"
+cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE_APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+
 echo "==> Updating bundle version metadata..."
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$STAGE_APP/Contents/Info.plist"
@@ -177,11 +180,11 @@ if [[ "$UNSIGNED" -eq 0 ]]; then
     codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$IDENTITY" "$@"
   }
 
-  # Sign Sparkle nested components inside-out.
+  # Sign Sparkle nested components inside-out, preserving XPC sandbox entitlements.
   SPARKLE_FW="$STAGE_APP/Contents/Frameworks/Sparkle.framework"
   if [[ -d "$SPARKLE_FW/Versions/B/XPCServices" ]]; then
     for xpc in "$SPARKLE_FW"/Versions/B/XPCServices/*.xpc; do
-      [[ -e "$xpc" ]] && sign_item "$xpc"
+      [[ -e "$xpc" ]] && sign_item --preserve-metadata=entitlements "$xpc"
     done
   fi
   [[ -e "$SPARKLE_FW/Versions/B/Updater.app" ]] && sign_item "$SPARKLE_FW/Versions/B/Updater.app"
@@ -198,7 +201,7 @@ else
   SPARKLE_FW="$STAGE_APP/Contents/Frameworks/Sparkle.framework"
   if [[ -d "$SPARKLE_FW/Versions/B/XPCServices" ]]; then
     for xpc in "$SPARKLE_FW"/Versions/B/XPCServices/*.xpc; do
-      [[ -e "$xpc" ]] && codesign --force --sign - "$xpc"
+      [[ -e "$xpc" ]] && codesign --force --preserve-metadata=entitlements --sign - "$xpc"
     done
   fi
   [[ -e "$SPARKLE_FW/Versions/B/Updater.app" ]] && codesign --force --sign - "$SPARKLE_FW/Versions/B/Updater.app"
@@ -272,17 +275,18 @@ if [[ "$UNSIGNED" -eq 0 ]]; then
     --wait
   xcrun stapler staple "$DMG_PATH"
 
-  echo "==> Generating EdDSA-signed Sparkle appcast.xml..."
-  SPARKLE_TOOLS_DIR="$WORK_DIR/sparkle-tools"
-  mkdir -p "$SPARKLE_TOOLS_DIR"
-  curl -fsSL "$SPARKLE_TARBALL_URL" -o "$WORK_DIR/Sparkle.tar.xz"
-  tar -xf "$WORK_DIR/Sparkle.tar.xz" -C "$SPARKLE_TOOLS_DIR"
+  echo "==> Generating EdDSA-signed Sparkle appcast.xml using SwiftPM-verified generate_appcast..."
+  GENERATE_APPCAST="$DERIVED_DATA/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
+  if [[ ! -x "$GENERATE_APPCAST" ]]; then
+    echo "build-release: expected SwiftPM Sparkle tool at $GENERATE_APPCAST" >&2
+    exit 1
+  fi
 
   APPCAST_STAGE="$WORK_DIR/appcast-stage"
   mkdir -p "$APPCAST_STAGE"
   cp "$ZIP_PATH" "$APPCAST_STAGE/$ZIP_NAME"
 
-  printf '%s' "$SPARKLE_EDDSA_PRIVATE_KEY" | "$SPARKLE_TOOLS_DIR/bin/generate_appcast" \
+  printf '%s' "$SPARKLE_EDDSA_PRIVATE_KEY" | "$GENERATE_APPCAST" \
     --ed-key-file - \
     --download-url-prefix "https://github.com/${GITHUB_REPO}/releases/download/${TAG}/" \
     -o "$OUTPUT_DIR/appcast.xml" \

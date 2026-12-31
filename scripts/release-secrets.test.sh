@@ -4,6 +4,8 @@ set -euo pipefail
 
 WIZARD="$(cd "$(dirname "$0")" && pwd)/release-secrets.sh"
 REPO_PATH=repos/maddec01/lar-games/environments/release
+TMP_DIRS=()
+trap 'rm -rf "${TMP_DIRS[@]}"' EXIT
 
 failures=0
 pass() { printf 'ok   %s\n' "$1"; }
@@ -51,6 +53,7 @@ run_wizard() {
   files=$(mktemp -d)
   dir=$(mktemp -d)
   logs=$(mktemp -d)
+  TMP_DIRS+=("$bin" "$files" "$dir" "$logs")
   printf '%s' "$P12_BODY" >"$files/lar.p12"
   printf '%s' "$P8_BODY" >"$files/AuthKey_ABC123.p8"
   printf '%s\n' "$SPARKLE_KEY" >"$files/sparkle_private.key"

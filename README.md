@@ -2,6 +2,8 @@
 
 All your games, native on Mac.
 
+> **Status:** Lar Games is under active development (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.md](docs/SPEC.md) for the milestone roadmap).
+
 Lar Games is a native Apple silicon Mac app for playing your entire Steam library (macOS and Windows) alongside your console and handheld emulators in one consistent interface — with unified playtime, Steam and RetroAchievements, automatic save backups, and a single display policy across everything you play.
 
 Install one app, point at your libraries or sign in to Steam, and press Play.
@@ -66,7 +68,7 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
 
 - Your SQLite library database, playtime history, compatibility overrides, and save snapshots stay on your Mac (only immutable Save Vault blobs and manifests are written to an optional iCloud Drive or custom sync folder).
 - Steam Web API and RetroAchievements credentials are stored in the macOS Keychain (RetroAchievements passwords are exchanged once for a session token and discarded). When launching RetroArch with RetroAchievements enabled, `cheevos_username` and `cheevos_token` are passed via an isolated ephemeral `0600` `--config` file with `config_save_on_exit = "false"` that is deleted immediately on exit — leaving your real `retroarch.cfg` untouched even on manual save.
-- Network requests go only to the services you connect (Valve/Steam, RetroAchievements, artwork providers, and pinned runtime/emulator releases). There is no analytics, no tracking, and no Lar relay.
+- Network requests go only to GitHub Releases for configurable Sparkle 2 app updates (enabled by default in signed builds, toggleable in Settings) and the services you connect (Valve/Steam, RetroAchievements, artwork providers, and pinned runtime/emulator releases). There is no analytics, no tracking, and no Lar relay.
 
 ## Get started
 

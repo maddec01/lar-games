@@ -4,11 +4,16 @@ const {
     nightlyDate,
     parseInfoPlistVersion,
     parseRemoteTags,
+    hasCompleteReleaseAssets,
     planRelease,
     outputLines,
 } = require('./release-plan.cjs');
 
 const HEAD = 'a'.repeat(40);
+const COMPLETE_RELEASE = {
+    draft: false,
+    assets: ['lar-games-0.1.0-arm64.dmg', 'lar-games-0.1.0-arm64.zip', 'appcast.xml', 'SHA256SUMS'],
+};
 
 function ciRun(overrides = {}) {
     return { status: 'completed', conclusion: 'success', ...overrides };
@@ -21,7 +26,7 @@ function git({ versions = {}, offMain = [] } = {}) {
     };
 }
 
-function nightly(run = ciRun(), tags = [], gitState) {
+function nightly(run = ciRun(), tags = [], gitState, extra = {}) {
     return planRelease({
         channel: 'nightly',
         headSha: HEAD,
@@ -30,11 +35,12 @@ function nightly(run = ciRun(), tags = [], gitState) {
         date: '20261023',
         tags,
         ...git(gitState),
+        ...extra,
     });
 }
 
-function stable(tags, gitState) {
-    return planRelease({ channel: 'stable', runNumber: 60, date: '20261024', tags, ...git(gitState) });
+function stable(tags, gitState, extra = {}) {
+    return planRelease({ channel: 'stable', runNumber: 60, date: '20261024', tags, ...git(gitState), ...extra });
 }
 
 test('reads CFBundleShortVersionString from Info.plist XML', () => {
@@ -52,6 +58,7 @@ test('reads CFBundleShortVersionString from Info.plist XML', () => {
 test("publishes a Nightly of main's head", () => {
     assert.deepEqual(nightly(), {
         publish: true,
+        refreshFeed: false,
         channel: 'nightly',
         version: '0.1.0-nightly.20261023.57',
         buildNumber: '57',
@@ -87,27 +94,71 @@ test('a Nightly fails when CI has not finished on the head', () => {
     }
 });
 
-test('skips a head that already has a Nightly', () => {
-    const plan = nightly(ciRun(), [{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }]);
+test('skips a head that already has a complete synced Nightly', () => {
+    const plan = nightly(
+        ciRun(),
+        [{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }],
+        undefined,
+        {
+            releasesByTag: { 'v0.1.0-nightly.20261023.56': COMPLETE_RELEASE },
+            nightlyFeedSynced: true,
+        },
+    );
 
     assert.equal(plan.publish, false);
+    assert.equal(plan.refreshFeed, false);
     assert.match(plan.reason, /already has Nightly v0\.1\.0-nightly\.20261023\.56/);
+});
+
+test('refreshes nightly-feed when a Nightly release is complete but the rolling feed was stranded', () => {
+    const plan = nightly(
+        ciRun(),
+        [{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }],
+        undefined,
+        {
+            releasesByTag: { 'v0.1.0-nightly.20261023.56': COMPLETE_RELEASE },
+            nightlyFeedSynced: false,
+        },
+    );
+
+    assert.equal(plan.publish, false);
+    assert.equal(plan.refreshFeed, true);
+    assert.equal(plan.tag, 'v0.1.0-nightly.20261023.56');
+    assert.equal(plan.sha, HEAD);
+});
+
+test('fails a Nightly retry when an existing tag has incomplete release assets', () => {
+    assert.throws(
+        () =>
+            nightly(
+                ciRun(),
+                [{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }],
+                undefined,
+                { releasesByTag: { 'v0.1.0-nightly.20261023.56': { draft: false, assets: ['SHA256SUMS'] } } },
+            ),
+        /assets are incomplete/,
+    );
 });
 
 test('publishes a Nightly when only a Stable Release tag points at the commit', () => {
     assert.equal(nightly(ciRun(), [{ name: 'v0.0.9', sha: HEAD }]).publish, true);
 });
 
-test('a Stable Release rebuilds the latest Nightly commit', () => {
-    const plan = stable([
-        { name: 'v0.0.9', sha: 'f'.repeat(40) },
-        { name: 'v0.1.0-nightly.20261023.9', sha: 'b'.repeat(40) },
-        { name: 'v0.1.0-nightly.20261023.10', sha: 'c'.repeat(40) },
-        { name: 'v0.1.0-nightly.20261022.58', sha: 'd'.repeat(40) },
-    ]);
+test('a Stable Release rebuilds the latest complete Nightly commit', () => {
+    const plan = stable(
+        [
+            { name: 'v0.0.9', sha: 'f'.repeat(40) },
+            { name: 'v0.1.0-nightly.20261023.9', sha: 'b'.repeat(40) },
+            { name: 'v0.1.0-nightly.20261023.10', sha: 'c'.repeat(40) },
+            { name: 'v0.1.0-nightly.20261022.58', sha: 'd'.repeat(40) },
+        ],
+        undefined,
+        { releasesByTag: { 'v0.1.0-nightly.20261023.10': COMPLETE_RELEASE } },
+    );
 
     assert.deepEqual(plan, {
         publish: true,
+        refreshFeed: false,
         channel: 'stable',
         version: '0.1.0',
         buildNumber: '60',
@@ -117,6 +168,18 @@ test('a Stable Release rebuilds the latest Nightly commit', () => {
         makeLatest: true,
         feed: 'appcast.xml',
     });
+});
+
+test('a Stable Release rejects a bare or incomplete Nightly tag', () => {
+    assert.equal(hasCompleteReleaseAssets(COMPLETE_RELEASE), true);
+    assert.equal(hasCompleteReleaseAssets({ draft: true, assets: COMPLETE_RELEASE.assets }), false);
+    assert.throws(
+        () =>
+            stable([{ name: 'v0.1.0-nightly.20261023.10', sha: 'c'.repeat(40) }], undefined, {
+                releasesByTag: {},
+            }),
+        /does not have a complete GitHub Release/,
+    );
 });
 
 test('a Stable Release fails when its tag exists', () => {
@@ -196,11 +259,19 @@ test('reads tags and their commits from git ls-remote, peeling annotated tags', 
 });
 
 test('writes the plan as GITHUB_OUTPUT lines', () => {
-    assert.equal(outputLines({ publish: false, reason: 'nothing to do' }), 'publish=false\nreason=nothing to do\n');
+    assert.equal(
+        outputLines({ publish: false, refreshFeed: false, reason: 'nothing to do' }),
+        'publish=false\nrefresh_feed=false\nreason=nothing to do\n',
+    );
+    assert.equal(
+        outputLines({ publish: false, refreshFeed: true, tag: 'v0.1.0-nightly.20261023.57', sha: HEAD, reason: 'refresh' }),
+        `publish=false\nrefresh_feed=true\ntag=v0.1.0-nightly.20261023.57\nsha=${HEAD}\nreason=refresh\n`,
+    );
     assert.equal(
         outputLines(nightly()),
         [
             'publish=true',
+            'refresh_feed=false',
             'channel=nightly',
             'version=0.1.0-nightly.20261023.57',
             'build_number=57',

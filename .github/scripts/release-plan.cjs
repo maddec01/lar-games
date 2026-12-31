@@ -38,7 +38,18 @@ function parseRemoteTags(text) {
     return [...tags].map(([name, sha]) => ({ name, sha }));
 }
 
-function latestNightly(tags) {
+function hasCompleteReleaseAssets(release) {
+    if (!release || release.draft) return false;
+    const names = (release.assets || []).map((a) => (typeof a === 'string' ? a : a.name));
+    return (
+        names.some((n) => n.endsWith('.dmg')) &&
+        names.some((n) => n.endsWith('.zip')) &&
+        names.includes('appcast.xml') &&
+        names.includes('SHA256SUMS')
+    );
+}
+
+function sortedNightlies(tags) {
     const key = (tag) => {
         const { date, run } = NIGHTLY_TAG.exec(tag.name).groups;
 
@@ -52,7 +63,7 @@ function latestNightly(tags) {
             const [bDate, bRun] = key(b);
 
             return bDate - aDate || bRun - aRun;
-        })[0];
+        });
 }
 
 // The Release builds the commit's own version, read without running its code.
@@ -70,12 +81,36 @@ function releaseVersion(sha, { isOnMain, versionAt }) {
 }
 
 // ciRun is CI's latest run for headSha on a push to main, or null when there is none.
-function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, versionAt }) {
+// releasesByTag (optional): Map/object of tag -> { draft, assets: string[] }
+// nightlyFeedSynced (optional): boolean indicating whether nightly-feed already matches existing Nightly's appcast.
+function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, versionAt, releasesByTag, nightlyFeedSynced }) {
     const short = sha.slice(0, 12);
     const existing = tags.find((tag) => tag.sha === sha && NIGHTLY_TAG.test(tag.name));
 
-    if (existing)
-        return { publish: false, reason: `commit ${short} already has Nightly ${existing.name}; nothing to publish` };
+    if (existing) {
+        if (releasesByTag) {
+            const release = releasesByTag[existing.name];
+            if (!hasCompleteReleaseAssets(release)) {
+                throw new Error(
+                    `Nightly tag ${existing.name} on ${short} exists but its GitHub Release assets are incomplete; delete or repair ${existing.name} before retrying.`,
+                );
+            }
+            if (nightlyFeedSynced === false) {
+                return {
+                    publish: false,
+                    refreshFeed: true,
+                    tag: existing.name,
+                    sha,
+                    reason: `commit ${short} already has complete Nightly ${existing.name}, refreshing nightly-feed`,
+                };
+            }
+        }
+        return {
+            publish: false,
+            refreshFeed: false,
+            reason: `commit ${short} already has Nightly ${existing.name}; nothing to publish`,
+        };
+    }
 
     if (ciRun?.status !== 'completed') throw new Error(`CI has not finished on ${short}; try again when it has.`);
 
@@ -86,6 +121,7 @@ function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, ver
 
     return {
         publish: true,
+        refreshFeed: false,
         channel: 'nightly',
         version: nightlyVersion,
         buildNumber: String(runNumber),
@@ -97,12 +133,19 @@ function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, ver
     };
 }
 
-function planStable({ runNumber, tags, isOnMain, versionAt }) {
-    const nightly = latestNightly(tags);
+function planStable({ runNumber, tags, isOnMain, versionAt, releasesByTag }) {
+    const nightlies = sortedNightlies(tags);
+    const latest = nightlies[0];
 
-    if (!nightly) throw new Error('There is no Nightly yet; a Stable Release rebuilds the latest Nightly commit.');
+    if (!latest) throw new Error('There is no Nightly yet; a Stable Release rebuilds the latest Nightly commit.');
 
-    const version = releaseVersion(nightly.sha, { isOnMain, versionAt });
+    if (releasesByTag && !hasCompleteReleaseAssets(releasesByTag[latest.name])) {
+        throw new Error(
+            `Latest Nightly ${latest.name} does not have a complete GitHub Release (.dmg, .zip, appcast.xml, SHA256SUMS); publish a complete Nightly before promoting Stable.`,
+        );
+    }
+
+    const version = releaseVersion(latest.sha, { isOnMain, versionAt });
     const tag = `v${version}`;
 
     if (tags.some((t) => t.name === tag)) {
@@ -113,20 +156,18 @@ function planStable({ runNumber, tags, isOnMain, versionAt }) {
 
     return {
         publish: true,
+        refreshFeed: false,
         channel: 'stable',
         version,
         buildNumber: String(runNumber),
         tag,
-        sha: nightly.sha,
+        sha: latest.sha,
         prerelease: false,
         makeLatest: true,
         feed: 'appcast.xml',
     };
 }
 
-// tags: [{ name, sha }] with sha the commit each tag points at.
-// isOnMain(sha) tells whether main contains the commit; versionAt(sha) reads the
-// app version from Info.plist at it.
 function planRelease(input) {
     if (input.channel === 'nightly') return planNightly(input);
 
@@ -139,6 +180,7 @@ function outputLines(plan) {
     const entries = plan.publish
         ? [
               ['publish', true],
+              ['refresh_feed', false],
               ['channel', plan.channel],
               ['version', plan.version],
               ['build_number', plan.buildNumber],
@@ -150,13 +192,23 @@ function outputLines(plan) {
           ]
         : [
               ['publish', false],
+              ['refresh_feed', Boolean(plan.refreshFeed)],
+              ...(plan.tag ? [['tag', plan.tag]] : []),
+              ...(plan.sha ? [['sha', plan.sha]] : []),
               ['reason', plan.reason],
           ];
 
     return entries.map(([key, value]) => `${key}=${value}\n`).join('');
 }
 
-module.exports = { nightlyDate, parseInfoPlistVersion, parseRemoteTags, planRelease, outputLines };
+module.exports = {
+    nightlyDate,
+    parseInfoPlistVersion,
+    parseRemoteTags,
+    hasCompleteReleaseAssets,
+    planRelease,
+    outputLines,
+};
 
 if (require.main === module) {
     const fs = require('node:fs');
@@ -165,12 +217,20 @@ if (require.main === module) {
     let plan;
 
     try {
+        const releasesByTag = env.RELEASES_JSON ? JSON.parse(env.RELEASES_JSON) : undefined;
+        const nightlyFeedSynced =
+            env.NIGHTLY_FEED_SYNCED === undefined || env.NIGHTLY_FEED_SYNCED === ''
+                ? undefined
+                : env.NIGHTLY_FEED_SYNCED === 'true';
+
         plan = planRelease({
             channel: env.CHANNEL,
             headSha: env.HEAD_SHA,
             ciRun: JSON.parse(env.CI_RUN || 'null'),
             runNumber: Number(env.GITHUB_RUN_NUMBER),
             date: nightlyDate(new Date()),
+            releasesByTag,
+            nightlyFeedSynced,
             isOnMain: (sha) => {
                 try {
                     execFileSync('git', ['merge-base', '--is-ancestor', sha, 'origin/main'], { stdio: 'ignore' });

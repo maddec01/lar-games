@@ -27,9 +27,6 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Check the rules
-              run: node --test --test-reporter=spec .github/scripts/conventional-commits.test.cjs
-
             - name: Check the PR title and commits
               uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
               with:

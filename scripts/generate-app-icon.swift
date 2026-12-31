@@ -144,8 +144,8 @@ func renderIcon(pixelSize: Int) -> CGImage {
     let dpadCX: CGFloat = X0 + 20.5
     let dpadCY: CGFloat = 38.0
     let cutoutPath = CGMutablePath()
-    cutoutPath.addPath(makeRoundedRect(CGRect(x: dpadCX - dpadLen / 2, y: dpadCY - dpadArm / 2, width: dpadLen, height: dpadArm), radius: 2.0))
-    cutoutPath.addPath(makeRoundedRect(CGRect(x: dpadCX - dpadArm / 2, y: dpadCY - dpadLen / 2, width: dpadArm, height: dpadLen), radius: 2.0))
+    cutoutPath.addPath(makeRoundedRect(CGRect(x: dpadCX - dpadLen / 2, y: dpadCY - dpadArm / 2, width: dpadLen, height: dpadArm), radius: dpadArm * blockCornerRatio))
+    cutoutPath.addPath(makeRoundedRect(CGRect(x: dpadCX - dpadArm / 2, y: dpadCY - dpadLen / 2, width: dpadArm, height: dpadLen), radius: dpadArm * blockCornerRatio))
     // Action button dots (A/B diagonal)
     cutoutPath.addEllipse(in: CGRect(x: X0 + 42.5 - 5.2, y: 18.0 - 5.2, width: 10.4, height: 10.4))
     cutoutPath.addEllipse(in: CGRect(x: X0 + 48.0 - 5.2, y: 31.5 - 5.2, width: 10.4, height: 10.4))

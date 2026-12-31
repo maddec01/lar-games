@@ -4,7 +4,6 @@ import Sparkle
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var updaterController: SPUStandardUpdaterController?
-    private let autoUpdatesDefaultsKey = "works.lar.games.automaticallyChecksForUpdates"
 
     var hasConfiguredUpdaterKey: Bool {
         guard let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String else {
@@ -13,15 +12,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// Directly backed by Sparkle's own `SUEnableAutomaticChecks` preference so there is
+    /// a single source of truth without desyncing across restarts.
     var automaticallyChecksForUpdates: Bool {
         get {
-            if UserDefaults.standard.object(forKey: autoUpdatesDefaultsKey) == nil {
-                return true
-            }
-            return UserDefaults.standard.bool(forKey: autoUpdatesDefaultsKey)
+            updaterController?.updater.automaticallyChecksForUpdates ?? false
         }
         set {
-            UserDefaults.standard.set(newValue, forKey: autoUpdatesDefaultsKey)
             guard hasConfiguredUpdaterKey else { return }
             updaterController?.updater.automaticallyChecksForUpdates = newValue
         }
@@ -32,20 +29,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func configureUpdater() {
-        let shouldStart = hasConfiguredUpdaterKey
         let updater = SPUStandardUpdaterController(
-            startingUpdater: shouldStart,
+            startingUpdater: false,
             updaterDelegate: nil,
             userDriverDelegate: nil
         )
-        if shouldStart {
-            updater.updater.automaticallyChecksForUpdates = automaticallyChecksForUpdates
-        }
         updaterController = updater
+        if hasConfiguredUpdaterKey {
+            updater.startUpdater()
+        }
     }
 
     @objc func checkForUpdates(_ sender: Any? = nil) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         guard hasConfiguredUpdaterKey, let updaterController else {
             let alert = NSAlert()
             alert.alertStyle = .informational

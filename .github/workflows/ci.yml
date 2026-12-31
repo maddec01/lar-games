@@ -63,6 +63,8 @@ jobs:
                   test "$feed" = "https://github.com/maddec01/lar-games/releases/download/nightly-feed/appcast.xml"
                   test -d "release-assets/Lar Games.app/Contents/Frameworks/Sparkle.framework"
                   test -x "release-assets/Lar Games.app/Contents/MacOS/Lar Games"
+                  test -f "release-assets/Lar Games.app/Contents/Resources/THIRD_PARTY_NOTICES.md"
+                  codesign --verify --deep --strict "release-assets/Lar Games.app"
                   ls -lh release-assets/*.dmg release-assets/*.zip release-assets/SHA256SUMS
 
     tests:

@@ -43,6 +43,7 @@ jobs:
             actions: read
         outputs:
             publish: ${{ steps.plan.outputs.publish }}
+            refresh_feed: ${{ steps.plan.outputs.refresh_feed }}
             channel: ${{ steps.plan.outputs.channel }}
             version: ${{ steps.plan.outputs.version }}
             build_number: ${{ steps.plan.outputs.build_number }}
@@ -67,22 +68,72 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
-            - name: Read CI's result for main's head
-              if: inputs.channel == 'nightly'
+            - name: Read CI result and published GitHub Releases
               env:
                   GH_TOKEN: ${{ github.token }}
+                  CHANNEL: ${{ inputs.channel }}
               run: |
                   head_sha=$(git rev-parse origin/main)
-                  ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$head_sha&event=push&branch=main&per_page=1" \
-                    --jq '.workflow_runs[0] | if . then {status, conclusion} else null end')
                   echo "HEAD_SHA=$head_sha" >> "$GITHUB_ENV"
-                  echo "CI_RUN=$ci_run" >> "$GITHUB_ENV"
+
+                  if [ "$CHANNEL" = "nightly" ]; then
+                    ci_run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$head_sha&event=push&branch=main&per_page=1" \
+                      --jq '.workflow_runs[0] | if . then {status, conclusion} else null end')
+                    echo "CI_RUN=$ci_run" >> "$GITHUB_ENV"
+                  fi
+
+                  releases_json=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                    | jq -s 'add | map({(.tag_name): {draft: .draft, assets: [.assets[].name]}}) | add // {}')
+                  echo "RELEASES_JSON=$releases_json" >> "$GITHUB_ENV"
+
+                  if [ "$CHANNEL" = "nightly" ]; then
+                    existing_tag=$(git tag --points-at "$head_sha" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+$' | head -n 1 || true)
+                    if [ -n "$existing_tag" ]; then
+                      synced=false
+                      if curl --fail --silent --location "https://github.com/$GITHUB_REPOSITORY/releases/download/$existing_tag/appcast.xml" -o "$RUNNER_TEMP/tag-appcast.xml" \
+                        && curl --fail --silent --location "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-feed/appcast.xml" -o "$RUNNER_TEMP/feed-appcast.xml" \
+                        && cmp -s "$RUNNER_TEMP/tag-appcast.xml" "$RUNNER_TEMP/feed-appcast.xml"; then
+                        synced=true
+                      fi
+                      echo "NIGHTLY_FEED_SYNCED=$synced" >> "$GITHUB_ENV"
+                    fi
+                  fi
 
             - id: plan
               name: Plan the Release
               env:
                   CHANNEL: ${{ inputs.channel }}
               run: git ls-remote --tags origin | node .github/scripts/release-plan.cjs "$APP_INFO_PLIST"
+
+    refresh-nightly-feed:
+        name: Refresh Stranded Nightly Feed
+        needs: plan
+        if: needs.plan.outputs.refresh_feed == 'true' && !inputs.dry_run
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        environment: release
+        permissions:
+            contents: write
+        steps:
+            - name: Copy published Nightly appcast to nightly-feed
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  TAG: ${{ needs.plan.outputs.tag }}
+                  RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+              run: |
+                  gh release download "$TAG" --pattern appcast.xml --dir "$RUNNER_TEMP" --clobber
+                  if gh release view nightly-feed >/dev/null 2>&1; then
+                    gh release upload nightly-feed "$RUNNER_TEMP/appcast.xml" --clobber
+                  else
+                    gh release create nightly-feed "$RUNNER_TEMP/appcast.xml" \
+                      --target "$RELEASE_SHA" --prerelease --latest=false \
+                      --title "Nightly update feed" \
+                      --notes "Sparkle feed for nightly builds. Download the app from a versioned release."
+                  fi
+                  curl --fail --silent --show-error --location --retry 4 --retry-all-errors \
+                    "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-feed/appcast.xml" \
+                    --output "$RUNNER_TEMP/nightly-appcast.xml"
+                  cmp "$RUNNER_TEMP/appcast.xml" "$RUNNER_TEMP/nightly-appcast.xml"
 
     release:
         name: Publish GitHub Release

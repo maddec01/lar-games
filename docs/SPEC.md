@@ -35,7 +35,7 @@ Settings displays interactive visual mockups illustrating each policy on a Mac d
 ## Lightness Budget
 Measure and record in PRs:
 - Native SwiftUI + AppKit (zero webviews/Electron).
-- Zero Lar-owned polling loops and negligible quiescent CPU (~0%) while idle (including any Lar-owned helpers), with wakeups limited to opted-in Sparkle update checks and launch/user-triggered dependency checks.
+- Zero Lar-owned polling loops and negligible quiescent CPU (~0%) while idle (including any Lar-owned helpers), with wakeups limited to configurable Sparkle 2 automatic update checks (enabled by default in signed builds, toggleable in Settings) and launch/user-triggered dependency checks.
 - Minimal dependencies: Sparkle 2 for app updates; Apple system frameworks for everything else.
 
 ## Distribution & Updates
