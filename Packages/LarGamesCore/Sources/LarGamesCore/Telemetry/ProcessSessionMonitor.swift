@@ -11,8 +11,8 @@ public protocol WorkspaceSessionBridge: Sendable {
     func installObservers(
         onAppLaunched: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
         onAppTerminated: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
-        onSystemWillSleep: @escaping @Sendable () -> Void,
-        onSystemDidWake: @escaping @Sendable () -> Void
+        onSystemWillSleep: @escaping @Sendable (_ at: Date) -> Void,
+        onSystemDidWake: @escaping @Sendable (_ at: Date) -> Void
     ) async
 }
 
@@ -25,8 +25,8 @@ public struct HeadlessWorkspaceBridge: WorkspaceSessionBridge, Sendable {
     public func installObservers(
         onAppLaunched: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
         onAppTerminated: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
-        onSystemWillSleep: @escaping @Sendable () -> Void,
-        onSystemDidWake: @escaping @Sendable () -> Void
+        onSystemWillSleep: @escaping @Sendable (_ at: Date) -> Void,
+        onSystemDidWake: @escaping @Sendable (_ at: Date) -> Void
     ) async {}
 }
 
@@ -63,7 +63,8 @@ public struct ActiveSessionState: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Darwin `proc_pidinfo` helpers for PID start-time verification (defeating PID reuse) and live process checks.
+/// Darwin `proc_pidinfo` and POSIX `F_GETLK` helpers for PID start-time verification (defeating PID reuse),
+/// live Wine prefix `wineserver` detection, and crash-before-PID recovery.
 public enum DarwinProcessInspector: Sendable {
     /// Returns the kernel process start timestamp (Unix seconds) via `PROC_PIDTBSDINFO`, or `nil` if the PID is dead.
     public static func processStartTime(pid: Int32) -> Double? {
@@ -83,25 +84,58 @@ public enum DarwinProcessInspector: Sendable {
         }
         return true
     }
-    /// Searches live OS processes for a session-unique argv marker (e.g. `RunTmp/<sessionId>`),
+
+    /// Non-destructively probes Wine's kernel lockfile `/tmp/.wine-<uid>/server-<devHex>-<inoHex>/lock`
+    /// via `fcntl(fd, F_GETLK, &fl)` to check whether a real `wineserver` is actively serving `prefixPath`.
+    /// Returns the live `wineserver` PID if locked and started at/after `notBefore - 2.0`, else `nil`.
+    public static func findLiveWineServerPID(forPrefix prefixPath: String, notBefore: Date?) -> Int32? {
+        let resolvedPrefix = URL(fileURLWithPath: prefixPath).resolvingSymlinksInPath().standardizedFileURL.path
+        var st = stat()
+        guard Darwin.lstat(resolvedPrefix, &st) == 0 else { return nil }
+
+        let uid = Darwin.getuid()
+        let devHex = String(format: "%lx", UInt64(UInt32(bitPattern: st.st_dev)))
+        let inoHex = String(format: "%llx", UInt64(st.st_ino))
+        let lockPath = "/tmp/.wine-\(uid)/server-\(devHex)-\(inoHex)/lock"
+
+        let fd = Darwin.open(lockPath, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var fl = flock()
+        fl.l_start = 0
+        fl.l_len = 0
+        fl.l_pid = 0
+        fl.l_type = Int16(F_WRLCK)
+        fl.l_whence = Int16(SEEK_SET)
+
+        guard Darwin.fcntl(fd, F_GETLK, &fl) == 0,
+              fl.l_type != Int16(F_UNLCK),
+              fl.l_pid > 0
+        else { return nil }
+
+        if let notBefore,
+           let start = processStartTime(pid: fl.l_pid),
+           start < notBefore.timeIntervalSince1970 - 2.0 {
+            return nil
+        }
+        return fl.l_pid
+    }
+
+    /// Searches live OS processes for a session-unique argv marker (e.g. `RunTmp/<sessionId>` or ROM path),
     /// returning a unique matching PID only when `processStartTime >= notBefore - 2.0`.
     public static func findUniqueProcessByArgvMarker(_ marker: String, notBefore: Date) -> Int32? {
         guard !marker.isEmpty else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/ps")
         proc.arguments = ["-axo", "pid=,args="]
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return nil }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard let output = String(data: data, encoding: .utf8) else { return nil }
+        let res = ProcessPipeReader.runAndDrain(proc)
+        guard res.exitCode == 0 else { return nil }
 
         let minStart = notBefore.timeIntervalSince1970 - 2.0
         var matches: [Int32] = []
         let myPID = ProcessInfo.processInfo.processIdentifier
-        for rawLine in output.split(separator: "\n") {
+        for rawLine in res.stdout.split(separator: "\n") {
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
             guard let spaceIdx = trimmed.firstIndex(where: \.isWhitespace),
                   let pid = Int32(trimmed[..<spaceIdx]),
@@ -141,6 +175,14 @@ public actor ProcessSessionMonitor {
     private var gameLocks: [String: String] = [:] // gameID -> sessionID
     private var saveContainerLocks: [String: Set<String>] = [:] // canonicalSaveRoot -> set of sessionIDs
     private var observersInstalled = false
+    private var startupReconcileState: ReconcileState = .notStarted
+    private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private enum ReconcileState {
+        case notStarted
+        case running
+        case completed
+    }
 
     public init(
         repository: LibraryRepository,
@@ -161,6 +203,27 @@ public actor ProcessSessionMonitor {
     /// Installs event-driven `NSWorkspace` observers (app launch/terminate + system sleep/wake)
     /// and reconciles all unfinished `launching` / `running` sessions from SQLite BEFORE admitting launches.
     public func startupReconcile() async {
+        switch startupReconcileState {
+        case .completed:
+            return
+        case .running:
+            await withCheckedContinuation { continuation in
+                reconcileWaiters.append(continuation)
+            }
+            return
+        case .notStarted:
+            startupReconcileState = .running
+        }
+
+        defer {
+            startupReconcileState = .completed
+            let waiters = reconcileWaiters
+            reconcileWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+
         if !observersInstalled {
             observersInstalled = true
             await workspace.installObservers(
@@ -170,11 +233,11 @@ public actor ProcessSessionMonitor {
                 onAppTerminated: { [weak self] bundleID, pid in
                     Task { await self?.handleWorkspaceAppTerminated(bundleID: bundleID, pid: pid) }
                 },
-                onSystemWillSleep: { [weak self] in
-                    Task { await self?.handleSystemWillSleep() }
+                onSystemWillSleep: { [weak self] at in
+                    Task { await self?.handleSystemWillSleep(at: at) }
                 },
-                onSystemDidWake: { [weak self] in
-                    Task { await self?.handleSystemDidWake() }
+                onSystemDidWake: { [weak self] at in
+                    Task { await self?.handleSystemDidWake(at: at) }
                 }
             )
         }
@@ -184,16 +247,74 @@ public actor ProcessSessionMonitor {
 
         for session in unfinished {
             switch session.launchStrategy {
-            case .childProcess, .winePrefix:
+            case .winePrefix:
+                let resolvedWS = await resolveWineserverPath(for: session)
+                let liveLauncherPID: Int32? = {
+                    if let pid = session.trackedPID,
+                       DarwinProcessInspector.isSameLiveProcess(pid: pid, expectedStartTime: session.trackedPIDStartTime) {
+                        return pid
+                    }
+                    return nil
+                }()
+                let liveWineServerPID: Int32? = {
+                    guard let prefix = session.trackedWinePrefix, !prefix.isEmpty else { return nil }
+                    return DarwinProcessInspector.findLiveWineServerPID(forPrefix: prefix, notBefore: session.startedAt)
+                }()
+
+                if let targetPID = liveLauncherPID ?? liveWineServerPID {
+                    aliveSessionIDs.insert(session.id)
+                    var updated = session
+                    updated.status = .running
+                    updated.trackedPID = targetPID
+                    updated.trackedPIDStartTime = DarwinProcessInspector.processStartTime(pid: targetPID)
+                    try? await repository.updatePlaySessionProcess(
+                        sessionID: updated.id,
+                        status: .running,
+                        pid: targetPID,
+                        pidStartTime: updated.trackedPIDStartTime,
+                        now: nowProvider()
+                    )
+                    let tracked = TrackedSession(
+                        record: updated,
+                        process: nil,
+                        exitSource: nil,
+                        ephemeralDir: ephemeralDirIfExists(sessionID: session.id),
+                        wineserverPath: resolvedWS
+                    )
+                    activeSessions[session.id] = tracked
+                    acquireLocks(for: updated)
+                    if let pinned = updated.pinnedRuntimePath {
+                        await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
+                    }
+                    if let prefix = updated.trackedWinePrefix, let wsPath = resolvedWS {
+                        attachReattachedWinePrefixCompletion(
+                            sessionID: updated.id,
+                            pid: targetPID,
+                            wineserverPath: wsPath,
+                            prefixPath: prefix
+                        )
+                    } else {
+                        attachExitDispatchSource(sessionID: updated.id, pid: targetPID)
+                    }
+                } else {
+                    await finalizeDeadSessionOnStartup(session)
+                }
+
+            case .childProcess:
                 let matchedPID: Int32?
                 if let pid = session.trackedPID,
                    DarwinProcessInspector.isSameLiveProcess(pid: pid, expectedStartTime: session.trackedPIDStartTime) {
                     matchedPID = pid
-                } else if session.trackedPID == nil,
-                          let dir = ephemeralDirIfExists(sessionID: session.id),
-                          let markerPID = DarwinProcessInspector.findUniqueProcessByArgvMarker(dir.path, notBefore: session.startedAt) {
-                    // Crash-before-PID-persist recovery using durable session-unique ephemeral path marker.
-                    matchedPID = markerPID
+                } else if session.trackedPID == nil {
+                    if let dir = ephemeralDirIfExists(sessionID: session.id),
+                       let markerPID = DarwinProcessInspector.findUniqueProcessByArgvMarker(dir.path, notBefore: session.startedAt) {
+                        matchedPID = markerPID
+                    } else if let exePath = session.trackedExecutablePath, !exePath.isEmpty,
+                              let markerPID = DarwinProcessInspector.findUniqueProcessByArgvMarker(exePath, notBefore: session.startedAt) {
+                        matchedPID = markerPID
+                    } else {
+                        matchedPID = nil
+                    }
                 } else {
                     matchedPID = nil
                 }
@@ -220,11 +341,10 @@ public actor ProcessSessionMonitor {
                     activeSessions[session.id] = tracked
                     acquireLocks(for: updated)
                     if let pinned = updated.pinnedRuntimePath {
-                        await runtimeManager.pinRuntimePath(pinned)
+                        await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
                     }
                     attachExitDispatchSource(sessionID: session.id, pid: pid)
                 } else {
-                    // Confirmed dead direct child launch -> finalize as interrupted and clean ephemeral RunTmp.
                     await finalizeDeadSessionOnStartup(session)
                 }
 
@@ -240,7 +360,8 @@ public actor ProcessSessionMonitor {
                         sessionID: updated.id,
                         status: .running,
                         pid: pid,
-                        pidStartTime: updated.trackedPIDStartTime
+                        pidStartTime: updated.trackedPIDStartTime,
+                        now: nowProvider()
                     )
                     activeSessions[updated.id] = TrackedSession(record: updated)
                     acquireLocks(for: updated)
@@ -259,6 +380,19 @@ public actor ProcessSessionMonitor {
         // Sweep any orphaned `RunTmp/<sessionId>` directories belonging to dead sessions.
         sweepOrphanedEphemeralDirs(keeping: aliveSessionIDs)
         onSessionChange?()
+    }
+
+    /// Persists an updated `updated_at` heartbeat for all active sessions (e.g. on clean app quit)
+    /// so dead-session playtime recovery stays accurate if the game exits while Lar Games is closed.
+    public func flushActiveSessionTimestamps() async {
+        let now = nowProvider()
+        for (_, tracked) in activeSessions where tracked.record.status == .running {
+            try? await repository.updatePlaySessionSleep(
+                sessionID: tracked.record.id,
+                sleepExcludedSeconds: tracked.record.sleepExcludedSeconds,
+                now: now
+            )
+        }
     }
 
     /// Queries currently active/launching sessions for UI status indicators.
@@ -283,26 +417,39 @@ public actor ProcessSessionMonitor {
         gameLocks[gameID] != nil
     }
 
+    /// Symlink-resolved, ancestor/descendant-aware save container lock check.
     public func isSaveContainerLocked(_ path: String) -> Bool {
-        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
-        return !(saveContainerLocks[normalized]?.isEmpty ?? true)
+        let candidate = Self.canonicalLockPath(path)
+        for (lockedRoot, owners) in saveContainerLocks where !owners.isEmpty {
+            if Self.pathsOverlap(candidate, lockedRoot) {
+                return true
+            }
+        }
+        return false
     }
 
-    /// Executes a `LaunchPlan` with pre-dispatch SQLite persistence, duplicate-launch & shared-container locking,
-    /// managed runtime pinning, and zero-polling kernel/NSWorkspace exit monitoring.
+    /// Executes a `LaunchPlan` with startup-reconcile gating, synchronous lock reservation before any `await`,
+    /// pre-dispatch SQLite persistence, reference-counted runtime pinning, and zero-polling exit monitoring.
     @discardableResult
     public func launch(plan: LaunchPlan) async throws -> ActiveSessionState {
+        // Gate all launches on startup reconciliation so orphan cleanup can never race a fresh launch!
+        if startupReconcileState != .completed {
+            await startupReconcile()
+        }
+
+        // Check locks synchronously BEFORE the first `await` (prevents actor reentrancy race!).
         if gameLocks[plan.gameID] != nil {
+            cleanupEphemeralDir(plan.ephemeralSessionDirectory)
             throw RunnerError.gameAlreadyRunning(gameID: plan.gameID)
         }
         for root in plan.protectedSaveRoots {
-            let norm = URL(fileURLWithPath: root).standardizedFileURL.path
-            if !(saveContainerLocks[norm]?.isEmpty ?? true) {
+            let norm = Self.canonicalLockPath(root)
+            if isSaveContainerLocked(norm) {
+                cleanupEphemeralDir(plan.ephemeralSessionDirectory)
                 throw RunnerError.saveContainerLocked(path: norm)
             }
         }
 
-        // 1. Persist pre-dispatch intent (`status = launching`) BEFORE spawning any process or URL!
         let now = nowProvider()
         let record = PlaySessionRecord(
             id: plan.sessionID,
@@ -319,7 +466,6 @@ public actor ProcessSessionMonitor {
             protectedSaveRoots: plan.protectedSaveRoots,
             updatedAt: now
         )
-        try await repository.insertPlaySession(record)
 
         let wineserverPath: String?
         if case let .winePrefix(wsPath, _) = plan.completionStrategy {
@@ -328,15 +474,26 @@ public actor ProcessSessionMonitor {
             wineserverPath = nil
         }
 
-        // Acquire in-memory locks & runtime pin immediately before dispatch.
+        // Reserve locks & activeSessions SYNCHRONOUSLY before the first `await`!
         activeSessions[plan.sessionID] = TrackedSession(
             record: record,
             ephemeralDir: plan.ephemeralSessionDirectory,
             wineserverPath: wineserverPath
         )
         acquireLocks(for: record)
+
+        // 1. Persist pre-dispatch intent (`status = launching`) BEFORE spawning any process or URL!
+        do {
+            try await repository.insertPlaySession(record)
+        } catch {
+            activeSessions.removeValue(forKey: plan.sessionID)
+            releaseLocks(for: record)
+            cleanupEphemeralDir(plan.ephemeralSessionDirectory)
+            throw error
+        }
+
         if let pinned = plan.pinnedRuntimePath {
-            await runtimeManager.pinRuntimePath(pinned)
+            await runtimeManager.pinRuntimePath(pinned, sessionID: plan.sessionID)
         }
         onSessionChange?()
 
@@ -348,7 +505,6 @@ public actor ProcessSessionMonitor {
                 proc.arguments = arguments
                 proc.currentDirectoryURL = workingDirectory
                 proc.environment = environment
-                // Redirect stdout/stderr to null device so child processes never block on unread pipes.
                 proc.standardOutput = FileHandle.nullDevice
                 proc.standardError = FileHandle.nullDevice
                 try proc.run()
@@ -359,19 +515,21 @@ public actor ProcessSessionMonitor {
                 activeSessions[plan.sessionID]?.record.status = .running
                 activeSessions[plan.sessionID]?.record.trackedPID = pid
                 activeSessions[plan.sessionID]?.record.trackedPIDStartTime = startTime
+                activeSessions[plan.sessionID]?.record.updatedAt = nowProvider()
 
                 try? await repository.updatePlaySessionProcess(
                     sessionID: plan.sessionID,
                     status: .running,
                     pid: pid,
-                    pidStartTime: startTime
+                    pidStartTime: startTime,
+                    now: nowProvider()
                 )
 
-                if case let .winePrefix(wineserverPath, prefixPath) = plan.completionStrategy {
+                if case let .winePrefix(wsPath, prefixPath) = plan.completionStrategy {
                     attachWinePrefixCompletion(
                         sessionID: plan.sessionID,
                         wineProcess: proc,
-                        wineserverPath: wineserverPath,
+                        wineserverPath: wsPath,
                         prefixPath: prefixPath
                     )
                 } else {
@@ -383,7 +541,11 @@ public actor ProcessSessionMonitor {
                 guard opened else {
                     throw RunnerError.launchFailed("macOS could not open \(url.absoluteString).")
                 }
-                // Wait event-driven for `NSWorkspace.didLaunchApplicationNotification` matching `trackedBundleID`.
+                // If the target app bundle was already running, attach immediately so we don't stall in `.launching`.
+                if let bundleID = plan.trackedBundleID,
+                   let runningPID = await workspace.runningApplicationPID(bundleIdentifier: bundleID) {
+                    await handleWorkspaceAppLaunched(bundleID: bundleID, pid: runningPID)
+                }
 
             case let .openApplication(bundleURL, arguments, environment):
                 let pid = try await workspace.openApplication(bundleURL: bundleURL, arguments: arguments, environment: environment)
@@ -392,11 +554,13 @@ public actor ProcessSessionMonitor {
                     activeSessions[plan.sessionID]?.record.status = .running
                     activeSessions[plan.sessionID]?.record.trackedPID = pid
                     activeSessions[plan.sessionID]?.record.trackedPIDStartTime = startTime
+                    activeSessions[plan.sessionID]?.record.updatedAt = nowProvider()
                     try? await repository.updatePlaySessionProcess(
                         sessionID: plan.sessionID,
                         status: .running,
                         pid: pid,
-                        pidStartTime: startTime
+                        pidStartTime: startTime,
+                        now: nowProvider()
                     )
                     attachExitDispatchSource(sessionID: plan.sessionID, pid: pid)
                 }
@@ -432,7 +596,7 @@ public actor ProcessSessionMonitor {
             let killProc = Process()
             killProc.executableURL = URL(fileURLWithPath: wsPath)
             killProc.arguments = ["-k"]
-            var env = ProcessInfo.processInfo.environment
+            var env = EnvironmentAllowlist.sanitizedHostEnvironment()
             env["WINEPREFIX"] = prefixPath
             killProc.environment = env
             killProc.standardOutput = FileHandle.nullDevice
@@ -467,47 +631,47 @@ public actor ProcessSessionMonitor {
     // MARK: - Event-Driven Completion Handlers (Zero Polling!)
 
     private func attachProcessCompletion(sessionID: String, process: Process) {
-        let pid = process.processIdentifier
-        process.terminationHandler = { [weak self] finished in
-            let code = Int(finished.terminationStatus)
-            Task {
-                await self?.finishSession(sessionID: sessionID, exitCode: code, status: .completed)
+        let lock = NSLock()
+        final class OnceBox: @unchecked Sendable { var fired = false }
+        let box = OnceBox()
+        let onExit: @Sendable (Int) -> Void = { [weak self] code in
+            let shouldRun = lock.withLock {
+                let first = !box.fired
+                box.fired = true
+                return first
             }
+            guard shouldRun else { return }
+            Task { await self?.finishSession(sessionID: sessionID, exitCode: code, status: .completed) }
         }
-        // Handle ultra-fast exit before terminationHandler registered.
+        process.terminationHandler = { finished in
+            onExit(Int(finished.terminationStatus))
+        }
         if !process.isRunning {
-            let code = Int(process.terminationStatus)
-            Task { await finishSession(sessionID: sessionID, exitCode: code, status: .completed) }
-        } else {
-            _ = pid
+            onExit(Int(process.terminationStatus))
         }
     }
 
-    /// Monitors the spawned `wine` process AND confirms `wineserver` startup before awaiting `wineserver -w`,
-    /// accurately tracking games whose bootstrapper/launcher exits before the actual Windows game closes.
+    /// Monitors the spawned `wine` process AND waits (event-driven, zero polling) on `wineserver -w`
+    /// once the initial `wine` process exits, with a strict once-guard preventing duplicate `wineserver -w` spawns.
     private func attachWinePrefixCompletion(
         sessionID: String,
         wineProcess: Process,
         wineserverPath: String,
         prefixPath: String
     ) {
+        let lock = NSLock()
+        final class OnceBox: @unchecked Sendable { var started = false }
+        let box = OnceBox()
+
         let waitOnWineServer: @Sendable (Int) -> Void = { [weak self] initialExitCode in
+            let shouldStart = lock.withLock {
+                let first = !box.started
+                box.started = true
+                return first
+            }
+            guard shouldStart else { return }
             Task.detached(priority: .utility) { [weak self] in
-                // After the initial wine process exits, run `wineserver -w` to wait (event-driven, zero polling)
-                // for any remaining Windows child processes inside this isolated WINEPREFIX to exit.
-                if FileManager.default.isExecutableFile(atPath: wineserverPath) {
-                    let waitProc = Process()
-                    waitProc.executableURL = URL(fileURLWithPath: wineserverPath)
-                    waitProc.arguments = ["-w"]
-                    var env = ProcessInfo.processInfo.environment
-                    env["WINEPREFIX"] = prefixPath
-                    waitProc.environment = env
-                    waitProc.standardOutput = FileHandle.nullDevice
-                    waitProc.standardError = FileHandle.nullDevice
-                    if (try? waitProc.run()) != nil {
-                        waitProc.waitUntilExit()
-                    }
-                }
+                Self.runWineServerWait(wineserverPath: wineserverPath, prefixPath: prefixPath)
                 await self?.finishSession(sessionID: sessionID, exitCode: initialExitCode, status: .completed)
             }
         }
@@ -517,6 +681,75 @@ public actor ProcessSessionMonitor {
         if !wineProcess.isRunning {
             waitOnWineServer(Int(wineProcess.terminationStatus))
         }
+    }
+
+    /// For reattached `.winePrefix` sessions after restart: waits for `pid` to exit via `DispatchSource`,
+    /// then awaits `wineserver -w` before finalizing so launcher exits never end the session prematurely.
+    private func attachReattachedWinePrefixCompletion(
+        sessionID: String,
+        pid: Int32,
+        wineserverPath: String,
+        prefixPath: String
+    ) {
+        let lock = NSLock()
+        final class OnceBox: @unchecked Sendable { var started = false }
+        let box = OnceBox()
+        let onPIDExit: @Sendable () -> Void = { [weak self] in
+            let shouldStart = lock.withLock {
+                let first = !box.started
+                box.started = true
+                return first
+            }
+            guard shouldStart else { return }
+            Task.detached(priority: .utility) { [weak self] in
+                Self.runWineServerWait(wineserverPath: wineserverPath, prefixPath: prefixPath)
+                await self?.finishSession(sessionID: sessionID, exitCode: nil, status: .completed)
+            }
+        }
+
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .utility))
+        source.setEventHandler {
+            source.cancel()
+            onPIDExit()
+        }
+        activeSessions[sessionID]?.exitSource = source
+        source.resume()
+
+        if DarwinProcessInspector.processStartTime(pid: pid) == nil {
+            source.cancel()
+            onPIDExit()
+        }
+    }
+
+    private static func runWineServerWait(wineserverPath: String, prefixPath: String) {
+        guard FileManager.default.isExecutableFile(atPath: wineserverPath) else { return }
+        let waitProc = Process()
+        waitProc.executableURL = URL(fileURLWithPath: wineserverPath)
+        waitProc.arguments = ["-w"]
+        var env = EnvironmentAllowlist.sanitizedHostEnvironment()
+        env["WINEPREFIX"] = prefixPath
+        waitProc.environment = env
+        waitProc.standardOutput = FileHandle.nullDevice
+        waitProc.standardError = FileHandle.nullDevice
+        if (try? waitProc.run()) != nil {
+            waitProc.waitUntilExit()
+        }
+    }
+
+    private func resolveWineserverPath(for session: PlaySessionRecord) async -> String? {
+        if let pinned = session.pinnedRuntimePath {
+            let candidate = URL(fileURLWithPath: pinned).appendingPathComponent("bin/wineserver").path
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        if case let .ready(_, runtimePath, _, _) = await runtimeManager.resolveWindowsProtonRuntime() {
+            let candidate = URL(fileURLWithPath: runtimePath).appendingPathComponent("bin/wineserver").path
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     private func attachExitDispatchSource(sessionID: String, pid: Int32) {
@@ -545,10 +778,12 @@ public actor ProcessSessionMonitor {
                   tracked.record.status == .launching
             else { continue }
 
+            let now = nowProvider()
             let startTime = DarwinProcessInspector.processStartTime(pid: pid)
             tracked.record.status = .running
             tracked.record.trackedPID = pid
             tracked.record.trackedPIDStartTime = startTime
+            tracked.record.updatedAt = now
             tracked.uiDismissedLaunchBanner = false
             activeSessions[sessionID] = tracked
 
@@ -556,7 +791,8 @@ public actor ProcessSessionMonitor {
                 sessionID: sessionID,
                 status: .running,
                 pid: pid,
-                pidStartTime: startTime
+                pidStartTime: startTime,
+                now: now
             )
             onSessionChange?()
         }
@@ -564,31 +800,43 @@ public actor ProcessSessionMonitor {
 
     private func handleWorkspaceAppTerminated(bundleID: String?, pid: Int32) async {
         for (sessionID, tracked) in activeSessions {
-            let matchesPID = (tracked.record.trackedPID == pid && pid > 0)
-            let matchesBundle = (bundleID != nil && tracked.record.trackedBundleID == bundleID &&
-                (tracked.record.launchStrategy == .appBundle || tracked.record.launchStrategy == .steamHandoff))
-            if matchesPID || matchesBundle {
+            if let trackedPID = tracked.record.trackedPID, trackedPID > 0 {
+                // When we know the exact tracked PID, require an exact PID match so another instance
+                // with the same bundle ID cannot prematurely terminate this session.
+                if pid == trackedPID {
+                    await finishSession(sessionID: sessionID, exitCode: 0, status: .completed)
+                }
+            } else if let bundleID,
+                      tracked.record.trackedBundleID == bundleID,
+                      (tracked.record.launchStrategy == .appBundle || tracked.record.launchStrategy == .steamHandoff) {
                 await finishSession(sessionID: sessionID, exitCode: 0, status: .completed)
             }
         }
     }
 
-    private func handleSystemWillSleep() {
-        let now = nowProvider()
+    private func handleSystemWillSleep(at timestamp: Date) {
         for id in activeSessions.keys {
             if activeSessions[id]?.sleepStartedAt == nil {
-                activeSessions[id]?.sleepStartedAt = now
+                activeSessions[id]?.sleepStartedAt = timestamp
             }
         }
     }
 
-    private func handleSystemDidWake() {
-        let now = nowProvider()
+    private func handleSystemDidWake(at timestamp: Date) async {
         for id in activeSessions.keys {
             if let sleepStart = activeSessions[id]?.sleepStartedAt {
-                let delta = max(0, Int(now.timeIntervalSince(sleepStart)))
+                let delta = max(0, Int(timestamp.timeIntervalSince(sleepStart)))
                 activeSessions[id]?.record.sleepExcludedSeconds += delta
+                activeSessions[id]?.record.updatedAt = timestamp
                 activeSessions[id]?.sleepStartedAt = nil
+                if let totalExcluded = activeSessions[id]?.record.sleepExcludedSeconds {
+                    // Persist excluded sleep seconds immediately so restarts never lose sleep exclusion!
+                    try? await repository.updatePlaySessionSleep(
+                        sessionID: id,
+                        sleepExcludedSeconds: totalExcluded,
+                        now: timestamp
+                    )
+                }
             }
         }
     }
@@ -599,13 +847,10 @@ public actor ProcessSessionMonitor {
         releaseLocks(for: tracked.record)
 
         if let pinned = tracked.record.pinnedRuntimePath {
-            await runtimeManager.unpinRuntimePath(pinned)
+            await runtimeManager.unpinRuntimePath(pinned, sessionID: sessionID)
         }
 
-        // Recursively delete ephemeral `RunTmp/<sessionId>/` directory (including RetroArch configs & tokens).
-        if let dir = tracked.ephemeralDir ?? ephemeralDirIfExists(sessionID: sessionID) {
-            try? FileManager.default.removeItem(at: dir)
-        }
+        cleanupEphemeralDir(tracked.ephemeralDir ?? ephemeralDirIfExists(sessionID: sessionID))
 
         let endedAt = nowProvider()
         var sleepExcluded = tracked.record.sleepExcludedSeconds
@@ -627,12 +872,19 @@ public actor ProcessSessionMonitor {
         onSessionChange?()
     }
 
+    /// Finalizes a session that exited while Lar Games was closed without inflating playtime
+    /// across the offline gap: `.launching` records 0s, `.running` bounds `endedAt` to `session.updatedAt`.
     private func finalizeDeadSessionOnStartup(_ session: PlaySessionRecord) async {
-        if let dir = ephemeralDirIfExists(sessionID: session.id) {
-            try? FileManager.default.removeItem(at: dir)
+        cleanupEphemeralDir(ephemeralDirIfExists(sessionID: session.id))
+        let endedAt: Date
+        let duration: Int
+        if session.status == .launching {
+            endedAt = session.startedAt
+            duration = 0
+        } else {
+            endedAt = max(session.startedAt, session.updatedAt)
+            duration = max(0, Int(endedAt.timeIntervalSince(session.startedAt)) - session.sleepExcludedSeconds)
         }
-        let endedAt = nowProvider()
-        let duration = max(0, Int(endedAt.timeIntervalSince(session.startedAt)) - session.sleepExcludedSeconds)
         try? await repository.finalizePlaySession(
             sessionID: session.id,
             status: .interrupted,
@@ -640,14 +892,14 @@ public actor ProcessSessionMonitor {
             sleepExcludedSeconds: session.sleepExcludedSeconds,
             durationSeconds: duration,
             exitCode: nil,
-            now: endedAt
+            now: nowProvider()
         )
     }
 
     private func acquireLocks(for record: PlaySessionRecord) {
         gameLocks[record.gameID] = record.id
         for root in record.protectedSaveRoots {
-            let norm = URL(fileURLWithPath: root).standardizedFileURL.path
+            let norm = Self.canonicalLockPath(root)
             saveContainerLocks[norm, default: []].insert(record.id)
         }
     }
@@ -657,12 +909,28 @@ public actor ProcessSessionMonitor {
             gameLocks.removeValue(forKey: record.gameID)
         }
         for root in record.protectedSaveRoots {
-            let norm = URL(fileURLWithPath: root).standardizedFileURL.path
+            let norm = Self.canonicalLockPath(root)
             saveContainerLocks[norm]?.remove(record.id)
             if saveContainerLocks[norm]?.isEmpty == true {
                 saveContainerLocks.removeValue(forKey: norm)
             }
         }
+    }
+
+    private static func canonicalLockPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func pathsOverlap(_ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        let aPrefix = a.hasSuffix("/") ? a : a + "/"
+        let bPrefix = b.hasSuffix("/") ? b : b + "/"
+        return a.hasPrefix(bPrefix) || b.hasPrefix(aPrefix)
+    }
+
+    private func cleanupEphemeralDir(_ dir: URL?) {
+        guard let dir else { return }
+        try? FileManager.default.removeItem(at: dir)
     }
 
     private func ephemeralDirIfExists(sessionID: String) -> URL? {

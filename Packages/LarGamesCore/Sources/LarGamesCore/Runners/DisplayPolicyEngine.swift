@@ -66,17 +66,19 @@ public enum DisplayPolicyEngine: Sendable {
         case (.ppsspp, .fullscreenWithMenuBar):
             return .approximate
 
-        case (.windowsProton, .desktopWindow), (.windowsProton, .couchFullscreen):
-            return .supported
-        case (.windowsProton, .fullscreenWithMenuBar):
+        case (.windowsProton, .desktopWindow):
+            return .approximate
+        case (.windowsProton, .fullscreenWithMenuBar), (.windowsProton, .couchFullscreen):
             return .approximate
 
         case (.nativeMacOS, .desktopWindow):
-            return .supported
+            return .approximate
         case (.nativeMacOS, .fullscreenWithMenuBar), (.nativeMacOS, .couchFullscreen):
             return .approximate
 
-        case (.switchMetal, .desktopWindow), (.switchMetal, .couchFullscreen):
+        case (.switchMetal, .desktopWindow):
+            return .approximate
+        case (.switchMetal, .couchFullscreen):
             return .supported
         case (.switchMetal, .fullscreenWithMenuBar):
             return .approximate
@@ -96,20 +98,20 @@ public enum DisplayPolicyEngine: Sendable {
             effective = .fullscreenWithMenuBar
             note = "Approximate: opens in a sized desktop window below the macOS menu bar (Qt fullscreen enters a separate macOS Space)."
         case (.ppsspp, .fullscreenWithMenuBar):
+            effective = .fullscreenWithMenuBar
+            note = "Approximate: launches windowed sized below the macOS menu bar via --windowed --xres/--yres so the menu bar stays reachable."
+        case (.windowsProton, _):
+            effective = requested
+            note = "Approximate: Windows games manage their own windowing and fullscreen mode inside the ARM64 runtime; configure borderless windowed or fullscreen in-game."
+        case (.nativeMacOS, _):
+            effective = requested
+            note = "Approximate: native macOS games control their own windowing and fullscreen mode; toggle in-game if needed."
+        case (.switchMetal, .desktopWindow):
             effective = .desktopWindow
-            note = "Approximate: PPSSPP CLI supports windowed or edge-to-edge fullscreen; opening windowed so the menu bar stays reachable."
-        case (.windowsProton, .fullscreenWithMenuBar):
-            effective = .fullscreenWithMenuBar
-            note = "Approximate: sizes a borderless/windowed frame below the macOS menu bar via the ARM64 Wine runtime."
-        case (.nativeMacOS, .fullscreenWithMenuBar):
-            effective = .fullscreenWithMenuBar
-            note = "Approximate: macOS games control their own windowing; Lar Games requests windowed presentation below the menu bar."
-        case (.nativeMacOS, .couchFullscreen):
-            effective = .couchFullscreen
-            note = "Approximate: macOS games control their own fullscreen mode; toggle in-game if needed."
+            note = "Approximate: launches without --fullscreen; emulator remembers its own windowed/fullscreen preference."
         case (.switchMetal, .fullscreenWithMenuBar):
             effective = .desktopWindow
-            note = "Approximate: Switch emulators support windowed or fullscreen; opening windowed so the menu bar stays reachable."
+            note = "Approximate: Switch emulators expose windowed or edge-to-edge fullscreen; launching without --fullscreen so the menu bar stays reachable."
         default:
             effective = requested
             note = nil

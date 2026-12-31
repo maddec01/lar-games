@@ -15,6 +15,21 @@ public struct CompatibilityProfile: Codable, Sendable, Equatable, Identifiable {
     public let displayPolicy: DisplayPolicy?
     public let notes: String?
 
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.canonicalKey = try container.decodeIfPresent(String.self, forKey: .canonicalKey)
+        self.steamAppID = try container.decodeIfPresent(Int.self, forKey: .steamAppID)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.preferredBuild = try container.decodeIfPresent(PreferredBuild.self, forKey: .preferredBuild)
+        self.runnerID = try container.decodeIfPresent(RunnerID.self, forKey: .runnerID)
+        self.launchTarget = try container.decodeIfPresent(String.self, forKey: .launchTarget)
+        self.launchArgs = try container.decodeIfPresent([String].self, forKey: .launchArgs) ?? []
+        self.envVars = try container.decodeIfPresent([String: String].self, forKey: .envVars) ?? [:]
+        self.displayPolicy = try container.decodeIfPresent(DisplayPolicy.self, forKey: .displayPolicy)
+        self.notes = try container.decodeIfPresent(String.self, forKey: .notes)
+    }
+
     public init(
         id: String,
         canonicalKey: String? = nil,
@@ -162,10 +177,42 @@ public enum EnvironmentAllowlist: Sendable {
         return true
     }
 
+    /// Safe macOS user-session baseline variables inherited by spawned child processes.
+    /// Dangerous loader, Wine, Steam, and SDL injection keys (`DYLD_*`, `LD_*`, `WINE*`, `SDL_DYNAMIC_API`, etc.)
+    /// are strictly excluded.
+    public static let safeHostBaselineKeys: Set<String> = [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SHELL",
+        "__CF_USER_TEXT_ENCODING",
+        "XPC_FLAGS",
+        "XPC_SERVICE_NAME",
+        "DISPLAY",
+    ]
+
+    public static func sanitizedHostEnvironment(
+        _ base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var result: [String: String] = [:]
+        for key in safeHostBaselineKeys {
+            if let value = base[key], !value.isEmpty {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
     /// Deterministic environment merge:
-    /// `Runner Defaults < Bundled Profile < User Profile < Per-Game Override` (strictly validated),
+    /// `Sanitized Host Baseline < Runner Defaults < Bundled Profile < User Profile < Per-Game Override` (strictly validated),
     /// with `runnerOwnedLast` ALWAYS applied last so isolation and runtime paths can never be overridden.
     public static func mergeEnvironment(
+        hostEnvironment: [String: String]? = ProcessInfo.processInfo.environment,
         runnerDefaults: [String: String] = [:],
         bundledProfileEnv: [String: String] = [:],
         userProfileEnv: [String: String] = [:],
@@ -173,7 +220,10 @@ public enum EnvironmentAllowlist: Sendable {
         runnerOwnedLast: [String: String] = [:],
         strictValidation: Bool = true
     ) throws -> [String: String] {
-        var result = runnerDefaults
+        var result = hostEnvironment.map(sanitizedHostEnvironment) ?? [:]
+        for (key, value) in runnerDefaults {
+            result[key] = value
+        }
 
         for layer in [bundledProfileEnv, userProfileEnv, overrideEnv] {
             for key in layer.keys.sorted() {
@@ -297,15 +347,24 @@ public struct CompatibilityProfileStore: Sendable {
         ),
     ]
 
-    public func loadUserProfiles() -> [CompatibilityProfile] {
-        guard FileManager.default.fileExists(atPath: userOverridesURL.path),
-              let data = try? Data(contentsOf: userOverridesURL),
-              let decoded = try? JSONDecoder().decode([CompatibilityProfile].self, from: data)
-        else { return [] }
-        return decoded
+    public func loadUserProfilesWithError() -> (profiles: [CompatibilityProfile], error: String?) {
+        guard FileManager.default.fileExists(atPath: userOverridesURL.path) else {
+            return ([], nil)
+        }
+        do {
+            let data = try Data(contentsOf: userOverridesURL)
+            let decoded = try JSONDecoder().decode([CompatibilityProfile].self, from: data)
+            return (decoded, nil)
+        } catch {
+            return ([], "Could not parse compatibility-overrides.json: \(error.localizedDescription)")
+        }
     }
 
-    /// Resolves merged bundled + user profile layers for a game (`Bundled < User`).
+    public func loadUserProfiles() -> [CompatibilityProfile] {
+        loadUserProfilesWithError().profiles
+    }
+
+    /// Resolves raw bundled + user profile layers for a game (`Bundled < User`).
     public func resolveProfiles(for game: GameRecord) -> (bundled: CompatibilityProfile?, user: CompatibilityProfile?) {
         func matches(_ p: CompatibilityProfile) -> Bool {
             if let key = p.canonicalKey, key == game.canonicalKey { return true }
@@ -315,5 +374,37 @@ public struct CompatibilityProfileStore: Sendable {
         let bundled = bundledProfiles.first(where: matches)
         let user = loadUserProfiles().first(where: matches)
         return (bundled, user)
+    }
+
+    /// Merges `Bundled < User` compatibility profiles into a single effective `CompatibilityProfile`
+    /// so every runner and UI surface applies identical precedence across all fields.
+    public func mergedProfile(for game: GameRecord) -> CompatibilityProfile? {
+        let (bundled, user) = resolveProfiles(for: game)
+        switch (bundled, user) {
+        case (nil, nil):
+            return nil
+        case let (b?, nil):
+            return b
+        case let (nil, u?):
+            return u
+        case let (b?, u?):
+            var mergedEnv = b.envVars
+            for (k, v) in u.envVars {
+                mergedEnv[k] = v
+            }
+            return CompatibilityProfile(
+                id: u.id,
+                canonicalKey: u.canonicalKey ?? b.canonicalKey,
+                steamAppID: u.steamAppID ?? b.steamAppID,
+                title: u.title.isEmpty ? b.title : u.title,
+                preferredBuild: u.preferredBuild ?? b.preferredBuild,
+                runnerID: u.runnerID ?? b.runnerID,
+                launchTarget: u.launchTarget ?? b.launchTarget,
+                launchArgs: b.launchArgs + u.launchArgs,
+                envVars: mergedEnv,
+                displayPolicy: u.displayPolicy ?? b.displayPolicy,
+                notes: u.notes ?? b.notes
+            )
+        }
     }
 }

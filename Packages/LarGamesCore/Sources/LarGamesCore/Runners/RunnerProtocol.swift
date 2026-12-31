@@ -38,7 +38,7 @@ public enum RuntimeSource: String, Codable, Sendable, Equatable {
 }
 
 public enum RuntimeStatus: Sendable, Equatable {
-    case ready(version: String, path: String, source: RuntimeSource)
+    case ready(version: String, path: String, source: RuntimeSource, isCodeSignVerified: Bool = false)
     case missing(guidance: String)
     case invalidSignature(detail: String)
     case unsupportedHost(reason: String)
@@ -49,8 +49,13 @@ public enum RuntimeStatus: Sendable, Equatable {
     }
 
     public var resolvedPath: String? {
-        if case let .ready(_, path, _) = self { return path }
+        if case let .ready(_, path, _, _) = self { return path }
         return nil
+    }
+
+    public var isCodeSignVerified: Bool {
+        if case let .ready(_, _, _, verified) = self { return verified }
+        return false
     }
 }
 
@@ -86,10 +91,12 @@ public struct InstallRequest: Sendable, Equatable {
 public struct InstallProgress: Sendable, Equatable {
     public let fractionCompleted: Double?
     public let message: String
+    public let terminalLine: String?
 
-    public init(fractionCompleted: Double? = nil, message: String) {
+    public init(fractionCompleted: Double? = nil, message: String, terminalLine: String? = nil) {
         self.fractionCompleted = fractionCompleted
         self.message = message
+        self.terminalLine = terminalLine
     }
 }
 

@@ -7,8 +7,8 @@ private actor MockWorkspaceBridge: WorkspaceSessionBridge {
     var runningPIDsByBundle: [String: Int32] = [:]
     var onAppLaunched: (@Sendable (String?, Int32) -> Void)?
     var onAppTerminated: (@Sendable (String?, Int32) -> Void)?
-    var onSystemWillSleep: (@Sendable () -> Void)?
-    var onSystemDidWake: (@Sendable () -> Void)?
+    var onSystemWillSleep: (@Sendable (Date) -> Void)?
+    var onSystemDidWake: (@Sendable (Date) -> Void)?
 
     func openURL(_ url: URL) async -> Bool {
         openedURLs.append(url)
@@ -26,8 +26,8 @@ private actor MockWorkspaceBridge: WorkspaceSessionBridge {
     func installObservers(
         onAppLaunched: @escaping @Sendable (String?, Int32) -> Void,
         onAppTerminated: @escaping @Sendable (String?, Int32) -> Void,
-        onSystemWillSleep: @escaping @Sendable () -> Void,
-        onSystemDidWake: @escaping @Sendable () -> Void
+        onSystemWillSleep: @escaping @Sendable (Date) -> Void,
+        onSystemDidWake: @escaping @Sendable (Date) -> Void
     ) async {
         self.onAppLaunched = onAppLaunched
         self.onAppTerminated = onAppTerminated
@@ -35,12 +35,12 @@ private actor MockWorkspaceBridge: WorkspaceSessionBridge {
         self.onSystemDidWake = onSystemDidWake
     }
 
-    func fireWillSleep() {
-        onSystemWillSleep?()
+    func fireWillSleep(at date: Date) {
+        onSystemWillSleep?(date)
     }
 
-    func fireDidWake() {
-        onSystemDidWake?()
+    func fireDidWake(at date: Date) {
+        onSystemDidWake?(date)
     }
 
     func fireAppLaunched(bundleID: String, pid: Int32) {
@@ -122,14 +122,30 @@ struct ExecutionEngineTests {
         #expect(!EnvironmentAllowlist.isValidWineDLLOverrides("..=n"))
         #expect(!EnvironmentAllowlist.isValidWineDLLOverrides("=n"))
 
-        // Precedence: Runner Defaults < Bundled < User < Override < Runner-Owned Last
+        // Precedence: Sanitized Host Baseline < Runner Defaults < Bundled < User < Override < Runner-Owned Last
+        let fakeHost: [String: String] = [
+            "HOME": "/Users/testuser",
+            "TMPDIR": "/tmp/test-tmp",
+            "PATH": "/usr/bin:/bin",
+            "USER": "testuser",
+            "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+            "WINEPREFIX": "/tmp/host-wine",
+            "SDL_DYNAMIC_API": "/tmp/evil-sdl.dylib",
+        ]
         let merged = try EnvironmentAllowlist.mergeEnvironment(
+            hostEnvironment: fakeHost,
             runnerDefaults: ["WINEMSYNC": "0", "WINEDEBUG": "-all"],
             bundledProfileEnv: ["WINEMSYNC": "1", "VKD3D_FEATURE_LEVEL": "12_0"],
             userProfileEnv: ["VKD3D_FEATURE_LEVEL": "12_1"],
             overrideEnv: ["WINEDLLOVERRIDES": "d3d11=n,b", "MTL_HUD_ENABLED": "1"],
             runnerOwnedLast: ["WINEPREFIX": "/isolated/prefix", "WINELOADER": "/signed/wine", "LAR_SESSION_ID": "sess-1"]
         )
+        #expect(merged["HOME"] == "/Users/testuser")
+        #expect(merged["TMPDIR"] == "/tmp/test-tmp")
+        #expect(merged["PATH"] == "/usr/bin:/bin")
+        #expect(merged["USER"] == "testuser")
+        #expect(merged["DYLD_INSERT_LIBRARIES"] == nil)
+        #expect(merged["SDL_DYNAMIC_API"] == nil)
         #expect(merged["WINEMSYNC"] == "1")
         #expect(merged["WINEDEBUG"] == "-all")
         #expect(merged["VKD3D_FEATURE_LEVEL"] == "12_1")
@@ -145,16 +161,20 @@ struct ExecutionEngineTests {
     @Test("DisplayPolicyEngine reports honest Approximate support and computes below-menu-bar frames")
     func testDisplayPolicyMatrix() {
         for runner in RunnerID.allCases {
-            #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: runner) == .supported)
             let menuBar = DisplayPolicyEngine.resolve(requested: .fullscreenWithMenuBar, runnerID: runner)
             #expect(menuBar.support == .approximate)
             #expect(menuBar.note != nil)
         }
+        #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: .retroArch) == .supported)
+        #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: .dolphin) == .supported)
+        #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: .ppsspp) == .supported)
+        #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: .windowsProton) == .approximate)
+        #expect(DisplayPolicyEngine.support(for: .desktopWindow, runnerID: .nativeMacOS) == .approximate)
         #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .nativeMacOS) == .approximate)
+        #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .windowsProton) == .approximate)
         #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .retroArch) == .supported)
         #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .dolphin) == .supported)
         #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .ppsspp) == .supported)
-        #expect(DisplayPolicyEngine.support(for: .couchFullscreen, runnerID: .windowsProton) == .supported)
 
         let metrics = DisplayScreenMetrics(width: 1728, height: 1117, originX: 0, originY: 0, menuBarHeight: 37)
         let frame = metrics.belowMenuBarFrame
@@ -176,12 +196,49 @@ struct ExecutionEngineTests {
         let realManager = RuntimeManager(paths: paths, hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true))
         if FileManager.default.fileExists(atPath: RuntimeManager.protiumRuntimeDefaultPath + "/bin/wine") {
             let status = await realManager.resolveWindowsProtonRuntime()
-            if case let .ready(_, resolvedPath, source) = status {
+            if case let .ready(_, resolvedPath, source, isVerified) = status {
                 #expect(source == .externalProtium)
+                #expect(isVerified == true)
                 #expect(resolvedPath.contains("Protium.app"))
             } else {
                 Issue.record("Expected local Protium runtime to verify cleanly, got \(status)")
             }
+        }
+
+        // Ad-hoc spoofed Team ID binary MUST be rejected by SystemCodeSignVerifier (-R anchor apple generic)
+        let spoofBin = root.appendingPathComponent("spoof-wine")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: spoofBin)
+        let spoofSign = Process()
+        spoofSign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        spoofSign.arguments = ["--force", "--sign", "-", "--identifier", "com.spoof.wine", "--team-identifier", RuntimeManager.protiumExpectedTeamID, spoofBin.path]
+        spoofSign.standardOutput = FileHandle.nullDevice
+        spoofSign.standardError = FileHandle.nullDevice
+        try spoofSign.run()
+        spoofSign.waitUntilExit()
+        let realVerifier = SystemCodeSignVerifier()
+        let spoofResult = await realVerifier.verifyBinary(
+            atPath: spoofBin.path,
+            expectedTeamID: RuntimeManager.protiumExpectedTeamID,
+            requiredEntitlements: []
+        )
+        #expect(!spoofResult.isValid)
+
+        // Missing lsteamclient.so MUST fail resolveWindowsProtonRuntime (never silently skipped!)
+        let incompleteProton = root.appendingPathComponent("incomplete-proton", isDirectory: true)
+        try FileManager.default.createDirectory(at: incompleteProton.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: incompleteProton.appendingPathComponent("bin/wine"))
+        try Data("x".utf8).write(to: incompleteProton.appendingPathComponent("bin/wineserver"))
+        let incompleteMgr = RuntimeManager(
+            paths: paths,
+            hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true),
+            codeSignVerifier: AlwaysPassCodeSignVerifier(),
+            protiumRuntimeOverridePath: incompleteProton.path
+        )
+        let incompleteStatus = await incompleteMgr.resolveWindowsProtonRuntime()
+        if case .invalidSignature = incompleteStatus {
+            // Expected!
+        } else {
+            Issue.record("Expected invalidSignature when lsteamclient.so is missing, got \(incompleteStatus)")
         }
 
         // Mock manager for archive install / rollback / pin tests
@@ -239,8 +296,36 @@ struct ExecutionEngineTests {
         #expect(rolledTarget == "1.0")
         #expect(try String(contentsOf: paths.runtimesDirectory.appendingPathComponent("demo-rt/current/bin/tool"), encoding: .utf8) == "v1")
 
+        // Managed emulator install via symlinked `current` resolves & reference-counted nested pinning protects `<version>`!
+        let emuSrc = root.appendingPathComponent("emu-src", isDirectory: true)
+        let appMacOS = emuSrc.appendingPathComponent("PPSSPP.app/Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: appMacOS, withIntermediateDirectories: true)
+        let fakeBin = appMacOS.appendingPathComponent("PPSSPP")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+        let emuArchive = root.appendingPathComponent("ppsspp.tar.gz")
+        try createTarGz(from: emuSrc, to: emuArchive)
+        let emuSHA = try RuntimeManager.sha256Hex(ofFileAt: emuArchive)
+        _ = try await manager.installVerifiedArchive(archiveURL: emuArchive, expectedSHA256: emuSHA, runtimeID: "ppsspp", version: "1.18.0")
+        let resolvedEmu = await manager.resolveEmulatorApp(names: ["PPSSPP"], managedID: "ppsspp")
+        if case let .ready(_, appPath, source, verified) = resolvedEmu {
+            #expect(source == .managed)
+            #expect(verified == false)
+            #expect(appPath.contains("/ppsspp/1.18.0/PPSSPP.app"))
+            // Two concurrent sessions pin nested `.app`; first exiting does NOT unpin the second!
+            await manager.pinRuntimePath(appPath, sessionID: "s1")
+            await manager.pinRuntimePath(appPath, sessionID: "s2")
+            await manager.unpinRuntimePath(appPath, sessionID: "s1")
+            await #expect(throws: RuntimeManagerError.runtimeInUse("ppsspp")) {
+                try await manager.installVerifiedArchive(archiveURL: emuArchive, expectedSHA256: emuSHA, runtimeID: "ppsspp", version: "1.18.0")
+            }
+            await manager.unpinRuntimePath(appPath, sessionID: "s2")
+        } else {
+            Issue.record("Expected managed PPSSPP.app to resolve through symlinked current, got \(resolvedEmu)")
+        }
+
         // Pinning `current` (resolves to 1.0) blocks overwriting 1.0!
-        await manager.pinRuntimePath(paths.runtimesDirectory.appendingPathComponent("demo-rt/current").path)
+        await manager.pinRuntimePath(paths.runtimesDirectory.appendingPathComponent("demo-rt/current").path, sessionID: "s-demo")
         await #expect(throws: RuntimeManagerError.runtimeInUse("demo-rt")) {
             try await manager.installVerifiedArchive(
                 archiveURL: archiveV1,
@@ -249,14 +334,19 @@ struct ExecutionEngineTests {
                 version: "1.0"
             )
         }
-        await manager.unpinRuntimePath(installedV1.path)
+        await manager.unpinRuntimePath(installedV1.path, sessionID: "s-demo")
 
-        // Zip-slip: symlink escaping stagingDir (including dangling symlink!) MUST be blocked
+        // Zip-slip: 2-hop dangling symlink chain (`a/hop1 -> ..` + `a/escape -> hop1/../outside`) MUST be blocked!
         let evilSrc = root.appendingPathComponent("evil-src", isDirectory: true)
-        try FileManager.default.createDirectory(at: evilSrc, withIntermediateDirectories: true)
+        let evilSub = evilSrc.appendingPathComponent("a", isDirectory: true)
+        try FileManager.default.createDirectory(at: evilSub, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(
-            atPath: evilSrc.appendingPathComponent("escape-link").path,
-            withDestinationPath: "../../../nonexistent-outside-target"
+            atPath: evilSub.appendingPathComponent("hop1").path,
+            withDestinationPath: ".."
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: evilSub.appendingPathComponent("escape").path,
+            withDestinationPath: "hop1/../nonexistent-outside-target"
         )
         let evilArchive = root.appendingPathComponent("evil.tar.gz")
         try createTarGz(from: evilSrc, to: evilArchive)
@@ -301,7 +391,16 @@ struct ExecutionEngineTests {
             atPath: roamingDir.appendingPathComponent("LeakedSaves").path,
             withDestinationPath: "../../../../../../outside-home-docs"
         )
-        // 4. Safe internal symlink staying inside prefix
+        // 4. 2-hop dangling symlink chain escaping prefix via `hop1 -> ../../..` + `chain -> hop1/../outside-dangling`
+        try FileManager.default.createSymbolicLink(
+            atPath: userDir.appendingPathComponent("hop1").path,
+            withDestinationPath: "../../.."
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: userDir.appendingPathComponent("ChainEscape").path,
+            withDestinationPath: "hop1/../nonexistent-outside-dangling"
+        )
+        // 5. Safe internal symlink staying inside prefix
         try FileManager.default.createDirectory(at: userDir.appendingPathComponent("LocalData"), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(
             atPath: userDir.appendingPathComponent("SafeAlias").path,
@@ -309,10 +408,15 @@ struct ExecutionEngineTests {
         )
 
         let replaced = try WinePrefixIsolator.isolatePrefix(at: prefix)
-        #expect(replaced == 3)
+        #expect(replaced == 4)
 
-        // Verify all 3 replaced entries are now real directories (NOT symlinks)
-        for rel in ["drive_c/users/steamuser/Documents", "drive_c/users/steamuser/Desktop", "drive_c/users/steamuser/AppData/Roaming/LeakedSaves"] {
+        // Verify all 4 replaced entries are now real directories (NOT symlinks)
+        for rel in [
+            "drive_c/users/steamuser/Documents",
+            "drive_c/users/steamuser/Desktop",
+            "drive_c/users/steamuser/AppData/Roaming/LeakedSaves",
+            "drive_c/users/steamuser/ChainEscape",
+        ] {
             let attrs = try FileManager.default.attributesOfItem(atPath: prefix.appendingPathComponent(rel).path)
             #expect((attrs[.type] as? FileAttributeType) == .typeDirectory)
         }
@@ -389,6 +493,35 @@ struct ExecutionEngineTests {
         #expect(generated.contains("input_driver = \"cocoa\""))
         // User's original config untouched!
         #expect(try String(contentsOf: userCfg, encoding: .utf8) == originalBase)
+
+        // Effective RetroArch save directories honor custom external paths & `~` expansion + per-core `.opt` seeding!
+        let customSaveCfg = root.appendingPathComponent("config/retroarch.cfg")
+        let coreOptDir = root.appendingPathComponent("config/Snes9x", isDirectory: true)
+        try FileManager.default.createDirectory(at: coreOptDir, withIntermediateDirectories: true)
+        try "snes9x_aspect = \"4:3\"\n".write(to: coreOptDir.appendingPathComponent("Snes9x.opt"), atomically: true, encoding: .utf8)
+        try """
+        savefile_directory = "/Volumes/PORTABLE/Emulation/Saves/RetroArch"
+        savestate_directory = "~/CustomStates"
+        """.write(to: customSaveCfg, atomically: true, encoding: .utf8)
+
+        let resolvedDirs = RetroArchConfigIsolator.resolveEffectiveSaveDirectories(
+            userBaseConfigURL: customSaveCfg,
+            userRetroArchRoot: root,
+            romURL: root.appendingPathComponent("Chrono.sfc"),
+            homeDirectoryPath: "/Users/example"
+        )
+        #expect(resolvedDirs.savesDir == "/Volumes/PORTABLE/Emulation/Saves/RetroArch")
+        #expect(resolvedDirs.statesDir == "/Users/example/CustomStates")
+
+        let seeded = try RetroArchConfigIsolator.prepareSessionConfig(
+            sessionID: "sess-ra-opt",
+            ephemeralRunRoot: runRoot,
+            userBaseConfigURL: customSaveCfg,
+            userCoreOptionsURL: userCoreOpts,
+            displayPolicy: .desktopWindow,
+            credentialHandoff: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: seeded.savedConfigsDirectory.appendingPathComponent("Snes9x/Snes9x.opt").path))
     }
 
     // MARK: 6. ExecutableResolver & Runner Launch Plans
@@ -536,17 +669,48 @@ struct ExecutionEngineTests {
             protectedSaveRoots: [sharedSaveRoot]
         )
 
-        let active = try await monitor.launch(plan: plan1)
-        #expect(active.status == .running)
+        // Concurrent double-launch race check: ONLY ONE succeeds, the second throws and cleans up its RunTmp dir!
+        let raceEphem = paths.ephemeralRunDirectory.appendingPathComponent("sess-race-loser", isDirectory: true)
+        try FileManager.default.createDirectory(at: raceEphem, withIntermediateDirectories: true)
+        try Data("ephemeral-token".utf8).write(to: raceEphem.appendingPathComponent("retroarch.cfg"))
+        let plan1Dup = LaunchPlan(
+            sessionID: "sess-race-loser",
+            gameID: g1ID,
+            installationID: inst1ID,
+            runnerID: .retroArch,
+            action: .spawnProcess(executableURL: URL(fileURLWithPath: "/bin/sleep"), arguments: ["15"], workingDirectory: root, environment: [:]),
+            completionStrategy: .childProcess,
+            requestedDisplayPolicy: .desktopWindow,
+            effectiveDisplayPolicy: .desktopWindow,
+            displayPolicySupport: .supported,
+            ephemeralSessionDirectory: raceEphem,
+            protectedSaveRoots: [sharedSaveRoot]
+        )
+        async let launchA: Result<ActiveSessionState, any Error> = {
+            do { return .success(try await monitor.launch(plan: plan1)) } catch { return .failure(error) }
+        }()
+        async let launchB: Result<ActiveSessionState, any Error> = {
+            do { return .success(try await monitor.launch(plan: plan1Dup)) } catch { return .failure(error) }
+        }()
+        let (resA, resB) = await (launchA, launchB)
+        let successes = [resA, resB].filter { if case .success = $0 { return true }; return false }
+        let failures = [resA, resB].filter { if case .failure = $0 { return true }; return false }
+        #expect(successes.count == 1)
+        #expect(failures.count == 1)
+        if case .failure = resB {
+            // Rejected launch MUST immediately delete its ephemeral RunTmp directory!
+            #expect(!FileManager.default.fileExists(atPath: raceEphem.path))
+        }
         #expect(await monitor.isGameLocked(g1ID))
         #expect(await monitor.isSaveContainerLocked(sharedSaveRoot))
+        // Symlink alias and nested subdirectory of locked save root MUST also report locked!
+        let symlinkAlias = root.appendingPathComponent("save-alias")
+        try FileManager.default.createDirectory(atPath: sharedSaveRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: symlinkAlias.path, withDestinationPath: sharedSaveRoot)
+        #expect(await monitor.isSaveContainerLocked(symlinkAlias.path))
+        #expect(await monitor.isSaveContainerLocked(sharedSaveRoot + "/nested-slot"))
 
-        // Duplicate launch of g1 rejected
-        await #expect(throws: RunnerError.gameAlreadyRunning(gameID: g1ID)) {
-            try await monitor.launch(plan: plan1)
-        }
-
-        // Launch of g2 sharing `sharedSaveRoot` rejected!
+        // Launch of g2 sharing `sharedSaveRoot` (via symlink alias!) rejected!
         let plan2 = LaunchPlan(
             sessionID: "sess-conflict-2",
             gameID: g2ID,
@@ -557,23 +721,23 @@ struct ExecutionEngineTests {
             requestedDisplayPolicy: .desktopWindow,
             effectiveDisplayPolicy: .desktopWindow,
             displayPolicySupport: .supported,
-            protectedSaveRoots: [sharedSaveRoot]
+            protectedSaveRoots: [symlinkAlias.path]
         )
-        await #expect(throws: RunnerError.saveContainerLocked(path: sharedSaveRoot)) {
+        await #expect(throws: RunnerError.self) {
             try await monitor.launch(plan: plan2)
         }
 
-        // Simulate 120s play + 90s system sleep -> net duration should be 30s!
+        // Simulate 120s play + 90s system sleep -> net duration should be 30s AND sleep persists to SQLite on wake!
         clock.advance(by: 20)
-        await mockWorkspace.fireWillSleep()
+        await mockWorkspace.fireWillSleep(at: clock.now())
         try await Task.sleep(for: .milliseconds(30))
         clock.advance(by: 90)
-        await mockWorkspace.fireDidWake()
-        try await Task.sleep(for: .milliseconds(30))
+        await mockWorkspace.fireDidWake(at: clock.now())
+        try await Task.sleep(for: .milliseconds(40))
         clock.advance(by: 10)
 
+        let activeSessionID = (try? resA.get().sessionID) ?? (try? resB.get().sessionID) ?? sessionID1
         await monitor.stopSession(gameID: g1ID)
-        // Wait briefly for kernel exit notification to finalize session
         for _ in 0..<50 {
             if !(await monitor.isGameLocked(g1ID)) { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -584,7 +748,7 @@ struct ExecutionEngineTests {
         #expect(!FileManager.default.fileExists(atPath: ephemDir1.path))
 
         let sessions = try await repo.fetchPlaySessions(gameID: g1ID)
-        let finished = try #require(sessions.first { $0.id == sessionID1 })
+        let finished = try #require(sessions.first { $0.id == activeSessionID })
         #expect(finished.status == .completed)
         #expect(finished.sleepExcludedSeconds == 90)
         #expect(finished.durationSeconds == 30)
@@ -616,15 +780,19 @@ struct ExecutionEngineTests {
             pinnedRuntimePath: pinnedPath,
             protectedSaveRoots: [sharedSaveRoot]
         ))
+        // Dead session from 3 days ago with updatedAt = startedAt + 600s and 120s sleep MUST record 480s (NOT 72h!)
+        let threeDaysAgo = clock.now().addingTimeInterval(-3 * 86_400)
         try await repo.insertPlaySession(PlaySessionRecord(
             id: "sess-dead-orphan",
             gameID: g2ID,
             runnerID: .retroArch,
-            startedAt: clock.now(),
+            startedAt: threeDaysAgo,
+            sleepExcludedSeconds: 120,
             status: .running,
             launchStrategy: .childProcess,
             trackedPID: 999_991,
-            trackedPIDStartTime: 100.0
+            trackedPIDStartTime: 100.0,
+            updatedAt: threeDaysAgo.addingTimeInterval(600)
         ))
 
         let monitor2 = ProcessSessionMonitor(
@@ -636,7 +804,7 @@ struct ExecutionEngineTests {
         )
         await monitor2.startupReconcile()
 
-        // Survivor reattached & runtime pinned; dead orphan finalized & ephemeral dir swept!
+        // Survivor reattached & runtime pinned; dead orphan finalized with accurate 480s duration & ephemeral dir swept!
         #expect(await monitor2.isGameLocked(g1ID))
         #expect(await rtManager.isRuntimePathPinned(pinnedPath))
         #expect(FileManager.default.fileExists(atPath: survivorEphem.path))
@@ -644,6 +812,7 @@ struct ExecutionEngineTests {
 
         let deadRow = try #require((try await repo.fetchPlaySessions(gameID: g2ID)).first { $0.id == "sess-dead-orphan" })
         #expect(deadRow.status == .interrupted)
+        #expect(deadRow.durationSeconds == 480)
 
         // Terminate survivor and confirm reattached DispatchSource finalizes it cleanly
         survivor.terminate()
@@ -744,6 +913,196 @@ struct ExecutionEngineTests {
         #expect(spec.installDirectory.path.hasSuffix("Library/Steam/1245620/windows"))
         let perms = (try FileManager.default.attributesOfItem(atPath: spec.steamSessionDirectory.path)[.posixPermissions] as? NSNumber)?.intValue
         #expect(perms == 0o700)
+    }
+
+    // MARK: 9. Live WineServer Restart Reattachment, Nested BundleID, Emulator Flags & Resilient Profiles
+
+    @Test("Startup reattaches live wineserver on dead launcher PID, resolves nested bundleID, and merges user overrides into emulator runners")
+    func testWineServerReattachmentAndProfileLayering() async throws {
+        let root = try makeTempDir("ws-reattach")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = LarGamesPaths(applicationSupportRoot: root)
+
+        // 1. Resilient user compatibility-overrides.json (omitting optional launchArgs/envVars) merges into PPSSPP & Dolphin!
+        try FileManager.default.createDirectory(at: paths.compatibilityOverridesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let userOverridesJSON = """
+        [
+          {"id":"user-psp-1","canonicalKey":"rom:psp:hash1","title":"Crisis Core","envVars":{"MTL_HUD_ENABLED":"1"}}
+        ]
+        """
+        try Data(userOverridesJSON.utf8).write(to: paths.compatibilityOverridesURL)
+        let profileStore = CompatibilityProfileStore(userOverridesURL: paths.compatibilityOverridesURL)
+        let pspGame = GameRecord(canonicalKey: "rom:psp:hash1", title: "Crisis Core", source: .rom, platformSystem: .psp)
+        let merged = try #require(profileStore.mergedProfile(for: pspGame))
+        #expect(merged.envVars["MTL_HUD_ENABLED"] == "1")
+        #expect(merged.launchArgs.isEmpty)
+
+        // Fake PPSSPP.app & Dolphin.app + ROMs to verify `--windowed --xres --yres`, `RenderWindow*`, and sanitized host env!
+        let appsDir = root.appendingPathComponent("Apps", isDirectory: true)
+        let ppssppBin = appsDir.appendingPathComponent("PPSSPPSDL.app/Contents/MacOS/PPSSPPSDL")
+        let dolphinBin = appsDir.appendingPathComponent("Dolphin.app/Contents/MacOS/Dolphin")
+        try FileManager.default.createDirectory(at: ppssppBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dolphinBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for b in [ppssppBin, dolphinBin] {
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: b)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: b.path)
+        }
+        let pspROM = root.appendingPathComponent("cc.iso")
+        let gcROM = root.appendingPathComponent("windwaker.iso")
+        try Data("rom".utf8).write(to: pspROM)
+        try Data("rom".utf8).write(to: gcROM)
+
+        let rtMgr = RuntimeManager(paths: paths, applicationsDirectory: appsDir)
+        let metrics = DisplayScreenMetrics(width: 1728, height: 1117, originX: 0, originY: 0, menuBarHeight: 37)
+        let ppssppRunner = PPSSPPRunner(runtimeManager: rtMgr, profileStore: profileStore, screenMetricsProvider: { metrics })
+        let pspPlan = try await ppssppRunner.prepareLaunch(
+            game: pspGame,
+            installation: GameInstallation(gameID: pspGame.id, buildVariant: .rom, installOwner: .user, installPath: pspROM.path),
+            displayPolicy: .fullscreenWithMenuBar,
+            profile: nil,
+            override: nil,
+            credentialHandoff: nil
+        )
+        if case let .spawnProcess(_, args, _, env) = pspPlan.action {
+            #expect(args.contains("--windowed"))
+            #expect(args.contains("--xres"))
+            #expect(args.contains("1728"))
+            #expect(args.contains("--yres"))
+            #expect(args.contains("1080"))
+            #expect(env["MTL_HUD_ENABLED"] == "1")
+            #expect(env["HOME"] != nil)
+        } else {
+            Issue.record("Expected spawnProcess for PPSSPP")
+        }
+
+        let gcGame = GameRecord(canonicalKey: "rom:gc:hash1", title: "Wind Waker", source: .rom, platformSystem: .gameCube)
+        let dolphinRunner = DolphinRunner(runtimeManager: rtMgr, profileStore: profileStore, screenMetricsProvider: { metrics })
+        let gcPlan = try await dolphinRunner.prepareLaunch(
+            game: gcGame,
+            installation: GameInstallation(gameID: gcGame.id, buildVariant: .rom, installOwner: .user, installPath: gcROM.path),
+            displayPolicy: .fullscreenWithMenuBar,
+            profile: nil,
+            override: nil,
+            credentialHandoff: nil
+        )
+        if case let .spawnProcess(_, args, _, env) = gcPlan.action {
+            #expect(args.contains("Dolphin.Display.Fullscreen=False"))
+            #expect(args.contains("Dolphin.Display.RenderWindowWidth=1728"))
+            #expect(args.contains("Dolphin.Display.RenderWindowHeight=1080"))
+            #expect(env["HOME"] != nil)
+        } else {
+            Issue.record("Expected spawnProcess for Dolphin")
+        }
+
+        // 2. NativeMacOSRunner resolves CFBundleIdentifier from nested `<Game>.app/Contents/MacOS/<Binary>`
+        let nestedApp = root.appendingPathComponent("SteamGame/Hades.app")
+        let nestedBin = nestedApp.appendingPathComponent("Contents/MacOS/Hades")
+        try FileManager.default.createDirectory(at: nestedBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: nestedBin)
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.supergiantgames.Hades</string></dict></plist>
+        """
+        try Data(infoPlist.utf8).write(to: nestedApp.appendingPathComponent("Contents/Info.plist"))
+        let nativeRunner = NativeMacOSRunner(hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true))
+        let hadesGame = GameRecord(canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS, steamAppID: 1145360)
+        let hadesPlan = try await nativeRunner.prepareLaunch(
+            game: hadesGame,
+            installation: GameInstallation(
+                gameID: hadesGame.id,
+                buildVariant: .macOS,
+                installOwner: .steam,
+                installPath: root.appendingPathComponent("SteamGame").path,
+                executablePath: nestedBin.path
+            ),
+            displayPolicy: .desktopWindow,
+            profile: nil,
+            override: nil,
+            credentialHandoff: nil
+        )
+        #expect(hadesPlan.trackedBundleID == "com.supergiantgames.Hades")
+
+        // 3. Real live `wineserver` restart reattachment via F_GETLK when launcher PID is dead!
+        let realWS = RuntimeManager.protiumRuntimeDefaultPath + "/bin/wineserver"
+        if FileManager.default.isExecutableFile(atPath: realWS) {
+            let prefixDir = root.appendingPathComponent("wine-reattach-prefix", isDirectory: true)
+            try FileManager.default.createDirectory(at: prefixDir, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prefixDir.path)
+
+            let startWS = Process()
+            startWS.executableURL = URL(fileURLWithPath: realWS)
+            startWS.arguments = ["-p10"]
+            var wsEnv = EnvironmentAllowlist.sanitizedHostEnvironment()
+            wsEnv["WINEPREFIX"] = prefixDir.path
+            startWS.environment = wsEnv
+            startWS.standardOutput = FileHandle.nullDevice
+            startWS.standardError = FileHandle.nullDevice
+            try startWS.run()
+            startWS.waitUntilExit()
+
+            defer {
+                let killWS = Process()
+                killWS.executableURL = URL(fileURLWithPath: realWS)
+                killWS.arguments = ["-k"]
+                killWS.environment = wsEnv
+                killWS.standardOutput = FileHandle.nullDevice
+                killWS.standardError = FileHandle.nullDevice
+                try? killWS.run()
+                killWS.waitUntilExit()
+            }
+
+            let db = try SQLiteDatabase(path: paths.databaseURL.path)
+            let repo = LibraryRepository(database: db)
+            let winGame = GameRecord(canonicalKey: "steam:1245620", title: "ELDEN RING", source: .steam, platformSystem: .windows, steamAppID: 1245620)
+            try await repo.reconcileDiscoveredItems([
+                DiscoveredGameItem(
+                    canonicalKey: winGame.canonicalKey,
+                    title: winGame.title,
+                    source: .steam,
+                    platformSystem: .windows,
+                    steamAppID: 1245620,
+                    buildVariant: .windows,
+                    installOwner: .lar,
+                    installPath: root.path
+                ),
+            ], scannedScopes: [])
+            let storedID = try #require((try await repo.fetchLibraryGames()).first?.game.id)
+            let prefixSaveRoot = prefixDir.appendingPathComponent("drive_c/users").path
+
+            try await repo.insertPlaySession(PlaySessionRecord(
+                id: "sess-ws-live",
+                gameID: storedID,
+                runnerID: .windowsProton,
+                startedAt: Date().addingTimeInterval(-3),
+                status: .running,
+                launchStrategy: .winePrefix,
+                trackedPID: 999_992, // Dead launcher PID!
+                trackedPIDStartTime: 100.0,
+                trackedWinePrefix: prefixDir.path,
+                protectedSaveRoots: [prefixSaveRoot]
+            ))
+
+            let monitor = ProcessSessionMonitor(
+                repository: repo,
+                runtimeManager: RuntimeManager(paths: paths, hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true)),
+                paths: paths
+            )
+            await monitor.startupReconcile()
+
+            // Even with a dead launcher PID, live wineserver MUST be reattached and save locks MUST stay held!
+            #expect(await monitor.isGameLocked(storedID))
+            #expect(await monitor.isSaveContainerLocked(prefixSaveRoot))
+
+            // Stopping the session kills wineserver (`wineserver -k`) and releases locks cleanly!
+            await monitor.stopSession(gameID: storedID)
+            for _ in 0..<50 {
+                if !(await monitor.isGameLocked(storedID)) { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(!(await monitor.isGameLocked(storedID)))
+            #expect(!(await monitor.isSaveContainerLocked(prefixSaveRoot)))
+        }
     }
 
     // MARK: - Helper

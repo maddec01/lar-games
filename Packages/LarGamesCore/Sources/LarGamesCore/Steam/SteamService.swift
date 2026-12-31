@@ -189,27 +189,62 @@ public struct DepotDownloaderInstaller: Sendable {
         proc.standardError = outPipe
 
         let stateLock = NSLock()
-        final class ResumeGuard: @unchecked Sendable {
+        final class StreamBox: @unchecked Sendable {
             var resumed = false
+            var utf8Buffer = Data()
         }
-        let guardBox = ResumeGuard()
+        let box = StreamBox()
+
+        let emitCompleteLines: @Sendable (Data, Bool) -> Void = { chunk, flushAll in
+            var linesToEmit: [String] = []
+            stateLock.withLock {
+                if !chunk.isEmpty {
+                    box.utf8Buffer.append(chunk)
+                }
+                while let nlIdx = box.utf8Buffer.firstIndex(of: 0x0A) {
+                    let lineData = box.utf8Buffer[box.utf8Buffer.startIndex..<nlIdx]
+                    box.utf8Buffer.removeSubrange(box.utf8Buffer.startIndex...nlIdx)
+                    let decoded = String(decoding: lineData, as: UTF8.self)
+                        .replacingOccurrences(of: "\r", with: "")
+                    linesToEmit.append(decoded)
+                }
+                if flushAll && !box.utf8Buffer.isEmpty {
+                    let decoded = String(decoding: box.utf8Buffer, as: UTF8.self)
+                        .replacingOccurrences(of: "\r", with: "")
+                    box.utf8Buffer.removeAll()
+                    linesToEmit.append(decoded)
+                }
+            }
+            for line in linesToEmit {
+                let summary = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                progress(InstallProgress(
+                    fractionCompleted: nil,
+                    message: summary.isEmpty ? "Installing Steam #\(appID)…" : summary,
+                    terminalLine: line
+                ))
+            }
+        }
 
         let exitStatus: Int32 = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, any Error>) in
                 outPipe.fileHandleForReading.readabilityHandler = { handle in
                     let data = handle.availableData
-                    guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
-                    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        progress(InstallProgress(fractionCompleted: nil, message: trimmed))
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        emitCompleteLines(Data(), true)
+                        return
                     }
+                    emitCompleteLines(data, false)
                 }
                 proc.terminationHandler = { finished in
                     outPipe.fileHandleForReading.readabilityHandler = nil
-                    stateLock.lock()
-                    let shouldResume = !guardBox.resumed
-                    guardBox.resumed = true
-                    stateLock.unlock()
+                    let tail = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+                    emitCompleteLines(tail, true)
+                    let shouldResume = stateLock.withLock {
+                        let first = !box.resumed
+                        box.resumed = true
+                        return first
+                    }
                     if shouldResume {
                         continuation.resume(returning: finished.terminationStatus)
                     }
@@ -219,10 +254,11 @@ public struct DepotDownloaderInstaller: Sendable {
                     progress(InstallProgress(fractionCompleted: nil, message: "Starting DepotDownloader for Steam #\(appID)…"))
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
-                    stateLock.lock()
-                    let shouldResume = !guardBox.resumed
-                    guardBox.resumed = true
-                    stateLock.unlock()
+                    let shouldResume = stateLock.withLock {
+                        let first = !box.resumed
+                        box.resumed = true
+                        return first
+                    }
                     if shouldResume {
                         continuation.resume(throwing: error)
                     }

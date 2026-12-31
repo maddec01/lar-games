@@ -1085,6 +1085,25 @@ public actor LibraryRepository {
         )
     }
 
+    public func updatePlaySessionSleep(
+        sessionID: String,
+        sleepExcludedSeconds: Int,
+        now: Date = Date()
+    ) async throws {
+        try await database.execute(
+            """
+            UPDATE play_sessions
+            SET sleep_excluded_seconds = ?, updated_at = ?, revision = revision + 1
+            WHERE id = ?;
+            """,
+            parameters: [
+                .integer(Int64(max(0, sleepExcludedSeconds))),
+                .real(now.timeIntervalSince1970),
+                .text(sessionID),
+            ]
+        )
+    }
+
     public func finalizePlaySession(
         sessionID: String,
         status: PlaySessionStatus,
@@ -1266,47 +1285,70 @@ public actor LibraryRepository {
 
     public func updateSupportedBuilds(gameID: String, builds: [BuildVariant], now: Date = Date()) async throws {
         let json = Self.encodeJSON(builds.map(\.rawValue))
-        try await database.execute(
-            """
-            UPDATE games
-            SET supported_builds_json = ?, updated_at = ?, revision = revision + 1, device_id = ?
-            WHERE id = ?;
-            """,
-            parameters: [.text(json), .real(now.timeIntervalSince1970), .text(deviceID), .text(gameID)]
-        )
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            try tx.execute(
+                """
+                UPDATE games
+                SET supported_builds_json = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                WHERE id = ?;
+                """,
+                parameters: [.text(json), .real(ts), .text(devID), .text(gameID)]
+            )
+            // Keep uninstalled Steam game platform classification accurate when macOS support is discovered.
+            if builds.contains(.macOS) {
+                try tx.execute(
+                    """
+                    UPDATE games
+                    SET platform_system = 'macos', updated_at = ?, revision = revision + 1, device_id = ?
+                    WHERE id = ? AND source = 'steam'
+                      AND NOT EXISTS (SELECT 1 FROM game_installations WHERE game_id = ? AND build_variant = 'windows');
+                    """,
+                    parameters: [.real(ts), .text(devID), .text(gameID), .text(gameID)]
+                )
+            }
+        }
     }
 
     public func upsertManagedInstallation(_ installation: GameInstallation) async throws {
-        try await database.execute(
-            """
-            INSERT INTO game_installations (
-                id, game_id, build_variant, install_owner, install_path, executable_path,
-                installed_build_id, update_required, wine_prefix_path, custom_executable_path,
-                rom_hash, provisional_key, last_verified_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(game_id, build_variant, install_owner) WHERE build_variant != 'rom' DO UPDATE SET
-                install_path = excluded.install_path,
-                executable_path = COALESCE(excluded.executable_path, game_installations.executable_path),
-                installed_build_id = excluded.installed_build_id,
-                update_required = excluded.update_required,
-                last_verified_at = excluded.last_verified_at;
-            """,
-            parameters: [
-                .text(installation.id),
-                .text(installation.gameID),
-                .text(installation.buildVariant.rawValue),
-                .text(installation.installOwner.rawValue),
-                .text(installation.installPath),
-                installation.executablePath.map(SQLiteValue.text) ?? .null,
-                installation.installedBuildID.map(SQLiteValue.text) ?? .null,
-                .integer(installation.updateRequired ? 1 : 0),
-                installation.winePrefixPath.map(SQLiteValue.text) ?? .null,
-                installation.customExecutablePath.map(SQLiteValue.text) ?? .null,
-                installation.romHash.map(SQLiteValue.text) ?? .null,
-                installation.provisionalKey.map(SQLiteValue.text) ?? .null,
-                installation.lastVerifiedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
-            ]
-        )
+        let ts = Date().timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            try tx.execute(
+                """
+                INSERT INTO game_installations (
+                    id, game_id, build_variant, install_owner, install_path, executable_path,
+                    installed_build_id, update_required, wine_prefix_path, custom_executable_path,
+                    rom_hash, provisional_key, last_verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(game_id, build_variant, install_owner) WHERE build_variant != 'rom' DO UPDATE SET
+                    install_path = excluded.install_path,
+                    executable_path = COALESCE(excluded.executable_path, game_installations.executable_path),
+                    installed_build_id = excluded.installed_build_id,
+                    update_required = excluded.update_required,
+                    last_verified_at = excluded.last_verified_at;
+                """,
+                parameters: [
+                    .text(installation.id),
+                    .text(installation.gameID),
+                    .text(installation.buildVariant.rawValue),
+                    .text(installation.installOwner.rawValue),
+                    .text(installation.installPath),
+                    installation.executablePath.map(SQLiteValue.text) ?? .null,
+                    installation.installedBuildID.map(SQLiteValue.text) ?? .null,
+                    .integer(installation.updateRequired ? 1 : 0),
+                    installation.winePrefixPath.map(SQLiteValue.text) ?? .null,
+                    installation.customExecutablePath.map(SQLiteValue.text) ?? .null,
+                    installation.romHash.map(SQLiteValue.text) ?? .null,
+                    installation.provisionalKey.map(SQLiteValue.text) ?? .null,
+                    installation.lastVerifiedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
+                ]
+            )
+            if installation.buildVariant == .macOS || installation.buildVariant == .windows {
+                try Self.syncSteamPlatformIfRemaining(gameID: installation.gameID, timestamp: ts, deviceID: devID, tx: tx)
+            }
+        }
     }
 
     // MARK: - Library Folders

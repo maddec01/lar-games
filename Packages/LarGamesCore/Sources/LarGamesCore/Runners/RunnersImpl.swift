@@ -115,13 +115,35 @@ public enum WinePrefixIsolator: Sendable {
 
         let resolvedPrefix = canonicalPrefix.resolvingSymlinksInPath().standardizedFileURL
         let prefixRoot = resolvedPrefix.path.hasSuffix("/") ? resolvedPrefix.path : resolvedPrefix.path + "/"
-        let usersDir = resolvedPrefix.appendingPathComponent("drive_c/users", isDirectory: true)
+
+        // Reject escaping symlinks at `drive_c` or `drive_c/users` themselves before recursing.
+        let driveC = resolvedPrefix.appendingPathComponent("drive_c", isDirectory: true)
+        if let attrs = try? fm.attributesOfItem(atPath: driveC.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            let rawDest = try fm.destinationOfSymbolicLink(atPath: driveC.path)
+            if !PathConfinement.isSymlinkContained(linkURL: driveC, rawTarget: rawDest, inside: resolvedPrefix) {
+                throw RunnerError.prefixIsolationFailed("Wine prefix drive_c is an escaping symlink.")
+            }
+        }
+
+        let usersDir = driveC.appendingPathComponent("users", isDirectory: true)
+        if let attrs = try? fm.attributesOfItem(atPath: usersDir.path),
+           (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+            let rawDest = try fm.destinationOfSymbolicLink(atPath: usersDir.path)
+            if !PathConfinement.isSymlinkContained(linkURL: usersDir, rawTarget: rawDest, inside: resolvedPrefix) {
+                throw RunnerError.prefixIsolationFailed("Wine prefix drive_c/users is an escaping symlink.")
+            }
+        }
 
         guard fm.fileExists(atPath: usersDir.path) else {
-            // Pre-create an isolated `drive_c/users/steamuser` skeleton for clean first boot.
-            let defaultUser = usersDir.appendingPathComponent("steamuser", isDirectory: true)
-            for folder in ["Documents", "Desktop", "Downloads", "Saved Games", "AppData/Local", "AppData/Roaming"] {
-                try fm.createDirectory(at: defaultUser.appendingPathComponent(folder, isDirectory: true), withIntermediateDirectories: true)
+            // Pre-create isolated skeletons for both `steamuser` and the current macOS username
+            // so first-boot `wineboot` never creates symlinks into `~/Documents` or `~/Desktop`.
+            let userNames = Array(Set(["steamuser", NSUserName()].filter { !$0.isEmpty }))
+            for userName in userNames {
+                let userRoot = usersDir.appendingPathComponent(userName, isDirectory: true)
+                for folder in ["Documents", "Desktop", "Downloads", "Saved Games", "AppData/Local", "AppData/Roaming"] {
+                    try fm.createDirectory(at: userRoot.appendingPathComponent(folder, isDirectory: true), withIntermediateDirectories: true)
+                }
             }
             return 0
         }
@@ -134,17 +156,11 @@ public enum WinePrefixIsolator: Sendable {
                 let attrs = try fm.attributesOfItem(atPath: entry.path)
                 if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
                     let rawDest = try fm.destinationOfSymbolicLink(atPath: entry.path)
-                    let logicalTarget: URL
-                    if rawDest.hasPrefix("/") {
-                        logicalTarget = URL(fileURLWithPath: rawDest).standardizedFileURL
-                    } else {
-                        logicalTarget = entry.deletingLastPathComponent()
-                            .appendingPathComponent(rawDest)
-                            .standardizedFileURL
-                    }
-                    let resolvedTarget = entry.resolvingSymlinksInPath().standardizedFileURL.path
-                    let staysInside = (logicalTarget.path == resolvedPrefix.path || logicalTarget.path.hasPrefix(prefixRoot))
-                        && (resolvedTarget == resolvedPrefix.path || resolvedTarget.hasPrefix(prefixRoot))
+                    let staysInside = PathConfinement.isSymlinkContained(
+                        linkURL: entry,
+                        rawTarget: rawDest,
+                        inside: resolvedPrefix
+                    )
                     if !staysInside {
                         try fm.removeItem(at: entry)
                         try fm.createDirectory(at: entry, withIntermediateDirectories: true)
@@ -156,6 +172,7 @@ public enum WinePrefixIsolator: Sendable {
             }
         }
 
+        _ = prefixRoot
         try sanitizeDirectory(usersDir, depth: 0)
         return replacedCount
     }
@@ -218,13 +235,29 @@ public enum RetroArchConfigIsolator: Sendable {
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sessionDir.path)
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: savedConfigsDir.path)
 
-        // Seed ephemeral core options from user's global non-secret core options if present.
+        // Seed ephemeral core options from user's global non-secret core options AND per-core `.opt` files.
         if fm.fileExists(atPath: userCoreOptionsURL.path) {
             try? fm.copyItem(at: userCoreOptionsURL, to: coreOptionsURL)
         } else {
             try Data().write(to: coreOptionsURL, options: .atomic)
         }
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: coreOptionsURL.path)
+
+        let userConfigParent = userBaseConfigURL.deletingLastPathComponent()
+        if let subdirs = try? fm.contentsOfDirectory(at: userConfigParent, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for sub in subdirs {
+                guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                      let files = try? fm.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)
+                else { continue }
+                let optFiles = files.filter { $0.pathExtension.lowercased() == "opt" }
+                guard !optFiles.isEmpty else { continue }
+                let destCoreDir = savedConfigsDir.appendingPathComponent(sub.lastPathComponent, isDirectory: true)
+                try? fm.createDirectory(at: destCoreDir, withIntermediateDirectories: true)
+                for opt in optFiles {
+                    try? fm.copyItem(at: opt, to: destCoreDir.appendingPathComponent(opt.lastPathComponent))
+                }
+            }
+        }
 
         // Build managed header lines WRITTEN FIRST so RetroArch's first-key-wins parser ALWAYS uses Lar's values!
         var headerLines: [String] = [
@@ -321,6 +354,61 @@ public enum RetroArchConfigIsolator: Sendable {
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\r", with: "")
     }
+
+    /// Reads the user's effective `savefile_directory` and `savestate_directory` from `retroarch.cfg`
+    /// (honoring `~` expansion, `"default"`, and `savefiles_in_content_dir` / `savestates_in_content_dir`)
+    /// so save-container locks and PR 5 snapshots always target the real RetroArch save folders!
+    public static func resolveEffectiveSaveDirectories(
+        userBaseConfigURL: URL,
+        userRetroArchRoot: URL,
+        romURL: URL,
+        homeDirectoryPath: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> (savesDir: String, statesDir: String) {
+        var parsed: [String: String] = [:]
+        if let raw = try? String(contentsOf: userBaseConfigURL, encoding: .utf8) {
+            for rawLine in raw.split(whereSeparator: \.isNewline) {
+                let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("#"),
+                      let eq = trimmed.firstIndex(of: "=")
+                else { continue }
+                let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
+                guard parsed[key] == nil else { continue } // RetroArch first-key-wins semantics!
+                var val = trimmed[trimmed.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                if val.hasPrefix("\""), val.hasSuffix("\""), val.count >= 2 {
+                    val = String(val.dropFirst().dropLast())
+                }
+                parsed[key] = val
+            }
+        }
+
+        func expandPath(_ rawValue: String?, fallback: URL) -> String {
+            guard let rawValue, !rawValue.isEmpty, rawValue.lowercased() != "default" else {
+                return fallback.standardizedFileURL.path
+            }
+            if rawValue == "~" {
+                return homeDirectoryPath
+            }
+            if rawValue.hasPrefix("~/") {
+                return URL(fileURLWithPath: homeDirectoryPath)
+                    .appendingPathComponent(String(rawValue.dropFirst(2)))
+                    .standardizedFileURL.path
+            }
+            return URL(fileURLWithPath: rawValue).standardizedFileURL.path
+        }
+
+        let contentDir = romURL.deletingLastPathComponent().standardizedFileURL.path
+        let savesInContent = parsed["savefiles_in_content_dir"]?.lowercased() == "true"
+        let statesInContent = parsed["savestates_in_content_dir"]?.lowercased() == "true"
+
+        let savesDir = savesInContent
+            ? contentDir
+            : expandPath(parsed["savefile_directory"], fallback: userRetroArchRoot.appendingPathComponent("saves", isDirectory: true))
+        let statesDir = statesInContent
+            ? contentDir
+            : expandPath(parsed["savestate_directory"], fallback: userRetroArchRoot.appendingPathComponent("states", isDirectory: true))
+
+        return (savesDir, statesDir)
+    }
 }
 
 // MARK: - 1. Native macOS Runner
@@ -371,7 +459,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         }
         if request.preferLarManagedDepot, let runtimeManager {
             let status = await runtimeManager.resolveDepotDownloaderBinary()
-            guard case let .ready(_, binaryPath, _) = status else {
+            guard case let .ready(_, binaryPath, _, _) = status else {
                 throw RunnerError.runtimeUnavailable("Managed arm64 DepotDownloader is required to install Lar-managed macOS depots.")
             }
             let installer = DepotDownloaderInstaller(depotDownloaderPath: binaryPath, paths: paths)
@@ -400,9 +488,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         }
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
-        let profiles = profileStore.resolveProfiles(for: game)
-        let bundledProfile = profile ?? profiles.bundled
-        let userProfile = profiles.user
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
 
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -415,22 +501,31 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         }
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: bundledProfile?.envVars ?? [:],
-            userProfileEnv: userProfile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwned
         )
-        let args = (bundledProfile?.launchArgs ?? []) + (userProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let args = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
 
-        // Resolve bundle ID from `.app` if present for NSWorkspace tracking.
-        let candidateAppPath = installation.customExecutablePath ?? installation.executablePath ?? installation.installPath
-        let bundleID = Self.readBundleIdentifier(atPath: candidateAppPath)
+        let nonEmptyCustomExe = installation.customExecutablePath.flatMap { $0.isEmpty ? nil : $0 }
 
         // Steam-owned macOS titles default to `steam://rungameid/<appId>` unless the user configured a custom executable.
         if installation.installOwner == .steam,
            let appID = game.steamAppID,
-           (installation.customExecutablePath == nil || installation.customExecutablePath?.isEmpty == true),
+           nonEmptyCustomExe == nil,
            let steamURL = URL(string: "steam://rungameid/\(appID)") {
+            let resolvedAppForBundle: String = {
+                if let exe = installation.executablePath, !exe.isEmpty { return exe }
+                if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty,
+                   let contained = try? ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath) {
+                    return contained
+                }
+                if let firstRanked = ExecutableResolver.rankedCandidates(in: installation.installPath, variant: .macOS, gameTitle: game.title).first {
+                    return firstRanked
+                }
+                return installation.installPath
+            }()
+            let bundleID = Self.readBundleIdentifier(atPath: resolvedAppForBundle)
             return LaunchPlan(
                 sessionID: sessionID,
                 gameID: game.id,
@@ -443,16 +538,16 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
                 displayPolicySupport: resolvedDisplay.support,
                 displayPolicyNote: resolvedDisplay.note,
                 protectedSaveRoots: protectedRoots,
-                trackedExecutablePath: candidateAppPath,
+                trackedExecutablePath: resolvedAppForBundle,
                 trackedBundleID: bundleID
             )
         }
 
         // Standalone macOS `.app` or `lar`-owned macOS build
         let targetPath: String
-        if let explicit = installation.customExecutablePath, !explicit.isEmpty {
+        if let explicit = nonEmptyCustomExe {
             targetPath = explicit
-        } else if let profileTarget = userProfile?.launchTarget ?? bundledProfile?.launchTarget, !profileTarget.isEmpty {
+        } else if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty {
             targetPath = try ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath)
         } else if let exe = installation.executablePath, !exe.isEmpty {
             targetPath = exe
@@ -471,6 +566,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
             throw RunnerError.missingExecutable("Application not found at \(targetURL.path).")
         }
+        let targetBundleID = Self.readBundleIdentifier(atPath: targetURL.path)
 
         if targetURL.pathExtension.lowercased() == "app" {
             return LaunchPlan(
@@ -479,14 +575,14 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
                 installationID: installation.id,
                 runnerID: id,
                 action: .openApplication(bundleURL: targetURL, arguments: args, environment: env),
-                completionStrategy: .appBundle(bundleIdentifier: bundleID, appURL: targetURL),
+                completionStrategy: .appBundle(bundleIdentifier: targetBundleID, appURL: targetURL),
                 requestedDisplayPolicy: displayPolicy,
                 effectiveDisplayPolicy: resolvedDisplay.effective,
                 displayPolicySupport: resolvedDisplay.support,
                 displayPolicyNote: resolvedDisplay.note,
                 protectedSaveRoots: protectedRoots,
                 trackedExecutablePath: targetURL.path,
-                trackedBundleID: bundleID
+                trackedBundleID: targetBundleID
             )
         }
 
@@ -508,7 +604,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
             displayPolicyNote: resolvedDisplay.note,
             protectedSaveRoots: protectedRoots,
             trackedExecutablePath: targetURL.path,
-            trackedBundleID: bundleID
+            trackedBundleID: targetBundleID
         )
     }
 
@@ -525,13 +621,24 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
     }
 
     private static func readBundleIdentifier(atPath path: String) -> String? {
-        let url = URL(fileURLWithPath: path)
-        guard url.pathExtension.lowercased() == "app" else { return nil }
-        let plistURL = url.appendingPathComponent("Contents/Info.plist")
-        guard let data = try? Data(contentsOf: plistURL),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return nil }
-        return plist["CFBundleIdentifier"] as? String
+        var current = URL(fileURLWithPath: path).standardizedFileURL
+        // Walk up ancestor components so `<Game>.app/Contents/MacOS/<Binary>` resolves its enclosing `.app`!
+        while current.path != "/" {
+            if current.pathExtension.lowercased() == "app" {
+                let plistURL = current.appendingPathComponent("Contents/Info.plist")
+                if let data = try? Data(contentsOf: plistURL),
+                   let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                   let bundleID = plist["CFBundleIdentifier"] as? String,
+                   !bundleID.isEmpty {
+                    return bundleID
+                }
+                return nil
+            }
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            current = parent
+        }
+        return nil
     }
 }
 
@@ -576,8 +683,8 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
             throw RunnerError.installationNotSupported("Windows installation requires a Steam App ID.")
         }
         let status = await runtimeManager.resolveDepotDownloaderBinary()
-        guard case let .ready(_, binaryPath, _) = status else {
-            throw RunnerError.runtimeUnavailable("Managed arm64 DepotDownloader is required to install Windows Steam depots.")
+        guard case let .ready(_, binaryPath, _, _) = status else {
+            throw RunnerError.runtimeUnavailable("Install DepotDownloader (`brew install depotdownloader`) to download Windows Steam depots.")
         }
         let installer = DepotDownloaderInstaller(depotDownloaderPath: binaryPath, paths: paths)
         return try await installer.installDepot(
@@ -601,7 +708,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         let runtimePath: String
         let runtimeSource: RuntimeSource
         switch status {
-        case let .ready(_, path, source):
+        case let .ready(_, path, source, _):
             runtimePath = path
             runtimeSource = source
         case let .unsupportedHost(reason):
@@ -621,9 +728,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
             throw RunnerError.runtimeUnavailable("ARM64 runtime binaries missing under \(runtimePath).")
         }
 
-        let profiles = profileStore.resolveProfiles(for: game)
-        let bundledProfile = profile ?? profiles.bundled
-        let userProfile = profiles.user
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
 
         // Resolve Windows `.exe` target using documented precedence:
         // 1. User custom_executable_path
@@ -633,7 +738,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         let targetExePath: String
         if let custom = installation.customExecutablePath, !custom.isEmpty {
             targetExePath = custom
-        } else if let profileTarget = userProfile?.launchTarget ?? bundledProfile?.launchTarget, !profileTarget.isEmpty {
+        } else if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty {
             targetExePath = try ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath)
         } else if let scanned = installation.executablePath, !scanned.isEmpty {
             targetExePath = scanned
@@ -687,13 +792,12 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
             runnerDefaults: runnerDefaults,
-            bundledProfileEnv: bundledProfile?.envVars ?? [:],
-            userProfileEnv: userProfile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwnedLast
         )
 
-        let gameArgs = (bundledProfile?.launchArgs ?? []) + (userProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let gameArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
         let arguments = [targetExePath] + gameArgs
 
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -757,18 +861,21 @@ public struct RetroArchRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let paths: LarGamesPaths
+    private let profileStore: CompatibilityProfileStore
     private let userConfigDirectory: URL
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
 
     public init(
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         userConfigDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/RetroArch", isDirectory: true),
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
+        self.profileStore = profileStore
         self.userConfigDirectory = userConfigDirectory
         self.screenMetricsProvider = screenMetricsProvider
     }
@@ -817,7 +924,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
-        guard case let .ready(_, appPath, source) = status else {
+        guard case let .ready(_, appPath, source, _) = status else {
             throw RunnerError.runtimeUnavailable("Install RetroArch.app to launch \(game.platformSystem.displayName) games.")
         }
 
@@ -859,12 +966,13 @@ public struct RetroArchRunner: GameRunner, Sendable {
             throw RunnerError.configPreparationFailed(error.localizedDescription)
         }
 
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: profile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
-        let extraArgs = (profile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let extraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
         let arguments = ["--config", isolated.configURL.path, "-L", coreURL.path, romURL.path] + extraArgs
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
@@ -898,17 +1006,24 @@ public struct RetroArchRunner: GameRunner, Sendable {
         installation: GameInstallation,
         override: GameOverride?
     ) async throws -> [SavePathSpec] {
-        let stem = URL(fileURLWithPath: installation.installPath).deletingPathExtension().lastPathComponent
+        let romURL = URL(fileURLWithPath: installation.installPath)
+        let stem = romURL.deletingPathExtension().lastPathComponent
+        let userBaseConfig = userConfigDirectory.appendingPathComponent("config/retroarch.cfg")
+        let effective = RetroArchConfigIsolator.resolveEffectiveSaveDirectories(
+            userBaseConfigURL: userBaseConfig,
+            userRetroArchRoot: userConfigDirectory,
+            romURL: romURL
+        )
         var specs: [SavePathSpec] = [
             SavePathSpec(
                 rootID: "retroarch-saves",
-                path: userConfigDirectory.appendingPathComponent("saves").path,
+                path: effective.savesDir,
                 isolation: .sharedDirectory,
                 globPatterns: ["\(stem).*", "\(stem)/*"]
             ),
             SavePathSpec(
                 rootID: "retroarch-states",
-                path: userConfigDirectory.appendingPathComponent("states").path,
+                path: effective.statesDir,
                 isolation: .sharedDirectory,
                 globPatterns: ["\(stem).state*"]
             ),
@@ -928,15 +1043,21 @@ public struct PPSSPPRunner: GameRunner, Sendable {
     public let supportedSystems: Set<PlatformSystem> = [.psp]
 
     private let runtimeManager: RuntimeManager
+    private let profileStore: CompatibilityProfileStore
     private let ppssppSaveRoot: URL
+    private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
 
     public init(
         runtimeManager: RuntimeManager,
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         ppssppSaveRoot: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/ppsspp/PSP/SAVEDATA", isDirectory: true)
+            .appendingPathComponent(".config/ppsspp/PSP/SAVEDATA", isDirectory: true),
+        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.runtimeManager = runtimeManager
+        self.profileStore = profileStore
         self.ppssppSaveRoot = ppssppSaveRoot
+        self.screenMetricsProvider = screenMetricsProvider
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -960,7 +1081,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
-        guard case let .ready(_, appPath, source) = status else {
+        guard case let .ready(_, appPath, source, _) = status else {
             throw RunnerError.runtimeUnavailable("Install PPSSPPSDL.app to launch PlayStation Portable games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
@@ -976,18 +1097,25 @@ public struct PPSSPPRunner: GameRunner, Sendable {
             throw RunnerError.runtimeUnavailable("PPSSPP executable missing inside \(appPath).")
         }
 
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: profile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
         var arguments: [String] = []
-        if displayPolicy == .couchFullscreen {
+        switch displayPolicy {
+        case .couchFullscreen:
             arguments.append("--fullscreen")
+        case .desktopWindow:
+            arguments.append("--windowed")
+        case .fullscreenWithMenuBar:
+            let frame = await screenMetricsProvider().belowMenuBarFrame
+            arguments.append(contentsOf: ["--windowed", "--xres", "\(frame.width)", "--yres", "\(frame.height)"])
         }
         arguments.append(romURL.path)
-        arguments.append(contentsOf: (profile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -1038,15 +1166,21 @@ public struct DolphinRunner: GameRunner, Sendable {
     public let supportedSystems: Set<PlatformSystem> = [.gameCube, .wii]
 
     private let runtimeManager: RuntimeManager
+    private let profileStore: CompatibilityProfileStore
     private let dolphinUserDir: URL
+    private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
 
     public init(
         runtimeManager: RuntimeManager,
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         dolphinUserDir: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Dolphin", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Dolphin", isDirectory: true),
+        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.runtimeManager = runtimeManager
+        self.profileStore = profileStore
         self.dolphinUserDir = dolphinUserDir
+        self.screenMetricsProvider = screenMetricsProvider
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -1070,7 +1204,7 @@ public struct DolphinRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
-        guard case let .ready(_, appPath, source) = status else {
+        guard case let .ready(_, appPath, source, _) = status else {
             throw RunnerError.runtimeUnavailable("Install Dolphin.app to launch \(game.platformSystem.displayName) games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
@@ -1082,9 +1216,10 @@ public struct DolphinRunner: GameRunner, Sendable {
             throw RunnerError.runtimeUnavailable("Dolphin executable missing inside \(appPath).")
         }
 
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: profile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
@@ -1093,9 +1228,18 @@ public struct DolphinRunner: GameRunner, Sendable {
         var arguments = [
             "-b",
             "-C", "Dolphin.Display.Fullscreen=\(fullscreenFlag)",
-            "-e", romURL.path,
         ]
-        arguments.append(contentsOf: (profile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        if displayPolicy == .fullscreenWithMenuBar {
+            let frame = await screenMetricsProvider().belowMenuBarFrame
+            arguments.append(contentsOf: [
+                "-C", "Dolphin.Display.RenderWindowXPos=\(frame.x)",
+                "-C", "Dolphin.Display.RenderWindowYPos=\(frame.y)",
+                "-C", "Dolphin.Display.RenderWindowWidth=\(frame.width)",
+                "-C", "Dolphin.Display.RenderWindowHeight=\(frame.height)",
+            ])
+        }
+        arguments.append(contentsOf: ["-e", romURL.path])
+        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -1147,9 +1291,14 @@ public struct SwitchRunner: GameRunner, Sendable {
     public let supportedSystems: Set<PlatformSystem> = [.nintendoSwitch]
 
     private let runtimeManager: RuntimeManager
+    private let profileStore: CompatibilityProfileStore
 
-    public init(runtimeManager: RuntimeManager) {
+    public init(
+        runtimeManager: RuntimeManager,
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore()
+    ) {
         self.runtimeManager = runtimeManager
+        self.profileStore = profileStore
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -1173,7 +1322,7 @@ public struct SwitchRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
-        guard case let .ready(_, appPath, _) = status else {
+        guard case let .ready(_, appPath, _, _) = status else {
             throw RunnerError.runtimeUnavailable("Install a local Switch emulator (Ryujinx, Eden, or Sudachi) in /Applications to launch Switch titles.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
@@ -1182,16 +1331,15 @@ public struct SwitchRunner: GameRunner, Sendable {
         }
 
         let appURL = URL(fileURLWithPath: appPath)
-        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        let binaryURL = (try? FileManager.default.contentsOfDirectory(at: macOSDir, includingPropertiesForKeys: nil))?
-            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        let binaryURL = Self.resolveAppExecutable(in: appURL)
         guard let binaryURL else {
             throw RunnerError.runtimeUnavailable("Executable missing inside \(appPath).")
         }
 
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: profile?.envVars ?? [:],
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
@@ -1200,7 +1348,7 @@ public struct SwitchRunner: GameRunner, Sendable {
             arguments.append("--fullscreen")
         }
         arguments.append(romURL.path)
-        arguments.append(contentsOf: (profile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -1233,12 +1381,31 @@ public struct SwitchRunner: GameRunner, Sendable {
         }
         return specs
     }
+
+    private static func resolveAppExecutable(in appURL: URL) -> URL? {
+        let fm = FileManager.default
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        if let data = try? Data(contentsOf: plistURL),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let execName = plist["CFBundleExecutable"] as? String,
+           !execName.isEmpty {
+            let candidate = appURL.appendingPathComponent("Contents/MacOS/\(execName)")
+            if fm.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        return (try? fm.contentsOfDirectory(at: macOSDir, includingPropertiesForKeys: nil))?
+            .sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            .first { fm.isExecutableFile(atPath: $0.path) }
+    }
 }
 
 // MARK: - Runner Registry
 
 public struct RunnerRegistry: Sendable {
     private let runners: [RunnerID: any GameRunner]
+    private let profileStore: CompatibilityProfileStore
 
     public init(
         runtimeManager: RuntimeManager,
@@ -1247,13 +1414,14 @@ public struct RunnerRegistry: Sendable {
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
+        self.profileStore = profileStore
         let all: [any GameRunner] = [
             NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities, profileStore: profileStore),
             WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore),
-            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, screenMetricsProvider: screenMetricsProvider),
-            PPSSPPRunner(runtimeManager: runtimeManager),
-            DolphinRunner(runtimeManager: runtimeManager),
-            SwitchRunner(runtimeManager: runtimeManager),
+            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
+            PPSSPPRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
+            DolphinRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
+            SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore),
         ]
         self.runners = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
     }
@@ -1262,11 +1430,12 @@ public struct RunnerRegistry: Sendable {
         runners[id]
     }
 
-    /// Resolves the appropriate runner for a logical game + selected installation + optional per-game override.
+    /// Resolves the appropriate runner for a logical game + selected installation + optional profile/override.
     public func resolveRunner(
         for game: GameRecord,
         installation: GameInstallation?,
-        override: GameOverride?
+        override: GameOverride?,
+        profile: CompatibilityProfile? = nil
     ) -> (any GameRunner)? {
         if let explicitID = override?.runnerID, let explicit = runners[explicitID] {
             return explicit
@@ -1277,6 +1446,10 @@ public struct RunnerRegistry: Sendable {
             case .windows: return runners[.windowsProton]
             case .rom: break
             }
+        }
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
+        if let profileRunnerID = effectiveProfile?.runnerID, let profRunner = runners[profileRunnerID] {
+            return profRunner
         }
         switch game.platformSystem {
         case .macOS: return runners[.nativeMacOS]
