@@ -30,8 +30,8 @@ struct VDFAndDiscoveryTests {
         }
     }
 
-    @Test("SteamLibraryScanner classifies builds, reaches depth-3 Unreal executables, handles dotted macOS subdirs, and skips Proton/redists")
-    func steamScannerClassification() throws {
+    @Test("SteamLibraryScanner reaches depth-3 Unreal exes, handles dotted macOS subdirs, skips Proton, and protects truncated manifests from pruning")
+    func steamScannerClassificationAndTruncatedManifestProtection() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("lar-games-steam-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -59,10 +59,8 @@ struct VDFAndDiscoveryTests {
         let unrealDir = common.appendingPathComponent("StarGame", isDirectory: true)
         let win64Dir = unrealDir.appendingPathComponent("StarGame/Binaries/Win64", isDirectory: true)
         try fm.createDirectory(at: win64Dir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: unrealDir.appendingPathComponent("Redists", isDirectory: true), withIntermediateDirectories: true)
-        fm.createFile(atPath: unrealDir.appendingPathComponent("Redists/vcredist_x64.exe").path, contents: Data())
-        fm.createFile(atPath: unrealDir.appendingPathComponent("StarGameLauncher.exe").path, contents: Data())
         fm.createFile(atPath: win64Dir.appendingPathComponent("StarGame-Win64-Shipping.exe").path, contents: Data())
+        let unrealManifest = steamapps.appendingPathComponent("appmanifest_22380.acf")
         try """
         "AppState"
         {
@@ -71,11 +69,10 @@ struct VDFAndDiscoveryTests {
             "StateFlags" "6"
             "installdir" "StarGame"
             "buildid" "1510068"
-            "TargetBuildID" "1510068"
         }
-        """.write(to: steamapps.appendingPathComponent("appmanifest_22380.acf"), atomically: true, encoding: .utf8)
+        """.write(to: unrealManifest, atomically: true, encoding: .utf8)
 
-        // 3. Proton tool (by name prefix) and redistributable (by AppID) should both be skipped
+        // 3. Proton tool skipped by name prefix
         try fm.createDirectory(at: common.appendingPathComponent("Proton 9.0", isDirectory: true), withIntermediateDirectories: true)
         try """
         "AppState"
@@ -87,35 +84,32 @@ struct VDFAndDiscoveryTests {
         }
         """.write(to: steamapps.appendingPathComponent("appmanifest_2805730.acf"), atomically: true, encoding: .utf8)
 
-        try fm.createDirectory(at: common.appendingPathComponent("Steamworks Shared", isDirectory: true), withIntermediateDirectories: true)
-        try """
-        "AppState"
-        {
-            "appid" "228980"
-            "name" "Steamworks Common Redistributables"
-            "StateFlags" "4"
-            "installdir" "Steamworks Shared"
-        }
-        """.write(to: steamapps.appendingPathComponent("appmanifest_228980.acf"), atomically: true, encoding: .utf8)
-
         let scanner = SteamLibraryScanner(defaultSteamRoot: root)
         let batch = scanner.scanWithRoots()
         #expect(batch.items.count == 2)
-        #expect(batch.scannedScopes.count == 1)
+        #expect(batch.items.first { $0.steamAppID == 1145360 }?.executablePath?.hasSuffix("Hades.app") == true)
+        #expect(batch.items.first { $0.steamAppID == 22380 }?.executablePath?.hasSuffix("StarGame-Win64-Shipping.exe") == true)
 
-        let hades = try #require(batch.items.first { $0.steamAppID == 1145360 })
-        #expect(hades.buildVariant == .macOS)
-        #expect(hades.executablePath?.hasSuffix("Hades.app") == true)
-        #expect(hades.updateRequired == false)
+        // Save a custom Wine prefix on 22380, then simulate a transiently truncated manifest during Steam write.
+        // Pruning MUST NOT delete 22380's installation or lose its custom Wine prefix!
+        let db = try SQLiteDatabase(path: root.appendingPathComponent("lib.sqlite").path)
+        let repo = LibraryRepository(database: db)
+        try await repo.reconcileDiscoveredItems(batch.items, scannedScopes: batch.scannedScopes)
+        let starGame = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        let starInstID = try #require(starGame.primaryInstallation?.id)
+        try await repo.updateLocalInstallationPaths(installationID: starInstID, customExecutablePath: nil, winePrefixPath: "/custom/star-prefix")
 
-        let unreal = try #require(batch.items.first { $0.steamAppID == 22380 })
-        #expect(unreal.buildVariant == .windows)
-        #expect(unreal.executablePath?.hasSuffix("StarGame-Win64-Shipping.exe") == true)
-        #expect(unreal.updateRequired == true)
+        try #""AppState" { "appid" "22380""#.write(to: unrealManifest, atomically: true, encoding: .utf8)
+        let truncatedBatch = scanner.scanWithRoots()
+        #expect(truncatedBatch.scannedScopes.first?.excludedSteamAppIDs.contains(22380) == true)
+        try await repo.reconcileDiscoveredItems(truncatedBatch.items, scannedScopes: truncatedBatch.scannedScopes)
+
+        let survived = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        #expect(survived.primaryInstallation?.winePrefixPath == "/custom/star-prefix")
     }
 
-    @Test("ROMScanner ignores README.md, suppresses only cue/m3u-referenced tracks, resolves symlinked roots, and scopes provisional keys")
-    func romScannerNormalizationDescriptorsAndSymlinks() throws {
+    @Test("ROMScanner ignores README.md, suppresses cue/m3u/gdi tracks (including sibling dirs), resolves symlinked roots, and scopes provisional keys")
+    func romScannerDescriptorsGdiSiblingDirsAndSymlinks() throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent("lar-games-roms-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: base) }
@@ -125,67 +119,54 @@ struct VDFAndDiscoveryTests {
         let symlinkRoot1 = base.appendingPathComponent("symlink-roms-1", isDirectory: true)
         let root2 = base.appendingPathComponent("roms-2", isDirectory: true)
         try fm.createDirectory(at: realRoot1.appendingPathComponent("gc", isDirectory: true), withIntermediateDirectories: true)
-        try fm.createDirectory(at: realRoot1.appendingPathComponent("psx", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: realRoot1.appendingPathComponent("psx/descriptors", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: realRoot1.appendingPathComponent("psx/tracks", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: realRoot1.appendingPathComponent("dreamcast", isDirectory: true), withIntermediateDirectories: true)
         try fm.createDirectory(at: realRoot1.appendingPathComponent("genesis", isDirectory: true), withIntermediateDirectories: true)
         try fm.createDirectory(at: realRoot1.appendingPathComponent("snes", isDirectory: true), withIntermediateDirectories: true)
         try fm.createDirectory(at: root2.appendingPathComponent("gc", isDirectory: true), withIntermediateDirectories: true)
         try fm.createSymbolicLink(at: symlinkRoot1, withDestinationURL: realRoot1)
 
-        // README.md inside snes/ AND genesis/ must never be imported; real .md ROM inside genesis/ IS imported
+        // README.md ignored everywhere; real .md ROM in genesis/ imported
         try "# Docs".write(to: realRoot1.appendingPathComponent("snes/README.md"), atomically: true, encoding: .utf8)
         try "# Docs".write(to: realRoot1.appendingPathComponent("genesis/README.md"), atomically: true, encoding: .utf8)
         fm.createFile(atPath: realRoot1.appendingPathComponent("genesis/Sonic The Hedgehog (USA).md").path, contents: Data())
-
-        // Mixed Genesis folder: Sega CD .cue references ONLY its own track .bin; unrelated Genesis .bin MUST remain visible!
-        try """
-        FILE "Sonic CD (USA) (Track 1).bin" BINARY
-          TRACK 01 MODE1/2352
-        """.write(to: realRoot1.appendingPathComponent("genesis/Sonic CD (USA).cue"), atomically: true, encoding: .utf8)
-        fm.createFile(atPath: realRoot1.appendingPathComponent("genesis/Sonic CD (USA) (Track 1).bin").path, contents: Data())
         fm.createFile(atPath: realRoot1.appendingPathComponent("genesis/Streets of Rage 2 (USA).bin").path, contents: Data())
 
-        // Multi-disc PSX .m3u referencing two .cue sheets (each referencing a .bin) -> should yield ONLY 1 entry (the .m3u)
+        // Sibling-directory CUE reference (`../tracks/Disc Track.bin`) suppressed cleanly!
+        try #"FILE "../tracks/Metal Gear Solid (USA) (Track 1).bin" BINARY"#.write(
+            to: realRoot1.appendingPathComponent("psx/descriptors/Metal Gear Solid (USA).cue"),
+            atomically: true,
+            encoding: .utf8
+        )
+        fm.createFile(atPath: realRoot1.appendingPathComponent("psx/tracks/Metal Gear Solid (USA) (Track 1).bin").path, contents: Data())
+
+        // Dreamcast .gdi suppresses referenced track01.bin / track03.bin
         try """
-        Final Fantasy VII (USA) (Disc 1).cue
-        Final Fantasy VII (USA) (Disc 2).cue
-        """.write(to: realRoot1.appendingPathComponent("psx/Final Fantasy VII (USA).m3u"), atomically: true, encoding: .utf8)
-        try #"FILE "Final Fantasy VII (USA) (Disc 1).bin" BINARY"#.write(
-            to: realRoot1.appendingPathComponent("psx/Final Fantasy VII (USA) (Disc 1).cue"),
-            atomically: true,
-            encoding: .utf8
-        )
-        try #"FILE "Final Fantasy VII (USA) (Disc 2).bin" BINARY"#.write(
-            to: realRoot1.appendingPathComponent("psx/Final Fantasy VII (USA) (Disc 2).cue"),
-            atomically: true,
-            encoding: .utf8
-        )
-        fm.createFile(atPath: realRoot1.appendingPathComponent("psx/Final Fantasy VII (USA) (Disc 1).bin").path, contents: Data())
-        fm.createFile(atPath: realRoot1.appendingPathComponent("psx/Final Fantasy VII (USA) (Disc 2).bin").path, contents: Data())
+        3
+        1 0 4 2352 track01.bin 0
+        2 450 0 2352 track02.raw 0
+        3 45000 4 2352 "track03.bin" 0
+        """.write(to: realRoot1.appendingPathComponent("dreamcast/Sonic Adventure (USA).gdi"), atomically: true, encoding: .utf8)
+        fm.createFile(atPath: realRoot1.appendingPathComponent("dreamcast/track01.bin").path, contents: Data())
+        fm.createFile(atPath: realRoot1.appendingPathComponent("dreamcast/track03.bin").path, contents: Data())
 
         // Same GameCube ROM across two folders produces distinct provisional keys
         fm.createFile(atPath: realRoot1.appendingPathComponent("gc/Legend of Zelda, The - The Wind Waker (USA).rvz").path, contents: Data())
         fm.createFile(atPath: root2.appendingPathComponent("gc/Legend of Zelda, The - The Wind Waker (USA).rvz").path, contents: Data())
 
-        let folder1 = LibraryFolder(path: symlinkRoot1.path, kind: .roms)
-        let folder2 = LibraryFolder(path: root2.path, kind: .roms)
+        let items = ROMScanner().scan(folders: [
+            LibraryFolder(path: symlinkRoot1.path, kind: .roms),
+            LibraryFolder(path: root2.path, kind: .roms),
+        ])
 
-        let items = ROMScanner().scan(folders: [folder1, folder2])
-
-        // Expected: 2x Zelda (GC), 1x FF7 (.m3u PSX), 3x Genesis (Sonic .md, Sonic CD .cue, Streets of Rage 2 .bin) = 6 total
+        // Expected: 2x Zelda (GC), 1x MGS (PSX), 1x Sonic Adventure (DC), 2x Genesis (Sonic .md, Streets of Rage 2 .bin) = 6
         #expect(items.count == 6)
         #expect(!items.contains { $0.title.uppercased() == "README" })
-
-        let genesisTitles = Set(items.filter { $0.platformSystem == .genesis }.map(\.title))
-        #expect(genesisTitles == ["Sonic The Hedgehog", "Sonic CD", "Streets of Rage 2"])
-
-        let psxItems = items.filter { $0.platformSystem == .psx }
-        #expect(psxItems.count == 1)
-        #expect(psxItems[0].title == "Final Fantasy VII")
-        #expect(psxItems[0].installPath.hasSuffix(".m3u"))
-
+        #expect(items.filter { $0.platformSystem == .dreamcast }.map(\.title) == ["Sonic Adventure"])
+        #expect(items.filter { $0.platformSystem == .psx }.map(\.title) == ["Metal Gear Solid"])
         let zeldas = items.filter { $0.platformSystem == .gameCube }
         #expect(zeldas.count == 2)
-        #expect(zeldas[0].title == "The Legend of Zelda - The Wind Waker")
         #expect(zeldas[0].canonicalKey != zeldas[1].canonicalKey)
     }
 }

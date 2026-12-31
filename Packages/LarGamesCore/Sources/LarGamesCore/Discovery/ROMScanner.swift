@@ -3,8 +3,9 @@ import Foundation
 
 /// Read-only console and handheld ROM library scanner.
 /// Infers `PlatformSystem` from folder hints, standard subfolder names (EmulationStation / RetroArch / EmuDeck layout),
-/// and ROM extensions; normalizes No-Intro / Redump filenames cleanly; suppresses only files explicitly referenced by
-/// `.cue` or `.m3u` descriptors; assigns folder-scoped provisional keys.
+/// and ROM extensions; normalizes No-Intro / Redump filenames cleanly; suppresses ONLY files explicitly referenced by
+/// `.m3u`, `.cue`, or Dreamcast `.gdi` descriptors across the folder tree (including sibling directories); tracks
+/// unreadable subtrees so partial scan failures never prune valid installations; assigns folder-scoped provisional keys.
 public struct ROMScanner: Sendable {
     public init() {}
 
@@ -37,7 +38,7 @@ public struct ROMScanner: Sendable {
     ]
 
     /// Unambiguous ROM file extensions mapped to `PlatformSystem`.
-    /// Note: `.md` is intentionally excluded here so Markdown docs (`README.md`) are never misclassified;
+    /// Note: `.md` is excluded here so Markdown docs (`README.md`) are never misclassified;
     /// `.md` is accepted only inside a Genesis/MegaDrive folder context when not a common doc filename.
     public static let extensionToSystem: [String: PlatformSystem] = [
         "nsp": .nintendoSwitch, "xci": .nintendoSwitch, "nca": .nintendoSwitch,
@@ -92,57 +93,120 @@ public struct ROMScanner: Sendable {
                 continue
             }
 
-            // Confirm the root directory is readable before recording it as a successfully scanned scope.
+            // Confirm the root directory is readable before traversing.
             guard (try? fileManager.contentsOfDirectory(atPath: resolvedURL.path)) != nil else {
                 continue
-            }
-
-            scopes.append(ScannedRootScope(source: .rom, installOwner: .user, rootPath: resolvedURL.path))
-            if configuredURL.path != resolvedURL.path {
-                scopes.append(ScannedRootScope(source: .rom, installOwner: .user, rootPath: configuredURL.path))
             }
 
             let rootHint = folder.systemHint
                 ?? Self.folderNameToSystem[configuredURL.lastPathComponent.lowercased()]
                 ?? Self.folderNameToSystem[resolvedURL.lastPathComponent.lowercased()]
 
-            scanDirectory(
+            // Pass 1: Walk the tree once collecting candidate files, descriptor files (.m3u/.cue/.gdi),
+            // AND any unreadable subdirectories so partial failures never prune valid installations.
+            var candidates: [(url: URL, inheritedSystem: PlatformSystem?)] = []
+            var descriptors: [URL] = []
+            var unreadableSubtrees: Set<String> = []
+
+            collectTree(
                 currentURL: resolvedURL,
-                rootURL: resolvedURL,
-                folderID: folder.id,
                 inheritedSystem: rootHint,
-                inheritedSuppressedPaths: [],
                 depth: 0,
                 fileManager: fileManager,
-                results: &results
+                candidates: &candidates,
+                descriptors: &descriptors,
+                unreadableSubtrees: &unreadableSubtrees
             )
+
+            // Pass 2: Parse all collected descriptors across the entire folder tree (handles sibling dirs like ../tracks/).
+            let suppressedPaths = Self.collectReferencedDescriptorTargets(fromDescriptors: descriptors)
+
+            for candidate in candidates {
+                let entry = candidate.url
+                let normalizedEntryPath = entry.standardizedFileURL.path.lowercased()
+                if suppressedPaths.contains(normalizedEntryPath) {
+                    continue
+                }
+
+                let ext = entry.pathExtension.lowercased()
+                guard Self.supportedExtensions.contains(ext) else { continue }
+                if ext == "md" && Self.excludedMarkdownNames.contains(entry.lastPathComponent.lowercased()) {
+                    continue
+                }
+                guard let system = Self.resolveSystem(extension: ext, folderSystem: candidate.inheritedSystem) else {
+                    continue
+                }
+
+                let relativePath = Self.relativePath(of: entry, under: resolvedURL)
+                let provisionalKey = Self.provisionalCanonicalKey(
+                    system: system,
+                    libraryFolderID: folder.id,
+                    relativePath: relativePath
+                )
+                let title = Self.normalizeTitle(fromFilename: entry.lastPathComponent)
+                let sidecarHints = findSidecarArtwork(for: entry, fileManager: fileManager)
+
+                results.append(DiscoveredGameItem(
+                    canonicalKey: provisionalKey,
+                    title: title,
+                    source: .rom,
+                    platformSystem: system,
+                    steamAppID: nil,
+                    buildVariant: .rom,
+                    installOwner: .user,
+                    installPath: entry.standardizedFileURL.path,
+                    executablePath: entry.standardizedFileURL.path,
+                    installedBuildID: nil,
+                    updateRequired: false,
+                    romHash: nil,
+                    localArtworkHints: sidecarHints,
+                    isBuildResolved: true,
+                    libraryFolderID: folder.id
+                ))
+            }
+
+            scopes.append(ScannedRootScope(
+                source: .rom,
+                installOwner: .user,
+                rootPath: resolvedURL.path,
+                libraryFolderID: folder.id,
+                excludedSubtrees: unreadableSubtrees
+            ))
+            if configuredURL.path != resolvedURL.path {
+                scopes.append(ScannedRootScope(
+                    source: .rom,
+                    installOwner: .user,
+                    rootPath: configuredURL.path,
+                    libraryFolderID: folder.id,
+                    excludedSubtrees: unreadableSubtrees
+                ))
+            }
         }
 
         return ScanBatchResult(items: results, scannedScopes: scopes)
     }
 
-    private func scanDirectory(
+    private func collectTree(
         currentURL: URL,
-        rootURL: URL,
-        folderID: String,
         inheritedSystem: PlatformSystem?,
-        inheritedSuppressedPaths: Set<String>,
         depth: Int,
         fileManager: FileManager,
-        results: inout [DiscoveredGameItem]
+        candidates: inout [(url: URL, inheritedSystem: PlatformSystem?)],
+        descriptors: inout [URL],
+        unreadableSubtrees: inout Set<String>
     ) {
         guard depth <= 3 else { return }
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: currentURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
-            options: [.skipsHiddenFiles]
-        ) else { return }
-
-        // Build exact suppression set from `.m3u` playlists and `.cue` sheets in this directory,
-        // merged with any targets referenced by parent `.m3u` playlists.
-        let suppressedPaths = inheritedSuppressedPaths.union(
-            Self.collectReferencedDescriptorTargets(in: entries, baseDirectory: currentURL)
-        )
+        let entries: [URL]
+        do {
+            entries = try fileManager.contentsOfDirectory(
+                at: currentURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            unreadableSubtrees.insert(currentURL.standardizedFileURL.path)
+            return
+        }
 
         for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let nameLower = entry.lastPathComponent.lowercased()
@@ -158,83 +222,55 @@ public struct ROMScanner: Sendable {
             var isDir: ObjCBool = false
             if fileManager.fileExists(atPath: entry.path, isDirectory: &isDir), isDir.boolValue {
                 let subSystem = Self.folderNameToSystem[nameLower] ?? inheritedSystem
-                scanDirectory(
+                collectTree(
                     currentURL: entry,
-                    rootURL: rootURL,
-                    folderID: folderID,
                     inheritedSystem: subSystem,
-                    inheritedSuppressedPaths: suppressedPaths,
                     depth: depth + 1,
                     fileManager: fileManager,
-                    results: &results
+                    candidates: &candidates,
+                    descriptors: &descriptors,
+                    unreadableSubtrees: &unreadableSubtrees
                 )
                 continue
             }
 
-            let normalizedEntryPath = entry.standardizedFileURL.path.lowercased()
-            if suppressedPaths.contains(normalizedEntryPath) {
-                continue
-            }
-
             let ext = entry.pathExtension.lowercased()
-            guard Self.supportedExtensions.contains(ext) else { continue }
-            if ext == "md" && Self.excludedMarkdownNames.contains(nameLower) {
-                continue
+            if ext == "m3u" || ext == "cue" || ext == "gdi" {
+                descriptors.append(entry)
             }
-
-            guard let system = Self.resolveSystem(extension: ext, folderSystem: inheritedSystem) else {
-                continue
-            }
-
-            let relativePath = Self.relativePath(of: entry, under: rootURL)
-            let provisionalKey = Self.provisionalCanonicalKey(
-                system: system,
-                libraryFolderID: folderID,
-                relativePath: relativePath
-            )
-            let title = Self.normalizeTitle(fromFilename: entry.lastPathComponent)
-            let sidecarHints = findSidecarArtwork(for: entry, fileManager: fileManager)
-
-            results.append(DiscoveredGameItem(
-                canonicalKey: provisionalKey,
-                title: title,
-                source: .rom,
-                platformSystem: system,
-                steamAppID: nil,
-                buildVariant: .rom,
-                installOwner: .user,
-                installPath: entry.standardizedFileURL.path,
-                executablePath: entry.standardizedFileURL.path,
-                installedBuildID: nil,
-                updateRequired: false,
-                romHash: nil,
-                localArtworkHints: sidecarHints
-            ))
+            candidates.append((entry, inheritedSystem))
         }
     }
 
-    /// Parses `.m3u` playlists and `.cue` sheets to collect the exact normalized file paths
-    /// of referenced discs/tracks so they are not listed as duplicate standalone ROMs.
-    static func collectReferencedDescriptorTargets(in entries: [URL], baseDirectory: URL) -> Set<String> {
+    /// Parses `.m3u` playlists, `.cue` sheets, and Dreamcast `.gdi` descriptors across the whole folder tree
+    /// to collect the exact normalized file paths of referenced discs/tracks so they are not duplicated.
+    static func collectReferencedDescriptorTargets(fromDescriptors descriptors: [URL]) -> Set<String> {
         var suppressed: Set<String> = []
         var cueFilesToParse: [URL] = []
+        var gdiFilesToParse: [URL] = []
 
-        for entry in entries {
+        for entry in descriptors {
             let ext = entry.pathExtension.lowercased()
+            let baseDir = entry.deletingLastPathComponent()
             if ext == "m3u" {
                 guard let content = try? String(contentsOf: entry, encoding: .utf8) else { continue }
                 for rawLine in content.components(separatedBy: .newlines) {
                     let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
                     let normalizedRel = trimmed.replacingOccurrences(of: "\\", with: "/")
-                    let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: baseDirectory).standardizedFileURL
+                    let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: baseDir).standardizedFileURL
                     suppressed.insert(targetURL.path.lowercased())
-                    if targetURL.pathExtension.lowercased() == "cue" {
+                    let targetExt = targetURL.pathExtension.lowercased()
+                    if targetExt == "cue" {
                         cueFilesToParse.append(targetURL)
+                    } else if targetExt == "gdi" {
+                        gdiFilesToParse.append(targetURL)
                     }
                 }
             } else if ext == "cue" {
                 cueFilesToParse.append(entry)
+            } else if ext == "gdi" {
+                gdiFilesToParse.append(entry)
             }
         }
 
@@ -244,6 +280,16 @@ public struct ROMScanner: Sendable {
             for targetRel in parseCueFileReferences(content) {
                 let normalizedRel = targetRel.replacingOccurrences(of: "\\", with: "/")
                 let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: cueDir).standardizedFileURL
+                suppressed.insert(targetURL.path.lowercased())
+            }
+        }
+
+        for gdiURL in gdiFilesToParse {
+            let gdiDir = gdiURL.deletingLastPathComponent()
+            guard let content = try? String(contentsOf: gdiURL, encoding: .utf8) else { continue }
+            for targetRel in parseGdiFileReferences(content) {
+                let normalizedRel = targetRel.replacingOccurrences(of: "\\", with: "/")
+                let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: gdiDir).standardizedFileURL
                 suppressed.insert(targetURL.path.lowercased())
             }
         }
@@ -274,13 +320,35 @@ public struct ROMScanner: Sendable {
         return targets
     }
 
+    /// Extracts referenced track filenames from Dreamcast `.gdi` lines (`<track> <lba> <type> <sectorSize> <filename> <offset>`).
+    static func parseGdiFileReferences(_ gdiText: String) -> [String] {
+        var targets: [String] = []
+        let lines = gdiText.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        // First line is the track count integer; remaining lines describe tracks.
+        for line in lines.dropFirst() {
+            if let firstQuote = line.firstIndex(of: "\"") {
+                let afterOpen = line[line.index(after: firstQuote)...]
+                if let closeQuote = afterOpen.firstIndex(of: "\"") {
+                    let filename = String(afterOpen[..<closeQuote]).trimmingCharacters(in: .whitespaces)
+                    if !filename.isEmpty { targets.append(filename) }
+                    continue
+                }
+            }
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            if parts.count >= 5 {
+                targets.append(String(parts[4]))
+            }
+        }
+        return targets
+    }
+
     public static func resolveSystem(extension ext: String, folderSystem: PlatformSystem?) -> PlatformSystem? {
         if ext == "md" {
-            // Only treat .md as Mega Drive / Genesis ROM when inside a Genesis folder context.
             return folderSystem == .genesis ? .genesis : nil
         }
         if let folderSystem {
-            // Allow Wii .rvz/.gcz/.iso inside a `wii` folder rather than overriding to .gameCube
             if folderSystem == .wii && (ext == "rvz" || ext == "gcz" || ext == "iso") {
                 return .wii
             }
@@ -309,7 +377,6 @@ public struct ROMScanner: Sendable {
     }
 
     /// Normalizes No-Intro / Redump ROM filenames into clean display titles.
-    /// e.g. `"Legend of Zelda, The - The Wind Waker (USA) (Rev 2).rvz"` → `"The Legend of Zelda - The Wind Waker"`.
     public static func normalizeTitle(fromFilename filename: String) -> String {
         let stem = (filename as NSString).deletingPathExtension
         var cleaned = stem.replacingOccurrences(

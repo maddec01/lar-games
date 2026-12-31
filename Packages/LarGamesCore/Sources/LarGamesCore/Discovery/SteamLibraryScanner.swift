@@ -48,11 +48,15 @@ public struct SteamLibraryScanner: Sendable {
     /// Discovers all Steam library root URLs deterministically from `config/libraryfolders.vdf`
     /// and `steamapps/libraryfolders.vdf`, plus any explicit extra paths.
     public func discoverLibraryRoots(extraRoots: [URL] = []) -> [URL] {
-        var roots: [URL] = []
+        discoverLibraryRootsWithFolderIDs(extraFolders: extraRoots.map { (url: $0, folderID: nil) }).map(\.url)
+    }
+
+    private func discoverLibraryRootsWithFolderIDs(extraFolders: [(url: URL, folderID: String?)]) -> [(url: URL, folderID: String?)] {
+        var roots: [(url: URL, folderID: String?)] = []
         var seen: Set<String> = []
         let fm = FileManager.default
 
-        func appendIfPresent(_ url: URL) {
+        func appendIfPresent(_ url: URL, folderID: String?) {
             let resolved = url.resolvingSymlinksInPath().standardizedFileURL
             let normalized = resolved.path
             guard !seen.contains(normalized) else { return }
@@ -60,11 +64,11 @@ public struct SteamLibraryScanner: Sendable {
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: steamapps.path, isDirectory: &isDir), isDir.boolValue {
                 seen.insert(normalized)
-                roots.append(resolved)
+                roots.append((resolved, folderID))
             }
         }
 
-        appendIfPresent(defaultSteamRoot)
+        appendIfPresent(defaultSteamRoot, folderID: nil)
 
         // Modern Steam stores the authoritative copy under config/libraryfolders.vdf; fall back to steamapps/.
         let vdfCandidates = [
@@ -83,20 +87,19 @@ public struct SteamLibraryScanner: Sendable {
                 for key in sortedKeys {
                     guard let value = folders[key] else { continue }
                     if let path = value["path"]?.stringValue, !path.isEmpty {
-                        appendIfPresent(URL(fileURLWithPath: path, isDirectory: true))
+                        appendIfPresent(URL(fileURLWithPath: path, isDirectory: true), folderID: nil)
                     } else if let directPath = value.stringValue, directPath.hasPrefix("/") {
-                        appendIfPresent(URL(fileURLWithPath: directPath, isDirectory: true))
+                        appendIfPresent(URL(fileURLWithPath: directPath, isDirectory: true), folderID: nil)
                     }
                 }
             }
         }
 
-        for extra in extraRoots {
-            if extra.lastPathComponent.lowercased() == "steamapps" {
-                appendIfPresent(extra.deletingLastPathComponent())
-            } else {
-                appendIfPresent(extra)
-            }
+        for extra in extraFolders {
+            let normalizedURL = extra.url.lastPathComponent.lowercased() == "steamapps"
+                ? extra.url.deletingLastPathComponent()
+                : extra.url
+            appendIfPresent(normalizedURL, folderID: extra.folderID)
         }
 
         return roots
@@ -107,38 +110,79 @@ public struct SteamLibraryScanner: Sendable {
     }
 
     public func scanWithRoots(extraRoots: [URL] = []) -> ScanBatchResult {
-        let roots = discoverLibraryRoots(extraRoots: extraRoots)
+        scanWithRoots(extraFolders: extraRoots.map { (url: $0, folderID: nil) })
+    }
+
+    public func scanWithRoots(extraFolders: [(url: URL, folderID: String?)]) -> ScanBatchResult {
+        let roots = discoverLibraryRootsWithFolderIDs(extraFolders: extraFolders)
         let fm = FileManager.default
         var results: [DiscoveredGameItem] = []
         var scopes: [ScannedRootScope] = []
         var seenAppIDs: Set<Int> = []
 
-        for root in roots {
+        for entry in roots {
+            let root = entry.url
             let steamapps = root.appendingPathComponent("steamapps", isDirectory: true)
-            let commonDir = steamapps.appendingPathComponent("common", isDirectory: true).standardizedFileURL
+            let commonDir = steamapps.appendingPathComponent("common", isDirectory: true)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
             guard let files = try? fm.contentsOfDirectory(at: steamapps, includingPropertiesForKeys: nil) else {
                 continue
             }
-
-            // Record this library's common/ directory as successfully enumerated (even if empty).
-            scopes.append(ScannedRootScope(source: .steam, installOwner: .steam, rootPath: commonDir.path))
 
             let manifests = files
                 .filter { $0.lastPathComponent.hasPrefix("appmanifest_") && $0.pathExtension == "acf" }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
+            var unparsedAppIDs: Set<Int> = []
+            var hadUnidentifiableReadFailure = false
+
             for fileURL in manifests {
-                guard let item = parseManifest(fileURL: fileURL, commonDir: commonDir, fileManager: fm) else {
+                switch parseManifestOutcome(fileURL: fileURL, commonDir: commonDir, libraryFolderID: entry.folderID, fileManager: fm) {
+                case let .parsed(item):
+                    if let appID = item.steamAppID, !seenAppIDs.insert(appID).inserted {
+                        continue
+                    }
+                    results.append(item)
+                case .excludedOrMissingInstallDir:
                     continue
+                case .readOrParseFailed:
+                    if let filenameAppID = Self.extractAppID(fromManifestFilename: fileURL.lastPathComponent) {
+                        unparsedAppIDs.insert(filenameAppID)
+                    } else {
+                        hadUnidentifiableReadFailure = true
+                    }
                 }
-                if let appID = item.steamAppID, !seenAppIDs.insert(appID).inserted {
-                    continue
-                }
-                results.append(item)
+            }
+
+            // Record this library's common/ directory as eligible for pruning, explicitly protecting any
+            // AppID whose manifest existed on disk but was unreadable or truncated mid-write.
+            if !hadUnidentifiableReadFailure {
+                scopes.append(ScannedRootScope(
+                    source: .steam,
+                    installOwner: .steam,
+                    rootPath: commonDir.path,
+                    libraryFolderID: entry.folderID,
+                    excludedSubtrees: [],
+                    excludedSteamAppIDs: unparsedAppIDs
+                ))
             }
         }
 
         return ScanBatchResult(items: results, scannedScopes: scopes)
+    }
+
+    private enum ManifestParseOutcome {
+        case parsed(DiscoveredGameItem)
+        case excludedOrMissingInstallDir
+        case readOrParseFailed
+    }
+
+    private static func extractAppID(fromManifestFilename filename: String) -> Int? {
+        guard filename.hasPrefix("appmanifest_"), filename.hasSuffix(".acf") else { return nil }
+        let start = filename.index(filename.startIndex, offsetBy: "appmanifest_".count)
+        let end = filename.index(filename.endIndex, offsetBy: -".acf".count)
+        return Int(filename[start..<end])
     }
 
     public func parseManifest(
@@ -146,19 +190,34 @@ public struct SteamLibraryScanner: Sendable {
         commonDir: URL,
         fileManager: FileManager = .default
     ) -> DiscoveredGameItem? {
+        if case let .parsed(item) = parseManifestOutcome(fileURL: fileURL, commonDir: commonDir, libraryFolderID: nil, fileManager: fileManager) {
+            return item
+        }
+        return nil
+    }
+
+    private func parseManifestOutcome(
+        fileURL: URL,
+        commonDir: URL,
+        libraryFolderID: String?,
+        fileManager: FileManager
+    ) -> ManifestParseOutcome {
         guard let text = try? String(contentsOf: fileURL, encoding: .utf8),
               let parsed = try? VDFParser.parse(text),
               let appState = parsed["AppState"] ?? parsed["appstate"],
               let appIDString = appState["appid"]?.stringValue,
               let appID = Int(appIDString),
-              !Self.excludedToolAppIDs.contains(appID),
               let name = appState["name"]?.stringValue, !name.isEmpty,
               let installDir = appState["installdir"]?.stringValue, !installDir.isEmpty
-        else { return nil }
+        else { return .readOrParseFailed }
+
+        if Self.excludedToolAppIDs.contains(appID) {
+            return .excludedOrMissingInstallDir
+        }
 
         let lowerName = name.lowercased()
         if Self.excludedToolNamePrefixes.contains(where: { lowerName.hasPrefix($0) }) {
-            return nil
+            return .excludedOrMissingInstallDir
         }
 
         // Enforce path confinement strictly inside `commonDir` (reject path traversal / symlinks escaping commonDir).
@@ -166,12 +225,12 @@ public struct SteamLibraryScanner: Sendable {
         let candidateInstall = canonicalCommon.appendingPathComponent(installDir, isDirectory: true)
         let resolvedInstall = candidateInstall.resolvingSymlinksInPath().standardizedFileURL
         guard resolvedInstall.path.hasPrefix(canonicalCommon.path + "/") else {
-            return nil
+            return .excludedOrMissingInstallDir
         }
 
         var isDir: ObjCBool = false
         guard fileManager.fileExists(atPath: resolvedInstall.path, isDirectory: &isDir), isDir.boolValue else {
-            return nil
+            return .excludedOrMissingInstallDir
         }
 
         let stateFlags = Int(appState["StateFlags"]?.stringValue ?? "0") ?? 0
@@ -184,7 +243,7 @@ public struct SteamLibraryScanner: Sendable {
         let platformSystem: PlatformSystem = detected.variant == .macOS ? .macOS : .windows
         let artworkHints = discoverLocalSteamArtworkHints(appID: appID, fileManager: fileManager)
 
-        return DiscoveredGameItem(
+        return .parsed(DiscoveredGameItem(
             canonicalKey: "steam:\(appID)",
             title: name,
             source: .steam,
@@ -197,8 +256,10 @@ public struct SteamLibraryScanner: Sendable {
             installedBuildID: buildID,
             updateRequired: updateRequired,
             romHash: nil,
-            localArtworkHints: artworkHints
-        )
+            localArtworkHints: artworkHints,
+            isBuildResolved: detected.isResolved,
+            libraryFolderID: libraryFolderID
+        ))
     }
 
     public struct DetectedBuild: Sendable, Equatable {
@@ -258,7 +319,6 @@ public struct SteamLibraryScanner: Sendable {
             return best
         }
 
-        // Some macOS ports nest the .app one level deep (e.g. `osx/`, `bin/`, `Game 1.2/`)
         var nestedApps: [URL] = []
         for dir in topEntries where !dir.lastPathComponent.lowercased().hasSuffix(".app") {
             let values = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -382,7 +442,7 @@ public struct SteamLibraryScanner: Sendable {
             score += 65
         }
         if lower.contains("launcher") { score -= 25 }
-        if lower.contains("shipping") { score += 45 } // Unreal Engine *Win64-Shipping.exe
+        if lower.contains("shipping") { score += 45 }
         if lower.contains("x64") || lower.contains("64") { score += 10 }
         if lower.contains("server") || lower.contains("dedicated") || lower.contains("editor") || lower.contains("tool") {
             score -= 60

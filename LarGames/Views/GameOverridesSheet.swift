@@ -2,8 +2,9 @@ import LarGamesCore
 import SwiftUI
 
 /// Unobtrusive power-user override sheet tucked cleanly behind Game Detail.
-/// Preserves argument boundaries (one argument per line), dynamically targets the installation
-/// matching the active build selection, and commits override + local paths atomically.
+/// Preserves argument boundaries (one argument per line), validates environment syntax,
+/// dynamically targets the installation matching the active build selection, and commits
+/// override + local paths atomically.
 struct GameOverridesSheet: View {
     let libraryGame: LibraryGame
     let globalDisplayPolicy: DisplayPolicy
@@ -45,7 +46,6 @@ struct GameOverridesSheet: View {
         _runnerID = State(initialValue: ov?.runnerID ?? .nativeMacOS)
         _useCustomDisplayPolicy = State(initialValue: ov?.displayPolicy != nil)
         _displayPolicy = State(initialValue: ov?.displayPolicy ?? globalDisplayPolicy)
-        // One argument per line so paths and flags containing spaces are preserved verbatim.
         _launchArgsText = State(initialValue: (ov?.launchArgs ?? []).joined(separator: "\n"))
         _envVarsText = State(
             initialValue: (ov?.envVars ?? [:])
@@ -125,7 +125,14 @@ struct GameOverridesSheet: View {
                 }
 
                 Section("Display Policy") {
-                    Toggle("Override Global Display Mode (\(globalDisplayPolicy.title))", isOn: $useCustomDisplayPolicy)
+                    Toggle(isOn: $useCustomDisplayPolicy) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Override Global Display Mode")
+                            Text("Global default: \(globalDisplayPolicy.title)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     if useCustomDisplayPolicy {
                         Picker("Display Mode", selection: $displayPolicy) {
                             ForEach(DisplayPolicy.allCases) { policy in
@@ -136,43 +143,55 @@ struct GameOverridesSheet: View {
                 }
 
                 Section("Launch Arguments & Environment") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Launch Arguments (one argument per line; spaces inside a line are preserved)")
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Launch Arguments (one argument per line; spaces are preserved)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $launchArgsText)
                             .font(.system(.caption, design: .monospaced))
-                            .frame(height: 54)
+                            .scrollContentBackground(.hidden)
+                            .padding(5)
+                            .frame(height: 58)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Allowlisted Environment Variables (KEY=VALUE per line)")
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Environment Variables (KEY=VALUE per line; validated against runner allowlist at launch)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $envVarsText)
                             .font(.system(.caption, design: .monospaced))
-                            .frame(height: 62)
+                            .scrollContentBackground(.hidden)
+                            .padding(5)
+                            .frame(height: 64)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                     }
                 }
 
                 Section("Save Vault Paths") {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text("Custom Save Paths (one per line)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $customSavePathsText)
                             .font(.system(.caption, design: .monospaced))
-                            .frame(height: 54)
+                            .scrollContentBackground(.hidden)
+                            .padding(5)
+                            .frame(height: 56)
+                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
                                     .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
                             )
                     }
@@ -191,7 +210,7 @@ struct GameOverridesSheet: View {
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
                 if isSaving {
                     ProgressView()
                         .controlSize(.small)
@@ -200,22 +219,30 @@ struct GameOverridesSheet: View {
                 Button("Cancel") { dismiss() }
                     .disabled(isSaving)
                     .keyboardShortcut(.cancelAction)
-                Button("Save Options") {
+                Button {
                     Task { await performSave() }
+                } label: {
+                    Text("Save Options")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(LarTheme.brandFill)
+                        )
                 }
+                .buttonStyle(.plain)
                 .disabled(isSaving)
                 .keyboardShortcut(.defaultAction)
-                .buttonStyle(.borderedProminent)
             }
             .padding(16)
         }
-        .frame(width: 550, height: 640)
+        .frame(width: 560, height: 650)
     }
 
     private func performSave() async {
-        isSaving = true
         saveError = nil
-        defer { isSaving = false }
 
         let args = launchArgsText
             .components(separatedBy: .newlines)
@@ -225,11 +252,22 @@ struct GameOverridesSheet: View {
         var env: [String: String] = [:]
         for line in envVarsText.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard let eq = trimmed.firstIndex(of: "=") else { continue }
+            guard !trimmed.isEmpty else { continue }
+            guard let eq = trimmed.firstIndex(of: "=") else {
+                saveError = "Invalid environment variable line \"\(trimmed)\" — expected KEY=VALUE."
+                return
+            }
             let key = String(trimmed[..<eq]).trimmingCharacters(in: .whitespaces)
             let val = String(trimmed[trimmed.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-            if !key.isEmpty { env[key] = val }
+            guard !key.isEmpty, !key.contains(where: \.isWhitespace) else {
+                saveError = "Invalid environment variable key in \"\(trimmed)\"."
+                return
+            }
+            env[key] = val
         }
+
+        isSaving = true
+        defer { isSaving = false }
 
         let savePaths = customSavePathsText
             .components(separatedBy: .newlines)

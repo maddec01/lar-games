@@ -64,24 +64,24 @@ public enum ArtworkSlot: String, Codable, CaseIterable, Sendable, Identifiable {
     }
 }
 
-/// User-selectable library grid card aspect ratio mode.
+/// User-selectable library shelf layout mode.
 public enum GridAspectMode: String, Codable, CaseIterable, Sendable, Identifiable {
-    case uniformPoster = "uniform_poster"
     case nativeBoxShape = "native_box_shape"
+    case uniformPoster = "uniform_poster"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
+        case .nativeBoxShape: return "Adaptive Shelf"
         case .uniformPoster: return "Uniform 2:3 Posters"
-        case .nativeBoxShape: return "Native Box Shapes"
         }
     }
 
     public var subtitle: String {
         switch self {
+        case .nativeBoxShape: return "Equal-height rows sized to each game's true box and cover artwork."
         case .uniformPoster: return "Consistent 2:3 vertical posters across every platform."
-        case .nativeBoxShape: return "Tall Switch/DVD/PSP cases, square GB/PS1 boxes, wide SNES/N64 covers."
         }
     }
 }

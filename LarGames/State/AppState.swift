@@ -121,7 +121,7 @@ final class AppState {
         let savedPolicy = UserDefaults.standard.string(forKey: Self.displayPolicyKey)
             .flatMap(DisplayPolicy.init(rawValue:)) ?? .fullscreenWithMenuBar
         let savedAspect = UserDefaults.standard.string(forKey: Self.gridAspectModeKey)
-            .flatMap(GridAspectMode.init(rawValue:)) ?? .uniformPoster
+            .flatMap(GridAspectMode.init(rawValue:)) ?? .nativeBoxShape
         self.globalDisplayPolicy = savedPolicy
         self.gridAspectMode = savedAspect
 
@@ -140,7 +140,7 @@ final class AppState {
         previewGames: [LibraryGame],
         previewFolders: [LibraryFolder] = [],
         displayPolicy: DisplayPolicy = .fullscreenWithMenuBar,
-        gridAspectMode: GridAspectMode = .uniformPoster
+        gridAspectMode: GridAspectMode = .nativeBoxShape
     ) {
         self.paths = .defaultLocal()
         self.repository = nil
@@ -222,6 +222,19 @@ final class AppState {
             await reloadFromDatabase()
         } catch {
             self.errorMessage = "Could not update favorite: \(error.localizedDescription)"
+        }
+    }
+
+    func hideGame(gameID: String) async {
+        guard let repository else { return }
+        do {
+            try await repository.hideGame(gameID: gameID)
+            if selectedGameID == gameID {
+                selectedGameID = nil
+            }
+            await reloadFromDatabase()
+        } catch {
+            self.errorMessage = "Could not remove game from library: \(error.localizedDescription)"
         }
     }
 

@@ -170,8 +170,9 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `manifest_json TEXT NOT NULL` (includes per-root `status`: `captured` | `unavailable` | `empty`), `note TEXT`
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`
 
-8. **`library_folders` & `sync_state` (machine-local)**
-   - `library_folders(id, path UNIQUE, kind, system_hint, created_at)`
+8. **`library_folders`, `rom_aliases` & `sync_state` (machine-local)**
+   - `library_folders(id, path UNIQUE, kind, system_hint, created_at)` (deterministic UUIDv5 `id` from `kind + path`)
+   - `rom_aliases(provisional_key PRIMARY KEY, game_id REFERENCES games(id) ON DELETE CASCADE, install_path)` (preserves promoted ROM associations across folder removal and re-add)
    - `sync_state(provider_id PRIMARY KEY, last_cursor, last_synced_at)`
 
 ---

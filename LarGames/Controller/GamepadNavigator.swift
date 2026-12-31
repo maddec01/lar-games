@@ -17,13 +17,14 @@ enum GamepadCommand: Sendable {
 
 /// Event-driven Apple GameController listener supporting DualSense, Xbox, and Nintendo controllers.
 /// Uses zero polling timers — subscribes strictly to connection notifications and input callbacks,
-/// filters analog deadzone before hopping to `@MainActor`, and ignores input while modal sheets
-/// or Settings windows are active.
+/// filters analog deadzone before hopping to `@MainActor`, and routes events exclusively when
+/// the main library window is key with no modal sheet attached.
 @MainActor
 @Observable
 final class GamepadNavigator {
     private(set) var connectedControllerNames: [String] = []
     var onCommand: ((GamepadCommand) -> Void)?
+    weak var mainWindow: NSWindow?
 
     private var lastStickEventTime: TimeInterval = 0
     private let stickDebounceInterval: TimeInterval = 0.22
@@ -85,7 +86,6 @@ final class GamepadNavigator {
     private func bind(_ controller: GCController) {
         guard let pad = controller.extendedGamepad else { return }
 
-        // Use individual pressedChangedHandlers so diagonal releases never emit duplicate moves.
         pad.dpad.left.pressedChangedHandler = { [weak self] _, _, pressed in
             guard pressed else { return }
             Task { @MainActor in self?.emit(.moveLeft) }
@@ -103,7 +103,6 @@ final class GamepadNavigator {
             Task { @MainActor in self?.emit(.moveDown) }
         }
 
-        // Filter thumbstick deadzone BEFORE scheduling any MainActor task to avoid idle drift churn.
         pad.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in
             guard abs(x) > 0.7 || abs(y) > 0.7 else { return }
             let command: GamepadCommand
@@ -148,12 +147,19 @@ final class GamepadNavigator {
     }
 
     private func emit(_ command: GamepadCommand) {
-        // Ignore controller navigation when the app is inactive, a modal sheet is open, or Settings is key.
+        // Accept gamepad input ONLY when the app is active, the main library window is key
+        // (never Settings, whose title follows the active tab), and no modal sheet is attached.
         guard NSApp.isActive,
               let keyWindow = NSApp.keyWindow,
-              keyWindow.attachedSheet == nil,
-              !keyWindow.title.localizedCaseInsensitiveContains("settings")
+              keyWindow.attachedSheet == nil
         else { return }
+
+        if let mainWindow {
+            guard keyWindow === mainWindow else { return }
+        } else {
+            let identifier = keyWindow.identifier?.rawValue ?? ""
+            guard identifier == "main" || identifier.hasPrefix("main-") else { return }
+        }
         onCommand?(command)
     }
 }

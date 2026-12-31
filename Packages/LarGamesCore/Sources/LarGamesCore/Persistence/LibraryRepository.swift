@@ -1,5 +1,16 @@
 import Foundation
 
+public enum LibraryRepositoryError: Error, LocalizedError, Sendable, Equatable {
+    case installationNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .installationNotFound(id):
+            return "The selected installation (\(id)) is no longer present. Reopen Game Options to refresh."
+        }
+    }
+}
+
 /// Input unit produced by discovery scanners to reconcile into SQLite in a single transaction.
 public struct DiscoveredGameItem: Sendable, Equatable {
     public let canonicalKey: String
@@ -15,6 +26,8 @@ public struct DiscoveredGameItem: Sendable, Equatable {
     public let updateRequired: Bool
     public let romHash: String?
     public let localArtworkHints: [ArtworkSlot: String]
+    public let isBuildResolved: Bool
+    public let libraryFolderID: String?
 
     public init(
         canonicalKey: String,
@@ -29,7 +42,9 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         installedBuildID: String? = nil,
         updateRequired: Bool = false,
         romHash: String? = nil,
-        localArtworkHints: [ArtworkSlot: String] = [:]
+        localArtworkHints: [ArtworkSlot: String] = [:],
+        isBuildResolved: Bool = true,
+        libraryFolderID: String? = nil
     ) {
         self.canonicalKey = canonicalKey
         self.title = title
@@ -44,20 +59,36 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         self.updateRequired = updateRequired
         self.romHash = romHash
         self.localArtworkHints = localArtworkHints
+        self.isBuildResolved = isBuildResolved
+        self.libraryFolderID = libraryFolderID
     }
 }
 
 /// Identifies a root directory that was confirmed mounted and successfully enumerated during a scan.
-/// Only installations under a successfully scanned scope are eligible for removal pruning.
+/// Only installations under a successfully scanned scope (and NOT under `excludedSubtrees` or matching
+/// `excludedSteamAppIDs`) are eligible for removal pruning.
 public struct ScannedRootScope: Sendable, Equatable, Hashable {
     public let source: GameSource
     public let installOwner: InstallOwner
     public let rootPath: String
+    public let libraryFolderID: String?
+    public let excludedSubtrees: Set<String>
+    public let excludedSteamAppIDs: Set<Int>
 
-    public init(source: GameSource, installOwner: InstallOwner, rootPath: String) {
+    public init(
+        source: GameSource,
+        installOwner: InstallOwner,
+        rootPath: String,
+        libraryFolderID: String? = nil,
+        excludedSubtrees: Set<String> = [],
+        excludedSteamAppIDs: Set<Int> = []
+    ) {
         self.source = source
         self.installOwner = installOwner
         self.rootPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+        self.libraryFolderID = libraryFolderID
+        self.excludedSubtrees = Set(excludedSubtrees.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        self.excludedSteamAppIDs = excludedSteamAppIDs
     }
 }
 
@@ -84,11 +115,13 @@ public actor LibraryRepository {
     // MARK: - Discovery Reconciliation
 
     /// Reconciles discovered games and installations in a single SQLite transaction.
+    /// - Drops items/scopes whose user-configured `libraryFolderID` was removed concurrently mid-scan.
     /// - Preserves favorites, overrides, sessions, local custom paths, and user artwork overrides.
-    /// - Only bumps synced `games` conflict metadata (`revision`, `updated_at`, `device_id`) when a synced field changes.
+    /// - Computes final `(title, platform_system, supported_builds_json)` ONCE after pruning and ONLY bumps
+    ///   synced `games` conflict metadata (`revision`, `updated_at`, `device_id`) when a synced field changed.
     /// - Respects tombstoned games (`deleted_at IS NOT NULL`) without silently reviving them.
-    /// - Mount-safely prunes missing `game_installations` strictly under `scannedScopes` (never pruning unmounted drives),
-    ///   while keeping `games` rows and user history intact.
+    /// - Mount-safely prunes missing `game_installations` strictly under enumerated `scannedScopes`,
+    ///   excluding unreadable subtrees and transiently unparseable Steam manifests.
     public func reconcileDiscoveredItems(
         _ items: [DiscoveredGameItem],
         scannedScopes: [ScannedRootScope] = [],
@@ -98,10 +131,31 @@ public actor LibraryRepository {
         let devID = self.deviceID
 
         try await database.inTransaction { tx in
+            // Re-verify active library folders inside the write lock so a folder removed mid-scan
+            // can never leave ghost installations behind.
+            let activeFolderIDs = Set(
+                try tx.query("SELECT id FROM library_folders;").compactMap { $0.string("id") }
+            )
+            let validItems = items.filter { item in
+                guard let folderID = item.libraryFolderID else { return true }
+                return activeFolderIDs.contains(folderID)
+            }
+            let validScopes = scannedScopes.filter { scope in
+                guard let folderID = scope.libraryFolderID else { return true }
+                return activeFolderIDs.contains(folderID)
+            }
+
+            struct DiscoveredGameUpdate {
+                var title: String
+                var resolvedBuilds: Set<BuildVariant>
+                var fallbackSystem: PlatformSystem
+            }
+
             var seenInstallationIDs: Set<String> = []
             var touchedGameIDs: Set<String> = []
+            var pendingUpdates: [String: DiscoveredGameUpdate] = [:]
 
-            for item in items {
+            for item in validItems {
                 let isProvisionalROM = item.canonicalKey.hasPrefix("rom-provisional:")
                 let existingRow = try Self.resolveExistingGameRow(for: item, isProvisionalROM: isProvisionalROM, tx: tx)
 
@@ -110,49 +164,21 @@ public actor LibraryRepository {
                     gameID = existingID
                     touchedGameIDs.insert(gameID)
 
-                    // Respect user-tombstoned games: do not revive or mutate synced metadata automatically.
-                    let isTombstoned = existing.double("deleted_at") != nil
-                    if !isTombstoned {
-                        let existingTitle = existing.string("title") ?? ""
-                        let existingSystem = existing.string("platform_system") ?? ""
-                        var builds = Self.decodeBuilds(existing.string("supported_builds_json"))
-                        if !builds.contains(item.buildVariant) {
-                            builds.append(item.buildVariant)
-                        }
-                        let newBuildsJSON = Self.encodeJSON(builds)
-                        let oldBuildsJSON = Self.encodeJSON(Self.decodeBuilds(existing.string("supported_builds_json")))
-
-                        // Only update synced metadata if a synced field genuinely changed.
-                        let desiredSystem = Self.reconciledPlatformSystem(
-                            currentRaw: existingSystem,
-                            source: item.source,
-                            discoveredSystem: item.platformSystem,
-                            supportedBuilds: builds
-                        )
-                        if existingTitle != item.title || existingSystem != desiredSystem.rawValue || oldBuildsJSON != newBuildsJSON {
-                            try tx.execute(
-                                """
-                                UPDATE games
-                                SET title = ?, platform_system = ?, supported_builds_json = ?,
-                                    updated_at = ?, revision = revision + 1, device_id = ?
-                                WHERE id = ?;
-                                """,
-                                parameters: [
-                                    .text(item.title),
-                                    .text(desiredSystem.rawValue),
-                                    .text(newBuildsJSON),
-                                    .real(ts),
-                                    .text(devID),
-                                    .text(gameID),
-                                ]
-                            )
-                        }
+                    var update = pendingUpdates[gameID] ?? DiscoveredGameUpdate(
+                        title: item.title,
+                        resolvedBuilds: [],
+                        fallbackSystem: item.platformSystem
+                    )
+                    update.title = item.title
+                    if item.isBuildResolved {
+                        update.resolvedBuilds.insert(item.buildVariant)
                     }
+                    pendingUpdates[gameID] = update
                 } else {
                     gameID = UUID().uuidString.lowercased()
                     touchedGameIDs.insert(gameID)
                     let syncID = SyncIDGenerator.uuidV5(for: item.canonicalKey)
-                    let builds = [item.buildVariant]
+                    let builds: [BuildVariant] = item.isBuildResolved ? [item.buildVariant] : []
                     try tx.execute(
                         """
                         INSERT INTO games (
@@ -186,58 +212,135 @@ public actor LibraryRepository {
                 )
                 seenInstallationIDs.insert(installationID)
 
-                // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
-                // until cached inside `ArtworkCache/` in PR 3), never overwriting user overrides.
-                for (slot, sourcePath) in item.localArtworkHints {
+                // Record durable ROM alias so promoted ROMs remain linked even if installations are
+                // later pruned (e.g., folder removed and re-added).
+                if isProvisionalROM {
                     try tx.execute(
                         """
-                        INSERT INTO game_artwork (
-                            id, game_id, slot, provider_id, source_url, local_cache_path,
-                            is_user_override, width, height, updated_at
-                        ) VALUES (?, ?, ?, 'local', ?, NULL, 0, NULL, NULL, ?)
-                        ON CONFLICT(game_id, slot) DO UPDATE SET
-                            provider_id = CASE WHEN game_artwork.is_user_override = 1 THEN game_artwork.provider_id ELSE excluded.provider_id END,
-                            source_url = CASE WHEN game_artwork.is_user_override = 1 THEN game_artwork.source_url ELSE excluded.source_url END,
-                            updated_at = CASE WHEN game_artwork.is_user_override = 1 THEN game_artwork.updated_at ELSE excluded.updated_at END;
+                        INSERT INTO rom_aliases (provisional_key, game_id, install_path)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(provisional_key) DO UPDATE SET
+                            game_id = excluded.game_id,
+                            install_path = excluded.install_path;
                         """,
-                        parameters: [
-                            .text(UUID().uuidString.lowercased()),
-                            .text(gameID),
-                            .text(slot.rawValue),
-                            .text(sourcePath),
-                            .real(ts),
-                        ]
+                        parameters: [.text(item.canonicalKey), .text(gameID), .text(item.installPath)]
                     )
+                }
+
+                // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
+                // until cached in PR 3), never overwriting user overrides and never bumping `updated_at`
+                // when `source_url` is unchanged.
+                for (slot, sourcePath) in item.localArtworkHints {
+                    let existingArt = try tx.query(
+                        "SELECT id, source_url, is_user_override FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        parameters: [.text(gameID), .text(slot.rawValue)]
+                    ).first
+                    if let existingArt {
+                        if existingArt.bool("is_user_override") { continue }
+                        if existingArt.string("source_url") == sourcePath { continue }
+                        if let artID = existingArt.string("id") {
+                            try tx.execute(
+                                "UPDATE game_artwork SET provider_id = 'local', source_url = ?, updated_at = ? WHERE id = ?;",
+                                parameters: [.text(sourcePath), .real(ts), .text(artID)]
+                            )
+                        }
+                    } else {
+                        try tx.execute(
+                            """
+                            INSERT INTO game_artwork (
+                                id, game_id, slot, provider_id, source_url, local_cache_path,
+                                is_user_override, width, height, updated_at
+                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, NULL, NULL, ?);
+                            """,
+                            parameters: [
+                                .text(UUID().uuidString.lowercased()),
+                                .text(gameID),
+                                .text(slot.rawValue),
+                                .text(sourcePath),
+                                .real(ts),
+                            ]
+                        )
+                    }
                 }
             }
 
-            // Mount-safe pruning: retire installations not seen during this scan strictly under roots
-            // that were verified mounted and successfully enumerated. Keep `games` rows & history intact.
-            if !scannedScopes.isEmpty {
+            // Mount-safe pruning: retire unseen installations strictly under enumerated scopes,
+            // respecting unreadable subtrees and transiently unparseable Steam manifests.
+            if !validScopes.isEmpty {
                 let prunedGameIDs = try Self.pruneUnseenInstallations(
-                    scannedScopes: scannedScopes,
+                    scannedScopes: validScopes,
                     seenInstallationIDs: seenInstallationIDs,
                     tx: tx
                 )
                 touchedGameIDs.formUnion(prunedGameIDs)
             }
 
-            // Refresh Steam `platform_system` & `supported_builds_json` when a Steam install switched builds
-            // (e.g., Windows uninstalled and replaced by macOS native).
+            // Compute final synced fields ONCE per touched game after pruning, bumping revision ONLY if changed.
             for gameID in touchedGameIDs {
-                try Self.syncGamePlatformWithRemainingInstallations(
-                    gameID: gameID,
-                    timestamp: ts,
-                    deviceID: devID,
-                    tx: tx
-                )
+                guard let row = try tx.query(
+                    "SELECT title, source, platform_system, supported_builds_json, deleted_at FROM games WHERE id = ?;",
+                    parameters: [.text(gameID)]
+                ).first,
+                    row.double("deleted_at") == nil
+                else { continue }
+
+                let currentTitle = row.string("title") ?? ""
+                let currentSystem = row.string("platform_system") ?? ""
+                let currentBuilds = Self.decodeBuilds(row.string("supported_builds_json"))
+                let source = row.string("source").flatMap(GameSource.init(rawValue:)) ?? .steam
+
+                let desiredTitle = pendingUpdates[gameID]?.title ?? currentTitle
+                var desiredBuilds = currentBuilds
+                if let resolved = pendingUpdates[gameID]?.resolvedBuilds {
+                    for variant in [BuildVariant.macOS, .windows, .rom] where resolved.contains(variant) && !desiredBuilds.contains(variant) {
+                        desiredBuilds.append(variant)
+                    }
+                }
+
+                let desiredSystem: String
+                if source == .steam {
+                    let installRows = try tx.query(
+                        "SELECT DISTINCT build_variant FROM game_installations WHERE game_id = ?;",
+                        parameters: [.text(gameID)]
+                    )
+                    let activeVariants = installRows.compactMap { $0.string("build_variant").flatMap(BuildVariant.init(rawValue:)) }
+                    if !activeVariants.isEmpty {
+                        desiredSystem = activeVariants.contains(.macOS) ? PlatformSystem.macOS.rawValue : PlatformSystem.windows.rawValue
+                    } else {
+                        desiredSystem = currentSystem
+                    }
+                } else {
+                    desiredSystem = pendingUpdates[gameID]?.fallbackSystem.rawValue ?? currentSystem
+                }
+
+                let oldBuildsJSON = Self.encodeJSON(currentBuilds)
+                let newBuildsJSON = Self.encodeJSON(desiredBuilds)
+
+                if currentTitle != desiredTitle || currentSystem != desiredSystem || oldBuildsJSON != newBuildsJSON {
+                    try tx.execute(
+                        """
+                        UPDATE games
+                        SET title = ?, platform_system = ?, supported_builds_json = ?,
+                            updated_at = ?, revision = revision + 1, device_id = ?
+                        WHERE id = ?;
+                        """,
+                        parameters: [
+                            .text(desiredTitle),
+                            .text(desiredSystem),
+                            .text(newBuildsJSON),
+                            .real(ts),
+                            .text(devID),
+                            .text(gameID),
+                        ]
+                    )
+                }
             }
         }
     }
 
     /// Promotes a provisional ROM game (`rom-provisional:...`) to its content-hashed key (`rom:<system>:<hash>`),
-    /// merging installations, favorites, sessions, overrides, achievements, snapshots, and user artwork cleanly
-    /// if the hashed title already exists.
+    /// preserving durable `rom_aliases` and merging installations, favorites, sessions, overrides, achievements,
+    /// snapshots, and user artwork cleanly if the hashed title already exists.
     public func promoteProvisionalROM(gameID: String, system: PlatformSystem, contentHash: String, now: Date = Date()) async throws -> String {
         let targetKey = "rom:\(system.rawValue):\(contentHash)"
         let targetSyncID = SyncIDGenerator.uuidV5(for: targetKey)
@@ -245,6 +348,26 @@ public actor LibraryRepository {
         let devID = self.deviceID
 
         return try await database.inTransaction { tx in
+            // Ensure current game's provisional key + install paths are preserved in `rom_aliases`.
+            if let srcGameRow = try tx.query("SELECT canonical_key FROM games WHERE id = ?;", parameters: [.text(gameID)]).first,
+               let srcKey = srcGameRow.string("canonical_key"),
+               srcKey.hasPrefix("rom-provisional:") {
+                let instPath = try tx.query(
+                    "SELECT install_path FROM game_installations WHERE game_id = ? LIMIT 1;",
+                    parameters: [.text(gameID)]
+                ).first?.string("install_path") ?? ""
+                try tx.execute(
+                    """
+                    INSERT INTO rom_aliases (provisional_key, game_id, install_path)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(provisional_key) DO UPDATE SET
+                        game_id = excluded.game_id,
+                        install_path = CASE WHEN excluded.install_path != '' THEN excluded.install_path ELSE rom_aliases.install_path END;
+                    """,
+                    parameters: [.text(srcKey), .text(gameID), .text(instPath)]
+                )
+            }
+
             let existingTarget = try tx.query(
                 "SELECT id, is_favorite FROM games WHERE canonical_key = ?;",
                 parameters: [.text(targetKey)]
@@ -267,6 +390,12 @@ public actor LibraryRepository {
                         parameters: [.real(ts), .text(devID), .text(targetID)]
                     )
                 }
+
+                // Re-point durable ROM aliases from source game to target game BEFORE deleting source.
+                try tx.execute(
+                    "UPDATE rom_aliases SET game_id = ? WHERE game_id = ?;",
+                    parameters: [.text(targetID), .text(gameID)]
+                )
 
                 // Merge installations: preserve distinct ROM install paths; if a duplicate path already exists on
                 // target, re-point any play_sessions referencing the discarded installation before deleting it.
@@ -467,6 +596,18 @@ public actor LibraryRepository {
         )
     }
 
+    public func hideGame(gameID: String, now: Date = Date()) async throws {
+        let ts = now.timeIntervalSince1970
+        try await database.execute(
+            """
+            UPDATE games
+            SET deleted_at = ?, updated_at = ?, revision = revision + 1, device_id = ?
+            WHERE id = ? AND deleted_at IS NULL;
+            """,
+            parameters: [.real(ts), .real(ts), .text(deviceID), .text(gameID)]
+        )
+    }
+
     public func restoreTombstonedGame(gameID: String, now: Date = Date()) async throws {
         try await database.execute(
             """
@@ -493,7 +634,8 @@ public actor LibraryRepository {
     }
 
     /// Atomically persists per-game synced overrides and optional machine-local installation paths
-    /// in a single SQLite transaction.
+    /// in a single SQLite transaction. Validates that `installationID` exists and belongs to `override.gameID`
+    /// so stale installation edits roll back cleanly rather than silently succeeding.
     public func saveOverrideAndLocalPaths(
         _ override: GameOverride,
         installationID: String?,
@@ -504,6 +646,16 @@ public actor LibraryRepository {
         let ts = now.timeIntervalSince1970
         let devID = self.deviceID
         try await database.inTransaction { tx in
+            if let installationID {
+                let exists = try tx.query(
+                    "SELECT id FROM game_installations WHERE id = ? AND game_id = ?;",
+                    parameters: [.text(installationID), .text(override.gameID)]
+                )
+                guard !exists.isEmpty else {
+                    throw LibraryRepositoryError.installationNotFound(installationID)
+                }
+            }
+
             try tx.execute(
                 """
                 INSERT INTO game_overrides (
@@ -543,12 +695,13 @@ public actor LibraryRepository {
                     """
                     UPDATE game_installations
                     SET custom_executable_path = ?, wine_prefix_path = ?
-                    WHERE id = ?;
+                    WHERE id = ? AND game_id = ?;
                     """,
                     parameters: [
                         customExecutablePath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
                         winePrefixPath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
                         .text(installationID),
+                        .text(override.gameID),
                     ]
                 )
             }
@@ -568,6 +721,16 @@ public actor LibraryRepository {
         let ts = now.timeIntervalSince1970
         let devID = self.deviceID
         try await database.inTransaction { tx in
+            if let installationID {
+                let exists = try tx.query(
+                    "SELECT id FROM game_installations WHERE id = ? AND game_id = ?;",
+                    parameters: [.text(installationID), .text(gameID)]
+                )
+                guard !exists.isEmpty else {
+                    throw LibraryRepositoryError.installationNotFound(installationID)
+                }
+            }
+
             try tx.execute(
                 """
                 UPDATE game_overrides
@@ -587,9 +750,9 @@ public actor LibraryRepository {
                     """
                     UPDATE game_installations
                     SET custom_executable_path = NULL, wine_prefix_path = NULL
-                    WHERE id = ?;
+                    WHERE id = ? AND game_id = ?;
                     """,
-                    parameters: [.text(installationID)]
+                    parameters: [.text(installationID), .text(gameID)]
                 )
             } else {
                 try tx.execute(
@@ -734,8 +897,11 @@ public actor LibraryRepository {
         )
     }
 
-    /// Removes a library folder and retires `game_installations` under that folder while preserving `games` history.
-    public func removeLibraryFolder(id: String) async throws {
+    /// Removes a library folder and retires `game_installations` under that folder while preserving `games`
+    /// history and durable `rom_aliases`.
+    public func removeLibraryFolder(id: String, now: Date = Date()) async throws {
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
         try await database.inTransaction { tx in
             let rows = try tx.query("SELECT path, kind FROM library_folders WHERE id = ?;", parameters: [.text(id)])
             try tx.execute("DELETE FROM library_folders WHERE id = ?;", parameters: [.text(id)])
@@ -757,6 +923,7 @@ public actor LibraryRepository {
                 for r in roots {
                     let common = URL(fileURLWithPath: r, isDirectory: true)
                         .appendingPathComponent("steamapps/common", isDirectory: true)
+                        .resolvingSymlinksInPath()
                         .standardizedFileURL.path
                     roots.append(common)
                 }
@@ -777,7 +944,10 @@ public actor LibraryRepository {
             }
 
             let scopes = roots.map { ScannedRootScope(source: scopeSource, installOwner: scopeOwner, rootPath: $0) }
-            _ = try Self.pruneUnseenInstallations(scannedScopes: scopes, seenInstallationIDs: [], tx: tx)
+            let prunedGameIDs = try Self.pruneUnseenInstallations(scannedScopes: scopes, seenInstallationIDs: [], tx: tx)
+            for gameID in prunedGameIDs {
+                try Self.syncSteamPlatformIfRemaining(gameID: gameID, timestamp: ts, deviceID: devID, tx: tx)
+            }
         }
     }
 
@@ -796,9 +966,23 @@ public actor LibraryRepository {
             return row
         }
 
-        // For promoted ROMs whose `canonical_key` changed to `rom:<system>:<hash>`, match by existing
-        // ROM installation path or recorded provisional_key so rescans never recreate duplicates.
+        // For promoted ROMs whose `canonical_key` changed to `rom:<system>:<hash>`, check durable
+        // `rom_aliases` first (survives folder removal/pruning!) and then active `game_installations`.
         if isProvisionalROM {
+            let byAlias = try tx.query(
+                """
+                SELECT g.id, g.title, g.platform_system, g.supported_builds_json, g.deleted_at
+                FROM rom_aliases ra
+                JOIN games g ON g.id = ra.game_id
+                WHERE ra.provisional_key = ? OR ra.install_path = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(item.canonicalKey), .text(item.installPath)]
+            )
+            if let row = byAlias.first {
+                return row
+            }
+
             let byInstall = try tx.query(
                 """
                 SELECT g.id, g.title, g.platform_system, g.supported_builds_json, g.deleted_at
@@ -905,7 +1089,7 @@ public actor LibraryRepository {
     ) throws -> Set<String> {
         let rows = try tx.query(
             """
-            SELECT gi.id, gi.game_id, gi.install_owner, gi.install_path, g.source
+            SELECT gi.id, gi.game_id, gi.install_owner, gi.install_path, g.source, g.steam_app_id
             FROM game_installations gi
             JOIN games g ON g.id = gi.game_id;
             """
@@ -923,11 +1107,26 @@ public actor LibraryRepository {
                   let installPath = row.string("install_path")
             else { continue }
 
+            let steamAppID = row.int("steam_app_id")
             let normalizedInstall = URL(fileURLWithPath: installPath).standardizedFileURL.path
+
             let inScannedScope = scannedScopes.contains { scope in
                 guard scope.source == source && scope.installOwner == owner else { return false }
                 let root = scope.rootPath
-                return normalizedInstall == root || normalizedInstall.hasPrefix(root + "/")
+                guard normalizedInstall == root || normalizedInstall.hasPrefix(root + "/") else {
+                    return false
+                }
+                // Never prune installations inside a subtree that failed directory enumeration.
+                for excluded in scope.excludedSubtrees {
+                    if normalizedInstall == excluded || normalizedInstall.hasPrefix(excluded + "/") {
+                        return false
+                    }
+                }
+                // Never prune a Steam installation whose manifest file existed but failed to read/parse.
+                if let steamAppID, scope.excludedSteamAppIDs.contains(steamAppID) {
+                    return false
+                }
+                return true
             }
 
             if inScannedScope {
@@ -938,27 +1137,14 @@ public actor LibraryRepository {
         return prunedGameIDs
     }
 
-    private static func reconciledPlatformSystem(
-        currentRaw: String,
-        source: GameSource,
-        discoveredSystem: PlatformSystem,
-        supportedBuilds: [BuildVariant]
-    ) -> PlatformSystem {
-        guard source == .steam else { return discoveredSystem }
-        if supportedBuilds.contains(.macOS) {
-            return .macOS
-        }
-        return discoveredSystem
-    }
-
-    private static func syncGamePlatformWithRemainingInstallations(
+    private static func syncSteamPlatformIfRemaining(
         gameID: String,
         timestamp: Double,
         deviceID: String,
         tx: TransactionConnection
     ) throws {
         guard let gameRow = try tx.query(
-            "SELECT source, platform_system, supported_builds_json, deleted_at FROM games WHERE id = ?;",
+            "SELECT source, platform_system, deleted_at FROM games WHERE id = ?;",
             parameters: [.text(gameID)]
         ).first,
             gameRow.double("deleted_at") == nil,
@@ -973,8 +1159,7 @@ public actor LibraryRepository {
         guard !activeVariants.isEmpty else { return }
 
         let desiredSystem: PlatformSystem = activeVariants.contains(.macOS) ? .macOS : .windows
-        let currentSystem = gameRow.string("platform_system") ?? ""
-        if currentSystem != desiredSystem.rawValue {
+        if gameRow.string("platform_system") != desiredSystem.rawValue {
             try tx.execute(
                 """
                 UPDATE games

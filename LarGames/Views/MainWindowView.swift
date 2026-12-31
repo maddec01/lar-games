@@ -1,69 +1,60 @@
+import AppKit
 import LarGamesCore
 import SwiftUI
+
+/// Lightweight AppKit bridge that registers the main window reference with `GamepadNavigator`
+/// so controller input is strictly scoped to the main library window (never Settings or modal sheets).
+private struct MainWindowRegistrar: NSViewRepresentable {
+    let onWindow: @MainActor (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        DispatchQueue.main.async {
+            if let window = view.window {
+                onWindow(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            onWindow(window)
+        }
+    }
+}
 
 struct MainWindowView: View {
     @Bindable var appState: AppState
     @Bindable var gamepad: GamepadNavigator
 
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var visibilityBeforeCouch: NavigationSplitViewVisibility?
     @State private var detailGameID: String?
-    @State private var gridColumnCount: Int = 4
+    @State private var packedRows: [ShelfRow] = []
+    @State private var detailConfirmTrigger: Int = 0
+
+    private var activeNavigationTitle: String {
+        if appState.isCouchModeActive { return "" }
+        if let detailGameID, let game = appState.games.first(where: { $0.id == detailGameID }) {
+            return game.game.title
+        }
+        return appState.selectedSection.title
+    }
+
+    private var activeNavigationSubtitle: String {
+        if appState.isCouchModeActive || detailGameID != nil { return "" }
+        switch appState.selectedSection {
+        case .allGames, .recentlyPlayed, .favorites, .platform:
+            let count = appState.filteredGames.count
+            return count == 1 ? "1 game" : "\(count) games"
+        case .achievements, .saveVault, .runtimes:
+            return ""
+        }
+    }
 
     var body: some View {
-        ZStack {
-            NavigationSplitView {
-                sidebar
-            } detail: {
-                VStack(spacing: 0) {
-                    if let errorMessage = appState.errorMessage {
-                        errorBanner(errorMessage)
-                    }
-                    detailContent
-                }
-            }
-            .navigationSplitViewStyle(.balanced)
-            .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games or systems")
-            .toolbar {
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if !gamepad.connectedControllerNames.isEmpty {
-                        Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            appState.gridAspectMode = appState.gridAspectMode == .uniformPoster ? .nativeBoxShape : .uniformPoster
-                        }
-                    } label: {
-                        Image(systemName: appState.gridAspectMode == .uniformPoster ? "rectangle.grid.2x2" : "rectangle.3.group")
-                    }
-                    .help(appState.gridAspectMode == .uniformPoster
-                        ? "Switch to Native Box Shapes"
-                        : "Switch to Uniform 2:3 Posters")
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            appState.isCouchModeActive.toggle()
-                        }
-                    } label: {
-                        Image(systemName: appState.isCouchModeActive ? "tv.fill" : "tv")
-                    }
-                    .help("Toggle Couch Mode (⇧⌘F)")
-
-                    Button {
-                        Task { await appState.scanLibrary() }
-                    } label: {
-                        if appState.isScanning {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(appState.isScanning)
-                    .help("Rescan Library (⌘R)")
-                }
-            }
-
+        Group {
             if appState.isCouchModeActive {
                 CouchModeOverlayView(
                     appState: appState,
@@ -80,10 +71,62 @@ struct MainWindowView: View {
                         }
                     }
                 )
-                .transition(.opacity)
-                .zIndex(10)
+                .toolbar(removing: .title)
+                .toolbar(.hidden, for: .windowToolbar)
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebar
+                } detail: {
+                    VStack(spacing: 0) {
+                        if let errorMessage = appState.errorMessage {
+                            errorBanner(errorMessage)
+                        }
+                        detailContent
+                    }
+                    .navigationTitle(activeNavigationTitle)
+                    .navigationSubtitle(activeNavigationSubtitle)
+                }
+                .navigationSplitViewStyle(.balanced)
+                .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games or systems")
+                .toolbar {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if !gamepad.connectedControllerNames.isEmpty {
+                            Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if detailGameID == nil {
+                            viewOptionsMenu
+                        }
+
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                appState.isCouchModeActive = true
+                            }
+                        } label: {
+                            Label("Couch Mode", systemImage: "tv")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .help("Enter Couch Mode (⇧⌘F)")
+                    }
+                }
             }
         }
+        .onChange(of: appState.isCouchModeActive) { _, isCouch in
+            if isCouch {
+                visibilityBeforeCouch = columnVisibility
+                columnVisibility = .detailOnly
+            } else if let prior = visibilityBeforeCouch {
+                columnVisibility = prior
+                visibilityBeforeCouch = nil
+            }
+        }
+        .background(
+            MainWindowRegistrar { window in
+                gamepad.mainWindow = window
+            }
+        )
         .task {
             gamepad.onCommand = { command in
                 handleGamepadCommand(command)
@@ -93,6 +136,68 @@ struct MainWindowView: View {
         .onDisappear {
             gamepad.onCommand = nil
         }
+    }
+
+    /// Clean, self-explanatory View, Filter & Sort menu matching `lar-apple`'s `CollectionView.optionsMenu`.
+    private var viewOptionsMenu: some View {
+        Menu {
+            Section("Layout") {
+                ForEach(GridAspectMode.allCases) { mode in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            appState.gridAspectMode = mode
+                        }
+                    } label: {
+                        if appState.gridAspectMode == mode {
+                            Label(mode.title, systemImage: "checkmark")
+                        } else {
+                            Text(mode.title)
+                        }
+                    }
+                }
+            }
+
+            Section("Filter") {
+                ForEach(LibraryFilterMode.allCases) { mode in
+                    Button {
+                        appState.filterMode = mode
+                    } label: {
+                        if appState.filterMode == mode {
+                            Label(mode.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(mode.rawValue)
+                        }
+                    }
+                }
+            }
+
+            Section("Sort By") {
+                ForEach(LibrarySortMode.allCases) { mode in
+                    Button {
+                        appState.sortMode = mode
+                    } label: {
+                        if appState.sortMode == mode {
+                            Label(mode.rawValue, systemImage: "checkmark")
+                        } else {
+                            Text(mode.rawValue)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                Task { await appState.scanLibrary() }
+            } label: {
+                Label(appState.isScanning ? "Refreshing Library…" : "Refresh Library", systemImage: "arrow.clockwise")
+            }
+            .disabled(appState.isScanning)
+        } label: {
+            Label("View", systemImage: "line.3.horizontal.decrease.circle")
+                .labelStyle(.titleAndIcon)
+        }
+        .help("Layout, filter, sort, and refresh library")
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -129,8 +234,8 @@ struct MainWindowView: View {
             }
         )) {
             Section {
-                LarLockupView(fontSize: 17)
-                    .padding(.vertical, 6)
+                LarLockupView(fontSize: 16.5)
+                    .padding(.vertical, 5)
             }
             .listRowSeparator(.hidden)
 
@@ -143,7 +248,7 @@ struct MainWindowView: View {
             if !appState.discoveredPlatforms.isEmpty {
                 Section("Platforms") {
                     ForEach(appState.discoveredPlatforms, id: \.system) { entry in
-                        sidebarRow(.platform(entry.system), count: entry.count)
+                        sidebarPlatformRow(entry.system, count: entry.count)
                     }
                 }
             }
@@ -155,7 +260,7 @@ struct MainWindowView: View {
             }
         }
         .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 208, ideal: 232, max: 280)
+        .navigationSplitViewColumnWidth(min: 210, ideal: 236, max: 284)
     }
 
     private func sidebarRow(_ section: SidebarSection, count: Int?) -> some View {
@@ -166,18 +271,35 @@ struct MainWindowView: View {
                 Text("\(count)")
                     .font(.caption2.weight(.medium).monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(Color.primary.opacity(0.06)))
             }
         }
         .tag(section)
     }
 
+    private func sidebarPlatformRow(_ system: PlatformSystem, count: Int) -> some View {
+        HStack(spacing: 8) {
+            PlatformGlyphView(system: system, size: 15)
+                .foregroundStyle(.secondary)
+            Text(system.displayName)
+                .lineLimit(1)
+            Spacer()
+            if count > 0 {
+                Text("\(count)")
+                    .font(.caption2.weight(.medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .tag(SidebarSection.platform(system))
+    }
+
     @ViewBuilder
     private var detailContent: some View {
         if let detailGameID, let game = appState.games.first(where: { $0.id == detailGameID }) {
-            GameDetailView(appState: appState, libraryGame: game) {
+            GameDetailView(
+                appState: appState,
+                libraryGame: game,
+                confirmTrigger: detailConfirmTrigger
+            ) {
                 self.detailGameID = nil
             }
         } else {
@@ -185,7 +307,7 @@ struct MainWindowView: View {
             case .allGames, .recentlyPlayed, .favorites, .platform:
                 LibraryGridView(
                     appState: appState,
-                    columnCount: $gridColumnCount,
+                    packedRows: $packedRows,
                     onOpenDetail: { selected in
                         detailGameID = selected.id
                     }
@@ -212,20 +334,27 @@ struct MainWindowView: View {
         }
     }
 
+    /// Single source of truth for Couch Mode focus so rendering and A-button confirm always agree.
+    static func resolvedCouchFocus(in visible: [LibraryGame], selectedGameID: String?) -> LibraryGame? {
+        if let selectedGameID, let match = visible.first(where: { $0.id == selectedGameID }) {
+            return match
+        }
+        return visible.first
+    }
+
     private func handleGamepadCommand(_ command: GamepadCommand) {
         let visible = appState.filteredGames
-        let cols = max(1, gridColumnCount)
 
         if appState.isCouchModeActive {
             switch command {
             case .moveRight:
-                moveSelection(in: visible, delta: 1)
+                moveLinearSelection(in: visible, delta: 1)
             case .moveLeft:
-                moveSelection(in: visible, delta: -1)
+                moveLinearSelection(in: visible, delta: -1)
             case .confirm:
-                if let current = appState.selectedGameID,
-                   let match = visible.first(where: { $0.id == current }) {
-                    detailGameID = match.id
+                if let focused = Self.resolvedCouchFocus(in: visible, selectedGameID: appState.selectedGameID) {
+                    appState.selectedGameID = focused.id
+                    detailGameID = focused.id
                     withAnimation(.easeInOut(duration: 0.2)) {
                         appState.isCouchModeActive = false
                     }
@@ -245,25 +374,25 @@ struct MainWindowView: View {
         }
 
         switch command {
-        case .moveRight:
+        case .moveRight, .moveLeft, .moveDown, .moveUp:
             guard detailGameID == nil else { return }
-            moveSelection(in: visible, delta: 1)
-        case .moveLeft:
-            guard detailGameID == nil else { return }
-            moveSelection(in: visible, delta: -1)
-        case .moveDown:
-            guard detailGameID == nil else { return }
-            moveSelection(in: visible, delta: cols)
-        case .moveUp:
-            guard detailGameID == nil else { return }
-            moveSelection(in: visible, delta: -cols)
+            if !packedRows.isEmpty {
+                appState.selectedGameID = AdaptiveShelfPacker.moveSelection(
+                    from: appState.selectedGameID,
+                    in: packedRows,
+                    direction: command
+                )
+            } else {
+                let delta = (command == .moveRight || command == .moveDown) ? 1 : -1
+                moveLinearSelection(in: visible, delta: delta)
+            }
         case .confirm:
-            // Only confirm a selection currently visible in the active filter/section.
-            if detailGameID == nil,
-               let current = appState.selectedGameID,
-               let match = visible.first(where: { $0.id == current }) {
+            if detailGameID != nil {
+                detailConfirmTrigger += 1
+            } else if let current = appState.selectedGameID,
+                      let match = visible.first(where: { $0.id == current }) {
                 detailGameID = match.id
-            } else if detailGameID == nil, let first = visible.first {
+            } else if let first = visible.first {
                 appState.selectedGameID = first.id
             }
         case .back:
@@ -279,7 +408,7 @@ struct MainWindowView: View {
         }
     }
 
-    private func moveSelection(in visible: [LibraryGame], delta: Int) {
+    private func moveLinearSelection(in visible: [LibraryGame], delta: Int) {
         guard !visible.isEmpty else { return }
         if let current = appState.selectedGameID,
            let idx = visible.firstIndex(where: { $0.id == current }) {
@@ -302,7 +431,8 @@ struct MainWindowView: View {
     }
 }
 
-/// Controller-first Couch Mode overlay toggled via Menu/Home controller button or toolbar.
+/// Full-window controller-first Couch Mode experience (hides desktop chrome completely,
+/// renders ambient hero backdrop + equal-height natural-aspect cover shelf + crisp captions + TV-legible hints).
 private struct CouchModeOverlayView: View {
     @Bindable var appState: AppState
     let onOpenDetail: (LibraryGame) -> Void
@@ -314,15 +444,16 @@ private struct CouchModeOverlayView: View {
 
     var body: some View {
         let visibleGames = appState.filteredGames
-        let focusedGame = visibleGames.first(where: { $0.id == appState.selectedGameID }) ?? visibleGames.first
+        let focusedGame = MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
         let focusedHeroPath = focusedGame.flatMap { LocalImageCache.resolveLocalPath(for: $0.artwork[.hero]) }
+        let focusedPalette = focusedGame.map { CollectorPalette.swatch(for: $0.game.syncID) }
 
         ZStack {
             LinearGradient(
                 colors: [
-                    Color(red: 0.07, green: 0.07, blue: 0.10),
-                    Color(red: 0.11, green: 0.09, blue: 0.15),
-                    Color(red: 0.05, green: 0.06, blue: 0.09),
+                    Color(red: 0.06, green: 0.06, blue: 0.09),
+                    (focusedPalette?.bottom ?? Color(red: 0.10, green: 0.08, blue: 0.14)).opacity(0.85),
+                    Color(red: 0.05, green: 0.05, blue: 0.08),
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -335,14 +466,14 @@ private struct CouchModeOverlayView: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height * 0.65)
+                        .frame(width: geo.size.width, height: geo.size.height * 0.68)
                         .clipped()
-                        .opacity(0.28)
+                        .opacity(0.34)
                         .mask(
                             LinearGradient(
                                 stops: [
                                     .init(color: .white, location: 0.0),
-                                    .init(color: .white.opacity(0.45), location: 0.55),
+                                    .init(color: .white.opacity(0.50), location: 0.55),
                                     .init(color: .clear, location: 1.0),
                                 ],
                                 startPoint: .top,
@@ -351,26 +482,34 @@ private struct CouchModeOverlayView: View {
                         )
                 }
                 .ignoresSafeArea()
+            } else if let focusedPalette {
+                RadialGradient(
+                    colors: [focusedPalette.glow.opacity(0.22), Color.clear],
+                    center: .topTrailing,
+                    startRadius: 40,
+                    endRadius: 680
+                )
+                .ignoresSafeArea()
             }
 
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 22) {
                 HStack {
-                    LarLockupView(fontSize: 18)
+                    LarLockupView(fontSize: 19)
                         .environment(\.colorScheme, .dark)
                     Spacer()
                     Text(appState.selectedSection.title)
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.82))
-                        .padding(.horizontal, 12)
+                        .padding(.horizontal, 13)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(.white.opacity(0.11)))
+                        .background(Capsule().fill(.white.opacity(0.10)))
                     Button {
                         onExit()
                     } label: {
                         Label("Exit Couch Mode", systemImage: "xmark.circle.fill")
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 13)
                             .padding(.vertical, 5)
                             .background(
                                 Capsule()
@@ -381,19 +520,29 @@ private struct CouchModeOverlayView: View {
                     .buttonStyle(.plain)
                     .keyboardShortcut(.cancelAction)
                 }
+                .padding(.horizontal, 40)
+                .padding(.top, 26)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 if let focusedGame {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(focusedGame.game.platformSystem.displayName.uppercased())
-                            .font(.caption.weight(.bold))
-                            .tracking(1.3)
-                            .foregroundStyle(darkAccent)
+                    VStack(alignment: .leading, spacing: 9) {
+                        HStack(spacing: 7) {
+                            PlatformGlyphView(
+                                system: focusedGame.game.platformSystem,
+                                size: 15,
+                                color: darkAccent
+                            )
+                            Text(focusedGame.game.platformSystem.displayName)
+                                .font(.callout.weight(.semibold))
+                                .foregroundStyle(darkAccent)
+                        }
+
                         Text(focusedGame.game.title)
-                            .font(.system(size: 38, weight: .bold))
+                            .font(.system(size: 40, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(2)
+
                         HStack(spacing: 12) {
                             Text(AppState.formatPlaytime(seconds: focusedGame.combinedPlaytimeSeconds))
                             if focusedGame.isInstalled {
@@ -411,44 +560,62 @@ private struct CouchModeOverlayView: View {
                                 Label("Open Game", systemImage: "play.fill")
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                    .padding(.horizontal, 22)
-                                    .padding(.vertical, 10)
+                                    .padding(.horizontal, 26)
+                                    .padding(.vertical, 11)
                                     .background(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .fill(LarTheme.brandFill)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
+                                            .strokeBorder(.white.opacity(0.24), lineWidth: 0.75)
                                     )
-                                    .shadow(color: LarTheme.brandFill.opacity(0.45), radius: 10, y: 4)
+                                    .shadow(color: LarTheme.brandFill.opacity(0.55), radius: 14, y: 5)
                             }
                             .buttonStyle(.plain)
                         }
-                        .padding(.top, 8)
+                        .padding(.top, 6)
                     }
+                    .padding(.horizontal, 40)
 
+                    // Edge-to-edge equal-height natural-aspect carousel with crisp captions
                     ScrollViewReader { proxy in
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 18) {
+                            LazyHStack(alignment: .bottom, spacing: 20) {
                                 ForEach(visibleGames) { item in
                                     let isFocused = item.id == focusedGame.id
+                                    let rowHeight: CGFloat = isFocused ? 248 : 216
+                                    let aspect = couchAspect(for: item)
+                                    let cardWidth = max(124, floor(rowHeight * aspect))
+
                                     Button {
                                         appState.selectedGameID = item.id
                                         onOpenDetail(item)
                                     } label: {
-                                        GameCoverThumbnailView(
-                                            libraryGame: item,
-                                            aspectRatio: item.game.platformSystem.cardAspectRatio(for: appState.gridAspectMode),
-                                            isSelected: isFocused
-                                        )
-                                        .frame(width: isFocused ? 186 : 156)
+                                        VStack(alignment: .leading, spacing: 9) {
+                                            GameCoverArtworkView(
+                                                libraryGame: item,
+                                                width: cardWidth,
+                                                height: rowHeight,
+                                                isSelected: isFocused
+                                            )
+
+                                            Text(verbatim: item.game.title)
+                                                .font(isFocused ? .callout.weight(.semibold) : .caption.weight(.medium))
+                                                .foregroundStyle(isFocused ? .white : .white.opacity(0.72))
+                                                .larSingleLine()
+                                                .frame(width: cardWidth, alignment: .leading)
+                                        }
                                     }
                                     .buttonStyle(.plain)
                                     .id(item.id)
                                 }
                             }
-                            .padding(.vertical, 12)
+                            .padding(.horizontal, 40)
+                            .padding(.vertical, 14)
+                        }
+                        .onAppear {
+                            proxy.scrollTo(focusedGame.id, anchor: .center)
                         }
                         .onChange(of: appState.selectedGameID) { _, newID in
                             if let newID {
@@ -465,20 +632,21 @@ private struct CouchModeOverlayView: View {
                         description: Text("Switch sections with LB / RB or exit Couch Mode to add a library folder.")
                     )
                     .environment(\.colorScheme, .dark)
+                    .padding(.horizontal, 40)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                HStack(spacing: 18) {
+                HStack(spacing: 24) {
                     couchHint("D-Pad", label: "Browse")
                     couchHint("A", label: "Open")
                     couchHint("B / Esc", label: "Exit")
                     couchHint("LB / RB", label: "Section")
                     Spacer()
                 }
-                .padding(.top, 6)
+                .padding(.horizontal, 40)
+                .padding(.bottom, 28)
             }
-            .padding(32)
         }
         .environment(\.colorScheme, .dark)
         .task(id: focusedHeroPath) {
@@ -486,28 +654,37 @@ private struct CouchModeOverlayView: View {
                 backdropImage = nil
                 return
             }
-            let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 1200)
+            let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 1600)
             guard !Task.isCancelled else { return }
             backdropImage = img
         }
         .onAppear {
-            if appState.selectedGameID == nil || !visibleGames.contains(where: { $0.id == appState.selectedGameID }) {
-                appState.selectedGameID = visibleGames.first?.id
+            if let resolved = MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID) {
+                appState.selectedGameID = resolved.id
             }
         }
     }
 
+    private func couchAspect(for item: LibraryGame) -> CGFloat {
+        if let record = item.artwork[.cover] ?? item.artwork[.icon],
+           let path = LocalImageCache.resolveLocalPath(for: record),
+           let ratio = LocalImageCache.shared.imageAspectRatio(atPath: path) {
+            return CGFloat(min(max(ratio, 0.58), 2.15))
+        }
+        return CGFloat(min(max(item.game.platformSystem.nativeBoxAspectRatio, 0.58), 2.15))
+    }
+
     private func couchHint(_ key: String, label: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Text(key)
-                .font(.caption2.weight(.bold))
+                .font(.caption.weight(.bold))
                 .foregroundStyle(.black)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
                 .background(Capsule().fill(.white.opacity(0.92)))
             Text(label)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.78))
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.white.opacity(0.84))
         }
     }
 }

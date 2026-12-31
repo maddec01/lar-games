@@ -95,8 +95,8 @@ public actor SQLiteDatabase {
         // Configure busy_timeout FIRST so WAL setup and initial migrations wait on locks instead of failing immediately.
         try Self.execUnchecked(opened, sql: "PRAGMA busy_timeout = 5000;")
         try Self.execUnchecked(opened, sql: "PRAGMA journal_mode = WAL;")
-        try Self.execUnchecked(opened, sql: "PRAGMA foreign_keys = ON;")
         try Self.runMigrations(on: opened)
+        try Self.execUnchecked(opened, sql: "PRAGMA foreign_keys = ON;")
     }
 
     deinit {
@@ -210,7 +210,9 @@ public actor SQLiteDatabase {
     }
 
     private static func runMigrations(on db: OpaquePointer) throws {
-        // Acquire the write lock BEFORE inspecting schema_migrations so concurrent first opens never race.
+        // Disable FK enforcement only around the locked schema-migration transaction (standard SQLite 12-step
+        // table-rebuild procedure) and validate `PRAGMA foreign_key_check` before COMMIT.
+        try execUnchecked(db, sql: "PRAGMA foreign_keys = OFF;")
         try execUnchecked(db, sql: "BEGIN IMMEDIATE;")
         do {
             try execUnchecked(db, sql: """
@@ -240,6 +242,12 @@ public actor SQLiteDatabase {
                     throw SQLiteError.migrationFailed("v\(migration.version): \(error.localizedDescription)")
                 }
             }
+
+            let fkViolations = try queryUnchecked(db, sql: "PRAGMA foreign_key_check;")
+            guard fkViolations.isEmpty else {
+                throw SQLiteError.migrationFailed("Foreign key check failed after migration (\(fkViolations.count) violations)")
+            }
+
             try execUnchecked(db, sql: "COMMIT;")
         } catch {
             _ = try? execUnchecked(db, sql: "ROLLBACK;")
@@ -323,6 +331,7 @@ private struct Migration: Sendable {
 
 private enum SchemaMigrations {
     static let all: [Migration] = [
+        // Version 1: original initial schema (immutable once shipped; forward changes belong in v2+).
         Migration(version: 1, sql: """
             CREATE TABLE games (
                 id TEXT PRIMARY KEY,
@@ -368,19 +377,9 @@ private enum SchemaMigrations {
                 wine_prefix_path TEXT,
                 custom_executable_path TEXT,
                 rom_hash TEXT,
-                provisional_key TEXT,
-                last_verified_at REAL
+                last_verified_at REAL,
+                UNIQUE(game_id, build_variant, install_owner)
             );
-
-            CREATE UNIQUE INDEX idx_installations_non_rom_unique
-                ON game_installations(game_id, build_variant, install_owner)
-                WHERE build_variant != 'rom';
-            CREATE UNIQUE INDEX idx_installations_rom_unique
-                ON game_installations(game_id, build_variant, install_owner, install_path)
-                WHERE build_variant = 'rom';
-            CREATE INDEX idx_installations_rom_path
-                ON game_installations(install_path)
-                WHERE build_variant = 'rom';
 
             CREATE TABLE game_overrides (
                 id TEXT PRIMARY KEY,
@@ -481,6 +480,60 @@ private enum SchemaMigrations {
             CREATE INDEX idx_achievements_game ON achievements(game_id);
             CREATE INDEX idx_achievements_unlocked ON achievements(unlocked_at DESC);
             CREATE INDEX idx_snapshots_game_created ON save_snapshots(game_id, created_at DESC);
+        """),
+
+        // Version 2: forward-compatible upgrade adding `provisional_key`, partial unique indexes for
+        // multi-copy ROM coexistence, and durable `rom_aliases` preserving promoted ROM associations
+        // even after installations are pruned on folder removal.
+        Migration(version: 2, sql: """
+            CREATE TABLE game_installations_v2 (
+                id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                build_variant TEXT NOT NULL,
+                install_owner TEXT NOT NULL,
+                install_path TEXT NOT NULL,
+                executable_path TEXT,
+                installed_build_id TEXT,
+                update_required INTEGER NOT NULL DEFAULT 0,
+                wine_prefix_path TEXT,
+                custom_executable_path TEXT,
+                rom_hash TEXT,
+                provisional_key TEXT,
+                last_verified_at REAL
+            );
+
+            INSERT INTO game_installations_v2 (
+                id, game_id, build_variant, install_owner, install_path,
+                executable_path, installed_build_id, update_required,
+                wine_prefix_path, custom_executable_path, rom_hash, provisional_key, last_verified_at
+            )
+            SELECT
+                id, game_id, build_variant, install_owner, install_path,
+                executable_path, installed_build_id, update_required,
+                wine_prefix_path, custom_executable_path, rom_hash, NULL, last_verified_at
+            FROM game_installations;
+
+            DROP TABLE game_installations;
+            ALTER TABLE game_installations_v2 RENAME TO game_installations;
+
+            CREATE INDEX idx_installations_game ON game_installations(game_id);
+            CREATE UNIQUE INDEX idx_installations_non_rom_unique
+                ON game_installations(game_id, build_variant, install_owner)
+                WHERE build_variant != 'rom';
+            CREATE UNIQUE INDEX idx_installations_rom_unique
+                ON game_installations(game_id, build_variant, install_owner, install_path)
+                WHERE build_variant = 'rom';
+            CREATE INDEX idx_installations_rom_path
+                ON game_installations(install_path)
+                WHERE build_variant = 'rom';
+
+            CREATE TABLE rom_aliases (
+                provisional_key TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+                install_path TEXT NOT NULL
+            );
+            CREATE INDEX idx_rom_aliases_path ON rom_aliases(install_path);
+            CREATE INDEX idx_rom_aliases_game ON rom_aliases(game_id);
         """),
     ]
 }

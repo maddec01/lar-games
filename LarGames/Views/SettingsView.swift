@@ -2,28 +2,46 @@ import AppKit
 import LarGamesCore
 import SwiftUI
 
+enum SettingsTab: Hashable {
+    case display
+    case library
+    case appearance
+    case updates
+}
+
 struct SettingsView: View {
     @Bindable var appState: AppState
     let appDelegate: AppDelegate
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var selectedTab: SettingsTab
     @State private var autoChecks: Bool = false
 
+    init(appState: AppState, appDelegate: AppDelegate, initialTab: SettingsTab = .display) {
+        self.appState = appState
+        self.appDelegate = appDelegate
+        _selectedTab = State(initialValue: initialTab)
+    }
+
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
             displayTab
                 .tabItem { Label("Display", systemImage: "macwindow") }
+                .tag(SettingsTab.display)
 
             libraryTab
                 .tabItem { Label("Library", systemImage: "folder") }
+                .tag(SettingsTab.library)
 
             appearanceTab
                 .tabItem { Label("Appearance", systemImage: "square.grid.2x2") }
+                .tag(SettingsTab.appearance)
 
             updatesTab
                 .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
+                .tag(SettingsTab.updates)
         }
-        .frame(width: 690, height: 480)
+        .frame(width: 690, height: 396)
         .onAppear {
             autoChecks = appDelegate.automaticallyChecksForUpdates
         }
@@ -156,7 +174,7 @@ struct SettingsView: View {
             HStack(spacing: 8) {
                 Image(systemName: "sparkles")
                     .foregroundStyle(.secondary)
-                Text("Configurable artwork providers, custom cover pickers, and console vector glyphs are coming next.")
+                Text("Configurable artwork providers and custom per-game cover pickers are coming next.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -178,15 +196,16 @@ struct SettingsView: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color.primary.opacity(0.04))
-                    HStack(alignment: .bottom, spacing: 10) {
-                        if mode == .uniformPoster {
-                            miniCase(width: 34, height: 51, label: "2:3", fill: LarTheme.brandFill.opacity(0.92))
-                            miniCase(width: 34, height: 51, label: "2:3", fill: LarTheme.brandFill.opacity(0.72))
-                            miniCase(width: 34, height: 51, label: "2:3", fill: LarTheme.brandFill.opacity(0.52))
+                    HStack(alignment: .bottom, spacing: 8) {
+                        if mode == .nativeBoxShape {
+                            // Equal-row-height adaptive shelf preview: tall Switch, square GB, wide SNES — all exact same height!
+                            miniCase(width: 28, height: 46, label: "NSW", fill: LarTheme.brandFill.opacity(0.92))
+                            miniCase(width: 46, height: 46, label: "GB", fill: LarTheme.brandFill.opacity(0.74))
+                            miniCase(width: 64, height: 46, label: "SNES", fill: LarTheme.brandFill.opacity(0.56))
                         } else {
-                            miniCase(width: 31, height: 50, label: "NSW", fill: LarTheme.brandFill.opacity(0.92))
-                            miniCase(width: 40, height: 40, label: "GB", fill: LarTheme.brandFill.opacity(0.72))
-                            miniCase(width: 50, height: 35, label: "SNES", fill: LarTheme.brandFill.opacity(0.52))
+                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.92))
+                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.74))
+                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.56))
                         }
                     }
                     .padding(.vertical, 12)

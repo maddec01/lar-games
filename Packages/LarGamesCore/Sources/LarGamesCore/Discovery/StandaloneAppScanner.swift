@@ -21,16 +21,26 @@ public struct StandaloneAppScanner: Sendable {
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            scopes.append(ScannedRootScope(source: .standalone, installOwner: .user, rootPath: resolvedURL.path))
+            scopes.append(ScannedRootScope(
+                source: .standalone,
+                installOwner: .user,
+                rootPath: resolvedURL.path,
+                libraryFolderID: folder.id
+            ))
             if configuredURL.path != resolvedURL.path {
-                scopes.append(ScannedRootScope(source: .standalone, installOwner: .user, rootPath: configuredURL.path))
+                scopes.append(ScannedRootScope(
+                    source: .standalone,
+                    installOwner: .user,
+                    rootPath: configuredURL.path,
+                    libraryFolderID: folder.id
+                ))
             }
 
             for appURL in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
                 where appURL.pathExtension.lowercased() == "app" {
                 let values = try? appURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard values?.isDirectory == true, values?.isSymbolicLink != true else { continue }
-                guard let item = inspectAppBundle(at: appURL, fileManager: fileManager) else { continue }
+                guard let item = inspectAppBundle(at: appURL, libraryFolderID: folder.id, fileManager: fileManager) else { continue }
                 results.append(item)
             }
         }
@@ -38,7 +48,11 @@ public struct StandaloneAppScanner: Sendable {
         return ScanBatchResult(items: results, scannedScopes: scopes)
     }
 
-    public func inspectAppBundle(at appURL: URL, fileManager: FileManager = .default) -> DiscoveredGameItem? {
+    public func inspectAppBundle(
+        at appURL: URL,
+        libraryFolderID: String? = nil,
+        fileManager: FileManager = .default
+    ) -> DiscoveredGameItem? {
         let infoPlistURL = appURL.appendingPathComponent("Contents/Info.plist", isDirectory: false)
         var title = appURL.deletingPathExtension().lastPathComponent
         var bundleID: String?
@@ -76,7 +90,9 @@ public struct StandaloneAppScanner: Sendable {
             installedBuildID: nil,
             updateRequired: false,
             romHash: nil,
-            localArtworkHints: [.icon: appURL.standardizedFileURL.path]
+            localArtworkHints: [.icon: appURL.standardizedFileURL.path],
+            isBuildResolved: true,
+            libraryFolderID: libraryFolderID
         )
     }
 }

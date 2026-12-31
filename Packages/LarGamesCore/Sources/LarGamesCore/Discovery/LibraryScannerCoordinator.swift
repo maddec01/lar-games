@@ -34,11 +34,11 @@ public actor LibraryScannerCoordinator {
         let start = Date()
         let folders = try await repository.fetchLibraryFolders()
 
-        let extraSteamRoots = folders
+        let extraSteamFolders: [(url: URL, folderID: String?)] = folders
             .filter { $0.kind == .steam }
-            .map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+            .map { (url: URL(fileURLWithPath: $0.path, isDirectory: true), folderID: $0.id) }
 
-        let steamBatch = steamScanner.scanWithRoots(extraRoots: extraSteamRoots)
+        let steamBatch = steamScanner.scanWithRoots(extraFolders: extraSteamFolders)
         let standaloneBatch = standaloneScanner.scanWithRoots(folders: folders)
         let romBatch = romScanner.scanWithRoots(folders: folders)
 
