@@ -323,6 +323,7 @@ public actor SaveVaultManager {
 
         try DurableFileIO.createDirectoryDurably(at: newURL, mode: 0o755)
         let canonicalNewRoot = URL(fileURLWithPath: newURL.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalNewURL = URL(fileURLWithPath: canonicalNewRoot, isDirectory: true)
         var migratedCount = 0
 
         // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks
@@ -370,6 +371,11 @@ public actor SaveVaultManager {
             return found
         }
 
+        // Pre-validate the ENTIRE existing destination `blobs/` and `manifests/` trees so a symlinked
+        // blob shard (e.g. `blobs/ff -> /outside`) is rejected even if no currently migrated blob uses that shard!
+        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("blobs", isDirectory: true))
+        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("manifests", isDirectory: true))
+
         // 1. Copy and SHA-256 verify ALL blobs from oldRoot (verifying zero symlinks inside destination!)
         let oldBlobs = oldRoot.appendingPathComponent("blobs", isDirectory: true)
         for (_, item) in try collectAllFilesStrictly(in: oldBlobs) {
@@ -383,8 +389,8 @@ public actor SaveVaultManager {
                 relativePath: "blobs/\(String(sha.prefix(2)))/\(sha)",
                 insideCanonicalRoot: canonicalNewRoot
             )
-            try storeBlobDurably(data: data, sha256: sha, inRoot: newURL)
-            _ = try loadAndVerifyBlob(sha256: sha, fromRoot: newURL)
+            try storeBlobDurably(data: data, sha256: sha, inRoot: canonicalNewURL)
+            _ = try loadAndVerifyBlob(sha256: sha, fromRoot: canonicalNewURL)
             migratedCount += 1
         }
 
@@ -400,13 +406,13 @@ public actor SaveVaultManager {
             migratedCount += 1
         }
 
-        // 3. Verify EVERY blob referenced by EVERY restorable SQLite snapshot exists & verifies in `newURL`
+        // 3. Verify EVERY blob referenced by EVERY restorable SQLite snapshot exists & verifies in `canonicalNewURL`
         //    BEFORE switching `vaultRootURL`!
         for sha in requiredBlobs {
-            _ = try loadAndVerifyBlob(sha256: sha, fromRoot: newURL)
+            _ = try loadAndVerifyBlob(sha256: sha, fromRoot: canonicalNewURL)
         }
 
-        vaultRootURL = newURL
+        vaultRootURL = canonicalNewURL
         return migratedCount
     }
 
@@ -1816,6 +1822,10 @@ public actor SaveVaultManager {
                     await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
                 }
                 activeCorruptLockOwners.removeAll()
+                for orphanedOwner in await sessionMonitor.pendingRecoveryLockOwners()
+                    where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
+                    await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
+                }
                 lastCorruptedJournalCount = 0
                 await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
                 return StartupRecoveryReport(
@@ -1873,6 +1883,7 @@ public actor SaveVaultManager {
         var corruptedJournal = 0
         var barrierReason: String?
         var seenCorruptLockOwners: Set<String> = []
+        var seenActiveRecoveryOwners: Set<String> = []
 
         for recoveryDir in entries {
             var dirStat = stat()
@@ -1973,6 +1984,7 @@ public actor SaveVaultManager {
                         await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
                     } else {
                         corruptedJournal += 1
+                        seenActiveRecoveryOwners.insert(lockOwner)
                         barrierReason = "Save recovery journal (\(recoveryDir.lastPathComponent)) became unreadable — launches and vault mutations paused."
                     }
                     continue
@@ -1988,9 +2000,11 @@ public actor SaveVaultManager {
                         rolledBackApplying += 1
                     } catch {
                         // Rollback or terminal phase write failed -> keep recovery dir & lock intact!
+                        seenActiveRecoveryOwners.insert(lockOwner)
                         deferredApplying += 1
                     }
                 } else {
+                    seenActiveRecoveryOwners.insert(lockOwner)
                     deferredApplying += 1
                 }
 
@@ -2035,12 +2049,20 @@ public actor SaveVaultManager {
             }
         }
 
-        // Release any stale `corrupt-recovery-*` locks whose recovery directories have now been resolved/removed!
+        // Release any stale `corrupt-recovery-*` OR orphaned `recovery-*` locks whose recovery
+        // directories have been resolved or removed between passes!
         let staleCorruptOwners = activeCorruptLockOwners.subtracting(seenCorruptLockOwners)
         for staleOwner in staleCorruptOwners {
             await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
         }
         activeCorruptLockOwners = seenCorruptLockOwners
+
+        let allHeldPendingOwners = await sessionMonitor.pendingRecoveryLockOwners()
+        let livePendingOwners = seenCorruptLockOwners.union(seenActiveRecoveryOwners)
+        for orphanedOwner in allHeldPendingOwners.subtracting(livePendingOwners)
+            where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
+            await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
+        }
 
         lastCorruptedJournalCount = corruptedJournal
         if let reason = barrierReason {
@@ -2347,10 +2369,15 @@ public actor SaveVaultManager {
             .appendingPathComponent("\(snapshotID).json", isDirectory: false)
     }
 
-    /// Stores a blob durably with self-healing deduplication: if an existing blob fails SHA-256 verification,
-    /// overwrites it atomically with the verified `data`.
+    /// Stores a blob durably with symlink confinement and self-healing deduplication:
+    /// refuses any symlinked `blobs/` or `blobs/<ab>/` parent directory, and if an existing
+    /// blob fails SHA-256 verification, overwrites it atomically with the verified `data`.
     private func storeBlobDurably(data: Data, sha256: String, inRoot root: URL) throws {
-        let dest = blobURL(sha256: sha256, inRoot: root)
+        let canonicalRoot = URL(fileURLWithPath: root.path).resolvingSymlinksInPath().standardizedFileURL.path
+        let dest = try DurableFileIO.validatedFileURL(
+            relativePath: "blobs/\(String(sha256.prefix(2)))/\(sha256)",
+            insideCanonicalRoot: canonicalRoot
+        )
         if FileManager.default.fileExists(atPath: dest.path) {
             try DurableFileIO.assertLocalAndMaterialized(at: dest)
             if let existingSHA = try? DurableFileIO.sha256File(at: dest), existingSHA == sha256 {

@@ -421,6 +421,8 @@ struct AchievementsAndSaveVaultTests {
             gameID: snesGame.id,
             launchArgs: [
                 "-c/tmp/evil1.cfg",
+                "-c\u{0301}combining.cfg",
+                "--save", "-s", "-c", "/tmp/evil-long-short-smuggle.cfg",
                 "-vc/tmp/evil-grouped.cfg",
                 "-vc", "/tmp/evil-grouped-next.cfg",
                 "-Hc/tmp/evil-host-grouped.cfg",
@@ -1064,6 +1066,13 @@ struct AchievementsAndSaveVaultTests {
         let idMacA = SaveRootIDGenerator.customRootID(expandedPath: "/Users/alice/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/alice"))
         let idMacB = SaveRootIDGenerator.customRootID(expandedPath: "/Users/bob/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/bob"))
         #expect(idMacA == idMacB)
+        // Greek sigma (`Σ` vs `ς`) on case-insensitive APFS keeps identical rootID before and after deletion!
+        let sigmaDir = root.appendingPathComponent("Σ", isDirectory: true)
+        try FileManager.default.createDirectory(at: sigmaDir, withIntermediateDirectories: true)
+        let idSigmaBefore = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("ς").path)
+        try FileManager.default.removeItem(at: sigmaDir)
+        let idSigmaAfter = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("ς").path)
+        #expect(idSigmaBefore == idSigmaAfter)
 
         // Programmatic duplicate rootID throws cleanly in createSnapshot AND restoreSnapshot instead of trapping!
         let dupPlan = ResolvedSavePlan(gameID: gameB.id, specs: [
@@ -1112,13 +1121,21 @@ struct AchievementsAndSaveVaultTests {
         }
         #expect(await vault.currentVaultRoot() == symVault)
 
-        // Symlinked destination `manifests` directory MUST be rejected before writing any migrated files!
+        // Symlinked destination `manifests` OR unused symlinked `blobs/ff` shard MUST be rejected BEFORE switching!
         await vault.setVaultRoot(prevVault)
         let symDestVault = root.appendingPathComponent("SymDestVault", isDirectory: true)
         try FileManager.default.createDirectory(at: symDestVault, withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(atPath: symDestVault.appendingPathComponent("manifests").path, withDestinationPath: outsideDir.path)
         await #expect(throws: DurableIOError.self) {
             _ = try await vault.migrateVaultRoot(to: symDestVault)
+        }
+        #expect(await vault.currentVaultRoot() == prevVault)
+
+        let symShardDest = root.appendingPathComponent("SymShardDestVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: symShardDest.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: symShardDest.appendingPathComponent("blobs/ff").path, withDestinationPath: outsideDir.path)
+        await #expect(throws: DurableIOError.self) {
+            _ = try await vault.migrateVaultRoot(to: symShardDest)
         }
         #expect(await vault.currentVaultRoot() == prevVault)
 

@@ -1055,84 +1055,74 @@ public struct RetroArchRunner: GameRunner, Sendable {
         return specs
     }
 
-    /// Strips `-c`, attached `-c<path>`, grouped short flags containing `-c` (e.g. `-vc/path`,
-    /// `-Hc /path` per RetroArch 1.22.2's `getopt_long` short optstring), `--config`, `--appendconfig`,
-    /// and their unambiguous GNU `getopt_long` prefixes (`--conf*`, `--ap*`) from user/profile extra
-    /// arguments so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
-    /// Never stops scanning at `--` (because `romURL.path` is already passed before `extraArgs`, and
-    /// options like `-M -- -c /evil` or `--save -- -c /evil` would otherwise smuggle `-c` past `--`).
+    /// Strips `-c`, attached `-c<path>` (including combining Unicode marks via raw UTF-8 byte scanning,
+    /// matching `getopt_long`'s exact `char *` byte parser!), grouped short flags containing `-c`
+    /// (`-vc/path`, `-Hc /path`), `--config`, `--appendconfig`, and their unambiguous GNU `getopt_long`
+    /// prefixes (`--conf*`, `--ap*`) from EVERY token in user/profile extra arguments so they can never
+    /// override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
     private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
-        // Exact RetroArch 1.22.2 `getopt_long` short option string: `hs:fvVS:A:U:DN:d:e:P:R:M:HC:F:L:r:c:`
-        let noArgShortFlags: Set<Character> = ["h", "f", "v", "V", "D", "H"]
-        let argShortFlags: Set<Character> = ["s", "S", "A", "U", "N", "d", "e", "P", "R", "M", "C", "F", "L", "r"]
+        // Exact RetroArch 1.22.2 `getopt_long` no-arg short option bytes (`hs:fvVS:A:U:DN:d:e:P:R:M:HC:F:L:r:c:`)
+        let noArgShortBytes: Set<UInt8> = [
+            UInt8(ascii: "h"), UInt8(ascii: "f"), UInt8(ascii: "v"),
+            UInt8(ascii: "V"), UInt8(ascii: "D"), UInt8(ascii: "H"),
+        ]
+        let dashByte = UInt8(ascii: "-")
+        let cByte = UInt8(ascii: "c")
+        let eqByte = UInt8(ascii: "=")
+        let configBytes = Array("--config".utf8)
+        let appendConfigBytes = Array("--appendconfig".utf8)
+
         var result: [String] = []
         var i = 0
         while i < args.count {
             let arg = args[i]
-            if arg == "--" {
-                // Drop bare `--` in extraArgs so a preceding option value or sentinel cannot disable filtering
-                // or confuse RetroArch's option parsing after `romURL.path`.
-                i += 1
-                continue
-            }
-            // Long options `--config` (`--conf`+) and `--appendconfig` (`--ap`+) per RetroArch's option table
-            if arg.hasPrefix("--") {
-                let optPart: String
-                let hasEquals: Bool
-                if let eqIdx = arg.firstIndex(of: "=") {
-                    optPart = String(arg[..<eqIdx])
-                    hasEquals = true
-                } else {
-                    optPart = arg
-                    hasEquals = false
-                }
-                let isConfigOpt = optPart.count >= 6 && "--config".hasPrefix(optPart)
-                let isAppendConfigOpt = optPart.count >= 4 && "--appendconfig".hasPrefix(optPart)
+            let bytes = Array(arg.utf8)
+
+            // Long options: `--config` (`--conf`+, >= 6 bytes) and `--appendconfig` (`--ap`+, >= 4 bytes)
+            if bytes.count >= 4 && bytes[0] == dashByte && bytes[1] == dashByte {
+                let eqIdx = bytes.firstIndex(of: eqByte)
+                let optBytes = eqIdx.map { Array(bytes[..<$0]) } ?? bytes
+                let isConfigOpt = optBytes.count >= 6 && configBytes.starts(with: optBytes)
+                let isAppendConfigOpt = optBytes.count >= 4 && appendConfigBytes.starts(with: optBytes)
                 if isConfigOpt || isAppendConfigOpt {
-                    i += hasEquals ? 1 : 2
+                    i += (eqIdx != nil) ? 1 : 2
                     continue
                 }
                 result.append(arg)
                 i += 1
                 continue
             }
-            // Short option or grouped short options (e.g. `-c`, `-c/path`, `-vc/path`, `-Hc /path`)
-            if arg.hasPrefix("-") && arg.count >= 2 {
-                let body = Array(arg.dropFirst())
-                var safePrefix: [Character] = []
+
+            // Short option or grouped short options scanned strictly by raw UTF-8 bytes (`getopt_long` semantics!)
+            if bytes.count >= 2 && bytes[0] == dashByte && bytes[1] != dashByte {
+                var safePrefixBytes: [UInt8] = []
                 var strippedC = false
                 var cTakesNextArg = false
-                var consumesNextArgValue = false
-                for (idx, ch) in body.enumerated() {
-                    if ch == "c" {
+                for idx in 1..<bytes.count {
+                    let b = bytes[idx]
+                    if b == cByte {
                         strippedC = true
-                        cTakesNextArg = (idx == body.count - 1)
+                        cTakesNextArg = (idx == bytes.count - 1)
                         break
-                    } else if noArgShortFlags.contains(ch) {
-                        safePrefix.append(ch)
+                    } else if noArgShortBytes.contains(b) {
+                        safePrefixBytes.append(b)
                     } else {
-                        if argShortFlags.contains(ch) && idx == body.count - 1 {
-                            consumesNextArgValue = true
-                        }
+                        // Another short option that takes an argument consumes the remainder of this token.
+                        // Do NOT skip the next argv token (prevents `--save -s -c /evil` smuggling!).
                         break
                     }
                 }
                 if strippedC {
-                    if !safePrefix.isEmpty {
-                        result.append("-" + String(safePrefix))
+                    if !safePrefixBytes.isEmpty {
+                        result.append("-" + String(decoding: safePrefixBytes, as: UTF8.self))
                     }
                     i += cTakesNextArg ? 2 : 1
                     continue
                 }
-                result.append(arg)
-                if consumesNextArgValue && i + 1 < args.count {
-                    result.append(args[i + 1])
-                    i += 2
-                } else {
-                    i += 1
-                }
-                continue
             }
+
+            // Never stop scanning on `--` (preserves `--` when passed as an option value like `--save --`
+            // while still stripping any subsequent `-c` / `--config` / `--appendconfig`!).
             result.append(arg)
             i += 1
         }

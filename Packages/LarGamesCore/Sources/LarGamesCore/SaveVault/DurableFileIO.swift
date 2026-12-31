@@ -70,22 +70,28 @@ public enum SaveRootIDGenerator: Sendable {
         // 1. Deleting a leaf save folder under a symlinked parent (`Link/Saves`) keeps the SAME rootID (restorable!).
         // 2. Retargeting a custom symlink (`Link -> B`) produces a NEW rootID (blocking cross-folder overwrites!).
         // 3. Normalizing the user's home prefix to `~` keeps `~/...` custom paths portable across Macs!
-        // 4. Canonical NFC Unicode + case-folding on case-insensitive volumes (default macOS APFS) guarantees
-        //    typed case (`Link/saveleaf` vs on-disk `SaveLeaf`) hashes identically before and after leaf deletion!
+        // 4. Canonical NFC Unicode + full Unicode case-folding (`folding(options: .caseInsensitive, locale: nil)`)
+        //    on case-insensitive volumes guarantees EVERY APFS-equivalent spelling (e.g. `SaveLeaf`/`saveleaf`,
+        //    `Σ`/`ς`, NFC/NFD accents) hashes identically before and after leaf deletion!
         let resolved = DurableFileIO.resolveDeepestExistingPath(expandedPath)
         let resolvedHome = DurableFileIO.resolveDeepestExistingPath(homeDirectory.path)
-        var portableKey: String
-        if resolved == resolvedHome {
-            portableKey = "~"
-        } else if resolved.hasPrefix(resolvedHome + "/") {
-            portableKey = "~" + String(resolved.dropFirst(resolvedHome.count))
-        } else {
-            portableKey = resolved
-        }
-        portableKey = portableKey.precomposedStringWithCanonicalMapping
         let existingAnchor = DurableFileIO.deepestExistingAncestor(of: resolved)
-        if !DurableFileIO.isVolumeCaseSensitive(forPath: existingAnchor) {
-            portableKey = portableKey.lowercased()
+        let foldCase = !DurableFileIO.isVolumeCaseSensitive(forPath: existingAnchor)
+
+        func normalizeComponent(_ s: String) -> String {
+            let nfc = s.precomposedStringWithCanonicalMapping
+            return foldCase ? nfc.folding(options: .caseInsensitive, locale: nil) : nfc
+        }
+
+        let normPath = normalizeComponent(resolved)
+        let normHome = normalizeComponent(resolvedHome)
+        let portableKey: String
+        if normPath == normHome {
+            portableKey = "~"
+        } else if normPath.hasPrefix(normHome + "/") {
+            portableKey = "~" + String(normPath.dropFirst(normHome.count))
+        } else {
+            portableKey = normPath
         }
         let hash = DurableFileIO.sha256Data(Data(portableKey.utf8)).prefix(12)
         return "custom-\(hash)"

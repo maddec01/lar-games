@@ -521,6 +521,10 @@ public actor ProcessSessionMonitor {
         Set(externalLocks.values.filter(\.isPendingRecovery).map(\.gameID))
     }
 
+    public func pendingRecoveryLockOwners() -> Set<String> {
+        Set(externalLocks.values.filter(\.isPendingRecovery).map(\.ownerID))
+    }
+
     /// Sets or clears a global vault-recovery barrier (e.g. when a corrupted `.applying` journal
     /// cannot even identify its target `gameID`, pausing all launches and vault mutations safely).
     public func setGlobalVaultRecoveryBarrier(_ reason: String?) {
