@@ -4,68 +4,68 @@ All your games, native on Mac.
 
 Lar Games is a native Apple silicon Mac app for playing your entire Steam library (macOS and Windows) alongside your console and handheld emulators in one consistent interface — with unified playtime, Steam and RetroAchievements, automatic save backups, and a single display policy across everything you play.
 
-Install one app, sign in to Steam, point at your ROMs, and press Play.
+Install one app, point at your libraries or sign in to Steam, and press Play.
 
 ## What you get
 
-- **One library for everything you play.** Browse your native macOS Steam games, Windows Steam games, Nintendo Switch, PSP, Game Boy, and other emulated systems side by side with consistent artwork, filtering, and search.
-- **Zero-setup runtimes.** You never install Wine, CrossOver, or standalone emulators by hand, and Lar Games never hacks or patches your Mac Steam installation. Managed runtimes and emulator cores are downloaded, SHA-256 verified, and updated automatically on demand.
-- **Mac native first, Windows when needed.** Uses a game's native Apple silicon macOS build by default when available, and runs the Windows build through a managed native ARM64 Proton/FEX + Metal runtime when it isn't — with a per-game switch if you prefer the other version.
-- **Consistent display and windowing.** Pick how you want to play once:
+- **One library for everything you play.** Browse your native macOS Steam games, Windows Steam games, standalone macOS games, Nintendo Switch, PSP, Game Boy, GameCube/Wii, and other emulated systems side by side with consistent artwork, filtering, and search.
+- **Zero-setup runtimes.** Lar Games automatically detects local signed runtimes and emulators (including Protium's ARM64 runtime, RetroArch + libretro cores, PPSSPP, and Dolphin) and downloads pinned, SHA-256–verified runtimes and cores on demand when missing — without ever hacking or patching your Mac Steam installation.
+- **Mac native first, Windows when needed.** Uses a game's native Apple silicon macOS build by default when available, and runs the Windows build through an intact signed native ARM64 Proton/FEX + Metal runtime when it isn't — with a per-game switch if you prefer the other version.
+- **Consistent display and windowing.** Pick how you want to play once, with interactive visual previews in Settings:
   - **Desktop Window** — clean resizable macOS windows.
-  - **Fullscreen + Menu Bar** — borderless fullscreen that keeps the macOS menu bar visible and reachable across games and emulators.
+  - **Fullscreen + Menu Bar** — borderless/sized fullscreen below the macOS menu bar so the menu bar stays visible and reachable where supported (with transparent fallback badges when a runner approximates it).
   - **Couch Fullscreen** — edge-to-edge, controller-first mode built for a gamepad or TV.
-- **Unified playtime and achievements.** Every session is tracked the same way whether it runs natively, through the Windows runtime, or in an emulator. **Steam Achievements** and **RetroAchievements** (including Hardcore mode) appear together in one feed and per-game progress view.
-- **Unified Save Vault.** Automatically snapshots your saves when a game exits across macOS app folders, Wine prefixes, and emulator save directories. Browse timestamped history, roll back any save in one click, and keep everything locally on your Mac or synced via iCloud Drive (or Lar Server).
+- **Unified playtime and achievements.** Every session is tracked the same way (excluding Mac sleep) whether it runs natively, through the Windows runtime, or in an emulator. **Steam Achievements** and **RetroAchievements** (including Hardcore mode) appear together in one feed and per-game progress view.
+- **Unified Save Vault.** Automatically snapshots your saves when a game exits across macOS app folders, isolated Wine prefixes (using Ludusavi filesystem manifests), and emulator save directories. Browse timestamped history, roll back any save safely in one click (with automatic pre-restore safety snapshots and rollback protection), and keep everything locally on your Mac or synced via iCloud Drive (or Lar Server in the future).
 - **Controller-ready everywhere.** Navigate the library and launch games with DualSense, Xbox, or Nintendo controllers, with consistent bindings carried into every runner and emulator.
 
 ## Supported platforms
 
 | Platform | Runner | Achievements | Save Vault |
 | --- | --- | --- | --- |
-| **Steam (macOS)** | Native Apple silicon | Steam Achievements | Local + Ludusavi paths |
-| **Steam (Windows)** | Managed ARM64 Proton + FEX + Metal | Steam Achievements | Wine prefix + Ludusavi paths |
-| **Nintendo Switch** | Managed Switch emulator (Metal) | — | NAND save directory |
-| **PlayStation Portable** | Managed PPSSPP (Metal) | RetroAchievements | `PSP/SAVEDATA` |
-| **Game Boy / GBC / GBA** | Managed mGBA / libretro core | RetroAchievements | `.sav` / battery saves |
+| **Steam (macOS)** | Native Apple silicon | Steam Achievements (Web API) | Local + Ludusavi paths |
+| **Steam (Windows)** | Intact signed ARM64 Proton + FEX + Metal | Steam Achievements (Web API) | Isolated Wine prefix + Ludusavi paths |
+| **PlayStation Portable** | Managed or local PPSSPP (Metal) | RetroAchievements (sign in inside PPSSPP + RA feed sync) | `PSP/SAVEDATA` |
+| **Game Boy / GBC / GBA / Retro** | Managed or local RetroArch + libretro cores | RetroAchievements (automatic token handoff + feed sync) | Core save files & states |
+| **GameCube / Wii** | Managed or local Dolphin (Metal) | RetroAchievements (sign in inside Dolphin; GC/Wii matching planned) | GC/Wii save directories |
+| **Nintendo Switch** | Local Switch emulator (detection-only) | — | NAND save directory |
 
-Additional emulated systems plug into the same runner interface.
+Additional emulated systems plug into the same `GameRunner` interface.
 
 ## How it works
 
 Lar Games keeps the user experience simple by separating the native macOS app from the execution backends it orchestrates:
 
 ### 1. Managed runtimes and emulator cores
-Runtimes live in `~/Library/Application Support/Lar Games/Runtimes/`, pinned by version and verified against SHA-256 digests before use:
-- **Windows runtime:** Native ARM64 Proton + FEX (no Rosetta) paired with a modern Metal graphics stack (`DXMT` for Direct3D 10/11, `mtld3d` for Direct3D 9, Mesa `KosmicKrisp` + `vkd3d-proton` for Vulkan and Direct3D 12, and `Zink` for OpenGL 4.6).
-- **Emulators:** Pinned standalone emulators and libretro cores fetched on demand the first time you add or launch a game for that system, preconfigured with your controller, RetroAchievements credentials, and display policy.
+Runtimes live in `~/Library/Application Support/Lar Games/Runtimes/`, pinned by version in the signed app bundle's catalog and verified against SHA-256 digests (and code signatures where required) before use:
+- **Windows runtime:** Uses an intact signed native ARM64 Proton + FEX + Metal runtime (auto-detected from `/Applications/Protium.app/Contents/SharedSupport/runtime` or a verified managed install) paired with `DXMT` (D3D10/11), `mtld3d` (D3D9), Mesa `KosmicKrisp` + `vkd3d-proton` (Vulkan / D3D12), and `Zink` (OpenGL 4.6). Each game runs in an isolated Wine prefix.
+- **Emulators:** Automatically detects local RetroArch + cores, PPSSPP, Dolphin, and Switch emulators, and downloads pinned standalone emulators/cores on demand (Switch emulators are detection-only; users supply their own keys and firmware).
 
 ### 2. Steam integration without Steam hacks
-Lar Games connects directly to Valve's official depot and account protocols (supporting Steam Guard and QR sign-in) so it can list your library and download either the macOS or Windows build with a native progress UI.
+Lar Games discovers local Steam libraries strictly read-only (`libraryfolders.vdf` and `appmanifest_*.acf`) and supports installing macOS or Windows builds via a managed, SHA-256–verified Apple silicon `DepotDownloader` (supporting Steam Guard and QR sign-in) with native progress UI.
 
-At launch, Steamworks DRM, achievements, and stats are handled cleanly through a standard background Steam bridge (`lsteamclient` or a managed headless Steam session) — never by patching macOS Steam's `config.vdf`, reverse-engineering its AppInfo cache, or installing background launch guards.
+At launch, Steamworks DRM and achievements bridge cleanly to standard unmodified macOS Steam (`steam://` for native Steamworks titles, `lsteamclient` IPC for Windows titles) — never by patching macOS Steam's `config.vdf`, reverse-engineering its AppInfo cache, or installing background launch guards.
 
-### 3. Runner protocol and compatibility profiles
-Every platform backend implements the same small `Runner` contract:
-- `discover()` — find installed titles or ROMs.
-- `install()` — fetch depots or verify ROMs and prepare the prefix or core.
-- `launch(game, displayPolicy)` — apply environment variables, install scripts, controller bindings, and windowing rules, then run.
-- `savePaths(game)` — report the exact directories and files watched by the Save Vault.
+### 3. Runner protocol and allowlisted compatibility profiles
+Every platform backend implements the same `GameRunner` contract:
+- `install()` — fetch depots or prepare the runtime/core.
+- `prepareLaunch()` — deterministically build launch flags, allowlisted environment variables, display policy overrides, and exit tracking strategy.
+- `savePathSpecs()` — declare logical save roots watched by the Save Vault.
 
-Per-game fixes (graphics overrides, adapter spoofing, install script fallbacks, frame caps, emulator shaders) live in a plain, community-maintained JSON compatibility database so fixing a specific game doesn't require shipping a new app build.
+Per-game fixes (Metal/DXMT/`MTLD3D_CONFIG` tuning, frame caps, emulator core mappings) live in a plain, community-maintained JSON compatibility database with strict environment allowlisting so fixing a game never requires shipping a new app build.
 
 ### 4. Display policy engine
-Before launching any game, Lar Games translates your chosen display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) into the exact launch flags, emulator INI overrides, and Wine/Metal presentation settings for that runner. Individual games can override the global policy when a title needs special handling.
+Before launching any game, Lar Games translates your chosen display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) into the exact launch flags, temporary emulator config overrides, and Wine/Metal settings supported by that runner — and transparently shows when a runner uses an approximate fallback. Individual games can override the global policy in **Per-Game Overrides**.
 
-### 5. Save Vault and session tracking
-A single process monitor tracks active gameplay time uniformly across native apps, Windows processes, and emulators. When a session ends, Lar Games hash-diffs the game's save locations (using the open-source Ludusavi manifest database for PC titles and known paths for emulators) and writes a deduplicated snapshot to your Save Vault.
+### 5. Save Vault and zero-polling session tracking
+An event-driven session monitor (`NSWorkspace`, `DispatchSource`, and `wineserver -w`) tracks active gameplay time with zero idle polling and excludes Mac sleep. When a session ends and writes settle, Lar Games hash-diffs the game's save locations and writes a deduplicated SHA-256 snapshot to your Save Vault (ignoring unmounted external volumes so saves are never misread as deleted). Restoring any snapshot verifies all blobs, takes a pre-restore safety snapshot, and uses a crash-recoverable journal with automatic rollback on failure.
 
 ## Privacy and local-first design
 
 Lar Games follows the same principle as the rest of [Lar](https://lar.works): **software that stays home.**
 
-- Your library database, playtime history, compatibility overrides, and save snapshots stay on your Mac.
-- Steam and RetroAchievements credentials are stored in the macOS Keychain.
+- Your SQLite library database, playtime history, compatibility overrides, and save snapshots stay on your Mac (only immutable Save Vault blobs and manifests are written to an optional iCloud Drive or custom sync folder).
+- Steam Web API and RetroAchievements credentials are stored in the macOS Keychain (RetroAchievements passwords are exchanged once for a session token and discarded). When launching RetroArch with RetroAchievements enabled, `cheevos_username` and `cheevos_token` are passed via an isolated ephemeral `0600` `--config` file with `config_save_on_exit = "false"` that is deleted immediately on exit — leaving your real `retroarch.cfg` untouched even on manual save.
 - Network requests go only to the services you connect (Valve/Steam, RetroAchievements, artwork providers, and pinned runtime/emulator releases). There is no analytics, no tracking, and no Lar relay.
 
 ## Get started
@@ -73,17 +73,16 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
 1. Download **Lar Games** for Apple silicon from [GitHub Releases](https://github.com/maddec01/lar-games/releases).
    - Native macOS games and emulators require macOS 15+.
    - Windows Steam games via the native ARM64 FEX runtime require macOS 27+.
-2. Open Lar Games and sign in with your **Steam** account (and optionally **RetroAchievements**).
-3. Add any folders containing your console or handheld ROMs.
-4. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**).
-5. Pick a game and click **Install** or **Play** — Lar Games fetches the required runtime automatically on first launch.
+2. Open Lar Games — your existing local Steam libraries and emulators are detected automatically, or add your ROM folders and connect Steam / RetroAchievements in Settings.
+3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**).
+4. Pick a game and click **Install** or **Play**.
 
 ## Contributing
 
-Lar Games is open source. Report bugs, suggest improvements, or contribute per-game compatibility profiles in [Issues](https://github.com/maddec01/lar-games/issues).
+Lar Games is open source. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Report bugs, suggest improvements, or contribute per-game compatibility profiles in [Issues](https://github.com/maddec01/lar-games/issues).
 
 ## Credits and licence
 
 [MIT](LICENSE).
 
-Lar Games builds on the work of the open-source Mac gaming and emulation communities, including Valve's Proton, Wine, FEX, DXMT, mtld3d, Mesa KosmicKrisp, vkd3d-proton, Protium/Mach9, Ludusavi, RetroAchievements, and upstream emulator projects.
+Lar Games builds on the work of the open-source Mac gaming and emulation communities, including Valve's Proton, Wine, FEX, DXMT, mtld3d, Mesa KosmicKrisp, vkd3d-proton, Protium/Mach9, DepotDownloader, Ludusavi, RetroAchievements, Sparkle, and upstream emulator projects. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
