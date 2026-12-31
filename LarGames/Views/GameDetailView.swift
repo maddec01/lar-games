@@ -32,6 +32,18 @@ struct GameDetailView: View {
         libraryGame.override?.displayPolicy ?? appState.globalDisplayPolicy
     }
 
+    private var resolvedDisplay: ResolvedDisplayPolicy {
+        appState.resolvedDisplayPolicy(for: libraryGame)
+    }
+
+    private var activeSession: ActiveSessionState? {
+        appState.activeSession(for: libraryGame.id)
+    }
+
+    private var installProgressText: String? {
+        appState.installProgressByGameID[libraryGame.id]
+    }
+
     private var heroArtworkPath: String? {
         LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero], cacheRoot: appState.paths.artworkCacheDirectory)
     }
@@ -63,7 +75,11 @@ struct GameDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 26) {
-                    if let launchNote {
+                    if let active = activeSession {
+                        activeSessionBanner(active)
+                    } else if let progress = installProgressText {
+                        launchNoteBanner(progress)
+                    } else if let launchNote {
                         launchNoteBanner(launchNote)
                     }
 
@@ -148,11 +164,20 @@ struct GameDetailView: View {
     }
 
     private func triggerPrimaryAction() {
-        if let primary = libraryGame.primaryInstallation {
-            let target = primary.customExecutablePath ?? primary.executablePath ?? primary.installPath
-            launchNote = "Game launching is coming soon. Resolved target: \(target)"
-        } else {
-            launchNote = "Remote installation is coming soon."
+        if let active = activeSession {
+            Task {
+                if active.status == .launching {
+                    await appState.cancelLaunch(libraryGame.id, confirmAbort: false)
+                    launchNote = "Launch banner dismissed. Save Vault locks remain active until Steam starts and exits the game."
+                } else {
+                    await appState.stopGame(libraryGame.id)
+                    launchNote = "Stopping \(libraryGame.game.title)…"
+                }
+            }
+            return
+        }
+        Task {
+            launchNote = await appState.launchGame(libraryGame)
         }
     }
 
@@ -429,28 +454,48 @@ struct GameDetailView: View {
         let secondaryStroke: Color = isOverDarkHero ? .white.opacity(0.22) : Color.primary.opacity(0.12)
         let secondaryText: Color = isOverDarkHero ? .white : .primary
 
+        let primaryButtonFill: Color = (activeSession?.status == .running)
+            ? Color(red: 0.84, green: 0.22, blue: 0.22)
+            : LarTheme.brandFill
+        let primaryTitle: String = {
+            if let active = activeSession {
+                return active.status == .launching ? "Launching…" : "Stop"
+            }
+            if installProgressText != nil {
+                return "Installing…"
+            }
+            return libraryGame.isInstalled ? "Play" : "Install"
+        }()
+        let primaryIcon: String = {
+            if let active = activeSession {
+                return active.status == .launching ? "hourglass" : "stop.fill"
+            }
+            if installProgressText != nil {
+                return "arrow.down.circle"
+            }
+            return libraryGame.isInstalled ? "play.fill" : "arrow.down.circle"
+        }()
+
         let playButton = Button(action: triggerPrimaryAction) {
-            Label(
-                libraryGame.isInstalled ? "Play" : "Install",
-                systemImage: libraryGame.isInstalled ? "play.fill" : "arrow.down.circle"
-            )
-            .font(.headline)
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .foregroundStyle(.white)
-            .padding(.horizontal, 24)
-            .frame(height: 36)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(LarTheme.brandFill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
-            )
-            .shadow(color: LarTheme.brandFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
+            Label(primaryTitle, systemImage: primaryIcon)
+                .font(.headline)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+                .frame(height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(primaryButtonFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
+                )
+                .shadow(color: primaryButtonFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
         }
         .buttonStyle(.plain)
+        .disabled(installProgressText != nil)
 
         let favoriteButton = Button {
             Task { await appState.toggleFavorite(gameID: libraryGame.id) }
@@ -568,25 +613,114 @@ struct GameDetailView: View {
         )
     }
 
+    private func activeSessionBanner(_ session: ActiveSessionState) -> some View {
+        let isRunning = session.status == .running
+        let tint: Color = isRunning
+            ? (colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
+            : (colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
+
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(tint)
+                .frame(width: 8, height: 8)
+            Text(
+                isRunning
+                    ? "Running via \(runnerDisplayName(session.runnerID)) · Save container protected"
+                    : "Launching via \(runnerDisplayName(session.runnerID))…"
+            )
+            .font(.callout.weight(.medium))
+            .foregroundStyle(.primary)
+            Spacer()
+            if session.status == .launching {
+                Button("Cancel Launch") {
+                    Task { await appState.cancelLaunch(libraryGame.id, confirmAbort: true) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else {
+                Button("Stop Game") {
+                    Task { await appState.stopGame(libraryGame.id) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(tint.opacity(colorScheme == .dark ? 0.14 : 0.09))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func runnerDisplayName(_ runnerID: RunnerID) -> String {
+        switch runnerID {
+        case .nativeMacOS: return "Native macOS"
+        case .windowsProton: return "Windows ARM64 Proton/FEX"
+        case .retroArch: return "RetroArch"
+        case .ppsspp: return "PPSSPP"
+        case .dolphin: return "Dolphin"
+        case .switchMetal: return "Switch Emulator"
+        }
+    }
+
     /// Clean, non-redundant editorial metadata strip (playtime already shines in the hero!).
     private var overviewStrip: some View {
-        HStack(alignment: .top, spacing: 38) {
-            detailMetric(
-                label: "DISPLAY MODE",
-                value: effectiveDisplayPolicy.title,
-                caption: libraryGame.override?.displayPolicy != nil ? "Per-game override" : "Global default"
-            )
-            detailMetric(
-                label: "SAVE VAULT",
-                value: "Not Configured",
-                caption: "Automatic snapshots coming soon"
-            )
-            detailMetric(
-                label: "SOURCE",
-                value: sourceMetricValue,
-                caption: sourceMetricCaption
-            )
-            Spacer(minLength: 0)
+        let approxColor: Color = colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 38) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("DISPLAY MODE")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(0.8)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Text(effectiveDisplayPolicy.title)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if resolvedDisplay.support == .approximate {
+                            Text("Approximate")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(approxColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(approxColor.opacity(colorScheme == .dark ? 0.18 : 0.12)))
+                        }
+                    }
+                    Text(libraryGame.override?.displayPolicy != nil ? "Per-game override" : "Global default")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.bottom, 16)
+
+                detailMetric(
+                    label: "SAVE VAULT",
+                    value: "Not Configured",
+                    caption: "Automatic snapshots coming soon"
+                )
+                detailMetric(
+                    label: "SOURCE",
+                    value: sourceMetricValue,
+                    caption: sourceMetricCaption
+                )
+                Spacer(minLength: 0)
+            }
+
+            if let note = resolvedDisplay.note {
+                HStack(spacing: 7) {
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(approxColor)
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.bottom, 12)
+            }
         }
         .padding(.bottom, 4)
         .overlay(alignment: .bottom) { Divider() }

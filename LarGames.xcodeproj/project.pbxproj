@@ -22,6 +22,9 @@
 		B100000D0000000000000001 /* LarSingleLineText.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000D0000000000000001 /* LarSingleLineText.swift */; };
 		B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000E0000000000000001 /* AdaptiveShelfLayout.swift */; };
 		B100000F0000000000000001 /* ChangeArtworkSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000F0000000000000001 /* ChangeArtworkSheet.swift */; };
+		B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */; };
+		B10000140000000000000001 /* RuntimesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000140000000000000001 /* RuntimesView.swift */; };
+		B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000150000000000000001 /* ExecutablePickerSheet.swift */; };
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
@@ -43,6 +46,9 @@
 		B200000D0000000000000001 /* LarSingleLineText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarSingleLineText.swift; sourceTree = "<group>"; };
 		B200000E0000000000000001 /* AdaptiveShelfLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveShelfLayout.swift; sourceTree = "<group>"; };
 		B200000F0000000000000001 /* ChangeArtworkSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeArtworkSheet.swift; sourceTree = "<group>"; };
+		B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSessionBridgeImpl.swift; sourceTree = "<group>"; };
+		B20000140000000000000001 /* RuntimesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimesView.swift; sourceTree = "<group>"; };
+		B20000150000000000000001 /* ExecutablePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutablePickerSheet.swift; sourceTree = "<group>"; };
 		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
@@ -78,6 +84,7 @@
 				B70000030000000000000001 /* Brand */,
 				B70000050000000000000001 /* State */,
 				B70000060000000000000001 /* Controller */,
+				B70000080000000000000001 /* Services */,
 				B70000070000000000000001 /* Views */,
 				B20000100000000000000001 /* Assets.xcassets */,
 				B20000110000000000000001 /* Info.plist */,
@@ -111,6 +118,14 @@
 			path = Controller;
 			sourceTree = "<group>";
 		};
+		B70000080000000000000001 /* Services */ = {
+			isa = PBXGroup;
+			children = (
+				B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */,
+			);
+			path = Services;
+			sourceTree = "<group>";
+		};
 		B70000070000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
@@ -123,6 +138,8 @@
 				B200000D0000000000000001 /* LarSingleLineText.swift */,
 				B200000E0000000000000001 /* AdaptiveShelfLayout.swift */,
 				B200000F0000000000000001 /* ChangeArtworkSheet.swift */,
+				B20000140000000000000001 /* RuntimesView.swift */,
+				B20000150000000000000001 /* ExecutablePickerSheet.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -222,6 +239,9 @@
 				B100000D0000000000000001 /* LarSingleLineText.swift in Sources */,
 				B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */,
 				B100000F0000000000000001 /* ChangeArtworkSheet.swift in Sources */,
+				B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */,
+				B10000140000000000000001 /* RuntimesView.swift in Sources */,
+				B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
