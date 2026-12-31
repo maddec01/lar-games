@@ -62,9 +62,24 @@ public enum SaveRootIDGenerator: Sendable {
         return "ludusavi-\(variant.rawValue)-\(hash)"
     }
 
-    public static func customRootID(expandedPath: String) -> String {
-        let normalized = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
-        let hash = DurableFileIO.sha256Data(Data(normalized.utf8)).prefix(12)
+    public static func customRootID(
+        expandedPath: String,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String {
+        // Resolve symlinks so retargeting a custom symlink to another directory produces a NEW rootID
+        // (preventing cross-folder overwrites), while normalizing the user's home prefix to `~` so
+        // `~/...` custom paths remain portable across Macs with different usernames!
+        let resolved = URL(fileURLWithPath: expandedPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let resolvedHome = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        let portableKey: String
+        if resolved == resolvedHome {
+            portableKey = "~"
+        } else if resolved.hasPrefix(resolvedHome + "/") {
+            portableKey = "~" + String(resolved.dropFirst(resolvedHome.count))
+        } else {
+            portableKey = resolved
+        }
+        let hash = DurableFileIO.sha256Data(Data(portableKey.utf8)).prefix(12)
         return "custom-\(hash)"
     }
 }
@@ -406,7 +421,7 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
     public init(
         directoryPath: String,
         expectedVolumeUUID requiredUUID: String? = nil,
-        expectedIdentity requiredIdentity: FileSystemIdentity? = nil
+        expectedInode requiredInode: ino_t? = nil
     ) throws {
         guard DurableFileIO.isTargetVolumeMounted(forPath: directoryPath) else {
             throw DurableIOError.volumeUnmounted(path: directoryPath)
@@ -432,8 +447,9 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             throw DurableIOError.openFailed(path: actualPath, errno: code)
         }
 
-        if let requiredIdentity,
-           st.st_dev != requiredIdentity.dev || st.st_ino != requiredIdentity.ino {
+        // Cross-remount verification compares `volumeUUID` + `st_ino` (never `st_dev`, which macOS
+        // reassigns dynamically whenever an external APFS/ExFAT volume remounts!).
+        if let requiredInode, st.st_ino != requiredInode {
             Darwin.close(openedFD)
             throw DurableIOError.directoryIdentityChanged(path: actualPath)
         }

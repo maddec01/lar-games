@@ -137,8 +137,8 @@ public enum RetroAchievementsHasher: Sendable {
 
     // MARK: - Cartridge Hashers
 
-    /// NES (`rcheevos` v12.3.0 `rc_hash_nes`): skips ONLY the 16-byte `NES\x1A` iNES header and
-    /// hashes the entire remaining ROM payload (including any 512-byte trainer when present).
+    /// NES (`rcheevos` v12.3.0 `rc_hash_nes`): skips ONLY the 16-byte `NES\x1A` iNES header (or 16-byte
+    /// `FDS\x1A` Famicom Disk System header) and hashes the remaining payload (including any 512-byte trainer).
     private static func hashNES(at url: URL) throws -> String {
         let fh = try FileHandle(forReadingFrom: url)
         defer { try? fh.close() }
@@ -148,7 +148,12 @@ public enum RetroAchievementsHasher: Sendable {
             && header[1] == 0x45 // 'E'
             && header[2] == 0x53 // 'S'
             && header[3] == 0x1A
-        let skip: UInt64 = isINES ? 16 : 0
+        let isFDS = header.count >= 4
+            && header[0] == 0x46 // 'F'
+            && header[1] == 0x44 // 'D'
+            && header[2] == 0x53 // 'S'
+            && header[3] == 0x1A
+        let skip: UInt64 = (isINES || isFDS) ? 16 : 0
         return try hashRawStreaming(at: url, skipBytes: skip, maxBytes: nil)
     }
 

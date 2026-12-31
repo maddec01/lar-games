@@ -392,7 +392,7 @@ struct AchievementsAndSaveVaultTests {
         while [ "$#" -gt 0 ]; do
           case "$1" in
             --config) CFG="$2"; shift 2 ;;
-            -c*|--conf*|--append*) echo "FAIL:arg=$1" > "\(markerFile.path)"; exit 99 ;;
+            -c*|-*c*|--conf*|--ap*) echo "FAIL:arg=$1" > "\(markerFile.path)"; exit 99 ;;
             *) shift ;;
           esac
         done
@@ -419,7 +419,16 @@ struct AchievementsAndSaveVaultTests {
         let handoff = await service.buildRetroArchCredentialHandoff(hardcoreEnabled: true)
         let hostileOverride = GameOverride(
             gameID: snesGame.id,
-            launchArgs: ["-c/tmp/evil1.cfg", "--conf=/tmp/evil2.cfg", "--appendconfig", "/tmp/evil3.cfg", "--verbose"]
+            launchArgs: [
+                "-c/tmp/evil1.cfg",
+                "-vc/tmp/evil-grouped.cfg",
+                "-vc", "/tmp/evil-grouped-next.cfg",
+                "--conf=/tmp/evil2.cfg",
+                "--ap=/tmp/evil-abbrev.cfg",
+                "--app", "/tmp/evil-abbrev-next.cfg",
+                "--appendconfig", "/tmp/evil3.cfg",
+                "--verbose",
+            ]
         )
 
         let monitor = ProcessSessionMonitor(repository: repo, runtimeManager: rtManager, paths: paths)
@@ -954,16 +963,20 @@ struct AchievementsAndSaveVaultTests {
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-data")
         #expect(await vault.hasUnconsumedUndo(for: gameA.id) == true)
 
-        // 6. Crash DURING `.committingUndo` (after live files flipped) MUST finish forward on startup & NEVER roll back!
+        // 6. Crash DURING `.committingUndo` (after live files flipped):
+        //    - MUST ALREADY be recognized as consumed (preventing double-Undo before startup finishes!)
+        //    - MUST finish forward on startup & NEVER roll back!
         _ = try await vault.undoLastRestore(for: gameA.id, gameTitle: "Stardew Valley", approvedSavePlan: planA, faultInjection: .crashDuringCommittingUndo)
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
+        #expect(await vault.hasUnconsumedUndo(for: gameA.id) == false) // Already consumed via `.committingUndo` journal!
         let undoCommitReport = await vault.reconcilePendingRecoveriesOnStartup()
         #expect(undoCommitReport.promotedPendingCount == 1)
         #expect(undoCommitReport.rolledBackApplyingCount == 0)
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
         #expect(await vault.hasUnconsumedUndo(for: gameA.id) == false)
 
-        // 7. Replacement directory at the same path on the SAME volume MUST NOT be overwritten during recovery!
+        // 7. Replacement directory at the same path on the SAME volume MUST NOT be overwritten during recovery,
+        //    YET remounting the SAME volume under a different `st_dev` (same `volumeUUID` + `st_ino`) MUST roll back!
         try Data("A-before-replace".utf8).write(to: dirA.appendingPathComponent("a.sav"))
         await #expect(throws: SaveVaultError.self) {
             _ = try await vault.restoreSnapshot(snapA, approvedSavePlan: planA, faultInjection: .failDuringApplyAndRollback)
@@ -977,16 +990,60 @@ struct AchievementsAndSaveVaultTests {
         #expect(replaceReport.deferredApplyingCount == 1)
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "REPLACEMENT-DIR-DATA")
 
-        // Move original directory back -> concurrent overlapping recoveries MUST roll back cleanly & NEVER leak lock!
+        // Move original directory back AND rewrite `rootDeviceID` in the `.applying` journal to simulate macOS
+        // reassigning `st_dev` on external volume remount -> concurrent overlapping recoveries MUST roll back cleanly!
         try FileManager.default.removeItem(at: dirA)
         try FileManager.default.moveItem(at: movedOrig, to: dirA)
+        let recEntries = try FileManager.default.contentsOfDirectory(at: paths.restoreRecoveryDirectory, includingPropertiesForKeys: nil)
+        for recDir in recEntries {
+            let jURL = recDir.appendingPathComponent("restore-journal.json")
+            if var raw = try? String(contentsOf: jURL, encoding: .utf8) {
+                raw = raw.replacingOccurrences(of: #""rootDeviceID" : \d+"#, with: #""rootDeviceID" : 99999999"#, options: .regularExpression)
+                try Data(raw.utf8).write(to: jURL, options: .atomic)
+            }
+        }
         async let rA = vault.reconcilePendingRecoveriesOnStartup()
         async let rB = vault.reconcilePendingRecoveriesOnStartup()
         _ = await (rA, rB)
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-before-replace")
         #expect(!(await monitor.isGameLocked(gameA.id)))
 
-        // 8. Offline source vault migration MUST fail closed BEFORE switching `vaultRootURL`!
+        // 8. Undo MUST enforce current approved `globPatterns` (cannot write outside narrowed glob)!
+        let undoGlobDir = root.appendingPathComponent("UndoGlob", isDirectory: true)
+        try FileManager.default.createDirectory(at: undoGlobDir, withIntermediateDirectories: true)
+        try Data("old-v1".utf8).write(to: undoGlobDir.appendingPathComponent("OldName.srm"))
+        let oldGlobPlan = ResolvedSavePlan(gameID: gameA.id, specs: [SavePathSpec(rootID: "ug", path: undoGlobDir.path, isolation: .sharedDirectory, globPatterns: ["OldName.*"])])
+        guard case let .created(oldGlobSnap) = try await vault.createSnapshot(gameID: gameA.id, savePlan: oldGlobPlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Old glob snap failed")
+            return
+        }
+        try Data("old-v2".utf8).write(to: undoGlobDir.appendingPathComponent("OldName.srm"))
+        _ = try await vault.restoreSnapshot(oldGlobSnap, approvedSavePlan: oldGlobPlan)
+        let newGlobPlan = ResolvedSavePlan(gameID: gameA.id, specs: [SavePathSpec(rootID: "ug", path: undoGlobDir.path, isolation: .sharedDirectory, globPatterns: ["NewName.*"])])
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.undoLastRestore(for: gameA.id, gameTitle: "Stardew Valley", approvedSavePlan: newGlobPlan)
+        }
+        #expect(try String(contentsOf: undoGlobDir.appendingPathComponent("OldName.srm"), encoding: .utf8) == "old-v1")
+
+        // 9. Retargeting a custom symlink changes its `custom-<hash>` rootID (blocking cross-folder restore!),
+        //    AND `~`-normalized custom paths produce identical IDs across different Mac usernames!
+        let symTargetA = root.appendingPathComponent("SymTargetA", isDirectory: true)
+        let symTargetB = root.appendingPathComponent("SymTargetB", isDirectory: true)
+        try FileManager.default.createDirectory(at: symTargetA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symTargetB, withIntermediateDirectories: true)
+        let customLink = root.appendingPathComponent("CustomLink")
+        try FileManager.default.createSymbolicLink(atPath: customLink.path, withDestinationPath: symTargetA.path)
+        let idBeforeRetarget = SaveRootIDGenerator.customRootID(expandedPath: customLink.path)
+        try FileManager.default.removeItem(at: customLink)
+        try FileManager.default.createSymbolicLink(atPath: customLink.path, withDestinationPath: symTargetB.path)
+        let idAfterRetarget = SaveRootIDGenerator.customRootID(expandedPath: customLink.path)
+        #expect(idBeforeRetarget != idAfterRetarget)
+        let idMacA = SaveRootIDGenerator.customRootID(expandedPath: "/Users/alice/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/alice"))
+        let idMacB = SaveRootIDGenerator.customRootID(expandedPath: "/Users/bob/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/bob"))
+        #expect(idMacA == idMacB)
+
+        // 10. Offline / unreadable source vault migration MUST fail closed BEFORE switching `vaultRootURL`,
+        //     AND active global barrier MUST block `migrateVaultRoot`!
         let prevVault = await vault.currentVaultRoot()
         let offlineSource = URL(fileURLWithPath: "/Volumes/LAR_OFFLINE_MIGRATE_SRC_999/Vault")
         await vault.setVaultRoot(offlineSource)
@@ -995,6 +1052,18 @@ struct AchievementsAndSaveVaultTests {
             _ = try await vault.migrateVaultRoot(to: newDest)
         }
         #expect(await vault.currentVaultRoot() == offlineSource)
+
+        // Unreadable (`chmod 000`) source vault MUST fail migration even with zero SQLite rows!
+        let unreadableVault = root.appendingPathComponent("UnreadableVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: unreadableVault.appendingPathComponent("manifests"), withIntermediateDirectories: true)
+        try Data("orphan".utf8).write(to: unreadableVault.appendingPathComponent("manifests/orphan.json"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadableVault.path)
+        await vault.setVaultRoot(unreadableVault)
+        await #expect(throws: Error.self) {
+            _ = try await vault.migrateVaultRoot(to: newDest)
+        }
+        #expect(await vault.currentVaultRoot() == unreadableVault)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: unreadableVault.path)
 
         // Evicted `.icloud` blob inside source vault MUST also fail migration before switching!
         await vault.setVaultRoot(prevVault)
@@ -1006,5 +1075,16 @@ struct AchievementsAndSaveVaultTests {
         }
         #expect(await vault.currentVaultRoot() == prevVault)
         try FileManager.default.removeItem(at: icloudStub)
+
+        // Global barrier (unreadable `RestoreRecovery` dir) MUST fail closed & block `migrateVaultRoot`, then clear on restore!
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: paths.restoreRecoveryDirectory.path)
+        _ = await vault.reconcilePendingRecoveriesOnStartup()
+        #expect(await monitor.globalVaultRecoveryBarrier() != nil)
+        await #expect(throws: RunnerError.self) {
+            _ = try await vault.migrateVaultRoot(to: newDest)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.restoreRecoveryDirectory.path)
+        _ = await vault.reconcilePendingRecoveriesOnStartup()
+        #expect(await monitor.globalVaultRecoveryBarrier() == nil)
     }
 }

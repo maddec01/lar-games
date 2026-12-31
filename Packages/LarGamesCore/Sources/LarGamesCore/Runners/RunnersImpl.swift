@@ -1055,10 +1055,13 @@ public struct RetroArchRunner: GameRunner, Sendable {
         return specs
     }
 
-    /// Strips `-c`, attached `-c<path>`, `--config`, `--appendconfig`, and their GNU `getopt_long`
-    /// unique long-option prefixes (e.g. `--conf=...`, `--append=...`) from user/profile extra arguments
-    /// so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
+    /// Strips `-c`, attached `-c<path>`, grouped short flags containing `-c` (e.g. `-vc/path` or
+    /// `-vc /path` per RetroArch's `getopt_long` short optstring), `--config`, `--appendconfig`,
+    /// and their unambiguous GNU `getopt_long` prefixes (`--conf*`, `--ap*`) from user/profile extra
+    /// arguments so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
     private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
+        // RetroArch `getopt_long` short options that take NO argument (flags that can precede `c` in a group)
+        let noArgShortFlags: Set<Character> = ["h", "v", "f", "D", "F", "m", "n"]
         var result: [String] = []
         var i = 0
         var endOfOptions = false
@@ -1075,16 +1078,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 i += 1
                 continue
             }
-            // Case-sensitive short option `-c` (separate OR attached `-c/path/to.cfg`, preserving `-C`)
-            if arg == "-c" {
-                i += 2
-                continue
-            }
-            if arg.hasPrefix("-c") && arg.count > 2 {
-                i += 1
-                continue
-            }
-            // Long options `--config` / `--appendconfig` (and unambiguous GNU `getopt_long` prefixes)
+            // Long options `--config` (`--conf`+) and `--appendconfig` (`--ap`+) per RetroArch's option table
             if arg.hasPrefix("--") {
                 let optPart: String
                 let hasEquals: Bool
@@ -1096,9 +1090,38 @@ public struct RetroArchRunner: GameRunner, Sendable {
                     hasEquals = false
                 }
                 let isConfigOpt = optPart.count >= 6 && "--config".hasPrefix(optPart)
-                let isAppendConfigOpt = optPart.count >= 8 && "--appendconfig".hasPrefix(optPart)
+                let isAppendConfigOpt = optPart.count >= 4 && "--appendconfig".hasPrefix(optPart)
                 if isConfigOpt || isAppendConfigOpt {
                     i += hasEquals ? 1 : 2
+                    continue
+                }
+                result.append(arg)
+                i += 1
+                continue
+            }
+            // Short option or grouped short options (e.g. `-c`, `-c/path`, `-vc/path`, `-vc /path`)
+            if arg.hasPrefix("-") && arg.count >= 2 {
+                let body = Array(arg.dropFirst())
+                var safePrefix: [Character] = []
+                var strippedC = false
+                var cTakesNextArg = false
+                for (idx, ch) in body.enumerated() {
+                    if ch == "c" {
+                        strippedC = true
+                        cTakesNextArg = (idx == body.count - 1)
+                        break
+                    } else if noArgShortFlags.contains(ch) {
+                        safePrefix.append(ch)
+                    } else {
+                        // Another short option that takes an argument (e.g. `-C`, `-L`, `-s`) consumes the rest of `arg`
+                        break
+                    }
+                }
+                if strippedC {
+                    if !safePrefix.isEmpty {
+                        result.append("-" + String(safePrefix))
+                    }
+                    i += cTakesNextArg ? 2 : 1
                     continue
                 }
             }

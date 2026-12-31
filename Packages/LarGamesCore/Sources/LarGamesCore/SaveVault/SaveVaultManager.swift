@@ -207,6 +207,7 @@ public actor SaveVaultManager {
     private var reconcilePendingAgain = false
     private var reconcileWaiters: [CheckedContinuation<StartupRecoveryReport, Never>] = []
     private var lastCorruptedJournalCount = 0
+    private var activeCorruptLockOwners: Set<String> = []
 
     public func corruptedJournalCount() -> Int {
         lastCorruptedJournalCount
@@ -238,10 +239,14 @@ public actor SaveVaultManager {
     }
 
     /// Safely migrates ALL existing blobs and manifests from the current vault root to `newURL`
-    /// (requiring source vault availability, rejecting evicted `.icloud` stubs and enumeration errors,
-    /// and verifying EVERY blob referenced by SQLite manifests exists in `newURL`) BEFORE switching `vaultRootURL`.
+    /// (requiring source vault availability & readability, rejecting global recovery barrier, evicted
+    /// `.icloud` stubs, symlinks, and enumeration errors, and verifying EVERY blob referenced by SQLite
+    /// manifests exists in `newURL`) BEFORE switching `vaultRootURL`.
     public func migrateVaultRoot(to newURL: URL) async throws -> Int {
         await ensureStartupRecoveryCompleted()
+        if let barrier = await sessionMonitor.globalVaultRecoveryBarrier() {
+            throw RunnerError.saveContainerLocked(path: barrier)
+        }
         let oldRoot = vaultRootURL
         let oldNorm = oldRoot.standardizedFileURL.path
         let newNorm = newURL.standardizedFileURL.path
@@ -256,6 +261,9 @@ public actor SaveVaultManager {
 
         let fm = FileManager.default
         let allSnapshots = try await repository.fetchSaveSnapshots(gameID: nil)
+        guard vaultRootURL == oldRoot else {
+            throw SaveVaultError.vaultMigrationFailed("Vault location changed concurrently; please retry.")
+        }
         let requiredBlobs: Set<String> = Set(
             allSnapshots
                 .filter { $0.trigger != .undo }
@@ -263,16 +271,34 @@ public actor SaveVaultManager {
                 .flatMap { $0.files.map(\.blobSHA256) }
         )
 
-        if !requiredBlobs.isEmpty && !fm.fileExists(atPath: oldRoot.path) {
-            throw SaveVaultError.vaultUnavailable(oldNorm)
+        // Probe `oldRoot` strictly with POSIX `lstat` + `contentsOfDirectory` so an unreadable (`EACCES`)
+        // source vault is NEVER mistaken for an absent directory!
+        var oldRootStat = stat()
+        let oldRootStatRC = Darwin.lstat(oldRoot.path, &oldRootStat)
+        if oldRootStatRC == 0 {
+            _ = try fm.contentsOfDirectory(atPath: oldRoot.path)
+        } else {
+            let code = errno
+            if code != ENOENT {
+                throw DurableIOError.openFailed(path: oldRoot.path, errno: code)
+            }
+            if !requiredBlobs.isEmpty {
+                throw SaveVaultError.vaultUnavailable(oldNorm)
+            }
         }
 
         try DurableFileIO.createDirectoryDurably(at: newURL, mode: 0o755)
         var migratedCount = 0
 
-        // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs + I/O errors!)
+        // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks,
+        // AND permission/I/O errors — returning `[]` ONLY on genuine `ENOENT`!).
         func collectAllFilesStrictly(in rootDir: URL) throws -> [(relativePath: String, url: URL)] {
-            guard fm.fileExists(atPath: rootDir.path) else { return [] }
+            var rootSt = stat()
+            if Darwin.lstat(rootDir.path, &rootSt) != 0 {
+                let code = errno
+                if code == ENOENT { return [] }
+                throw DurableIOError.openFailed(path: rootDir.path, errno: code)
+            }
             var found: [(String, URL)] = []
             func walk(dir: URL, relPrefix: String) throws {
                 let names = try fm.contentsOfDirectory(atPath: dir.path)
@@ -1103,6 +1129,22 @@ public actor SaveVaultManager {
                 consumed.insert(id)
             }
         }
+        // Also scan durable local `.committingUndo` journals so a committed Undo whose SQLite insert
+        // failed/crashed is STILL recognized as consumed and can NEVER be executed twice!
+        let fm = FileManager.default
+        let baseDir = paths.restoreRecoveryDirectory
+        if fm.fileExists(atPath: baseDir.path),
+           let entries = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: nil) {
+            for dir in entries {
+                let jURL = dir.appendingPathComponent("restore-journal.json")
+                if let jData = try? Data(contentsOf: jURL),
+                   let journal = try? Self.decodeJournal(jData),
+                   journal.phase == .committingUndo,
+                   journal.gameID == gameID {
+                    consumed.insert(journal.targetSnapshotID)
+                }
+            }
+        }
         return consumed
     }
 
@@ -1199,16 +1241,17 @@ public actor SaveVaultManager {
         let undoID = UUID().uuidString.lowercased()
         let lockOwner = "undo-\(undoID)"
 
-        // Bind undo roots to approvedSavePlan if provided (preserving portability + preventing arbitrary writes)
+        // Bind undo roots AND current approved globPatterns to approvedSavePlan when provided
+        // so Undo can NEVER write or delete outside the current approved root or glob scope!
         let approvedByID = Dictionary(uniqueKeysWithValues: (approvedSavePlan?.specs ?? []).map { ($0.rootID, $0) })
-        let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String)] = try undoSet.roots.map { root in
+        let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])] = try undoSet.roots.map { root in
             if approvedSavePlan != nil {
                 guard let spec = approvedByID[root.rootID] else {
                     throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
                 }
-                return (root, spec.path)
+                return (root, spec.path, spec.globPatterns)
             }
-            return (root, root.canonicalPath)
+            return (root, root.canonicalPath, [])
         }
 
         try await sessionMonitor.acquireExternalLock(
@@ -1260,7 +1303,7 @@ public actor SaveVaultManager {
         undoID: String,
         gameID: String,
         undoSet: SaveUndoWriteSet,
-        resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String)],
+        resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])],
         blobSourceRoot: URL,
         usedLocalRecoveryCopy: Bool,
         faultInjection: RestoreFaultInjection,
@@ -1268,22 +1311,38 @@ public actor SaveVaultManager {
     ) async throws -> UndoRestoreOutcome {
         let fm = FileManager.default
         let filesToRestore = undoSet.overwrittenPaths + undoSet.prunedPaths
+        let rootInfoByID = Dictionary(uniqueKeysWithValues: resolvedRoots.map { ($0.root.rootID, $0) })
 
-        // Pre-flight BEFORE creating directories: validate volumes, paths, and verify ALL blobs!
+        // Pre-flight BEFORE creating directories: validate volumes, paths, approved globs, and verify ALL blobs!
         for item in resolvedRoots {
             guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
                 throw DurableIOError.volumeUnmounted(path: item.targetPath)
             }
         }
+        func verifyAllowedByCurrentGlob(rootID: String, relativePath: String) throws {
+            guard let item = rootInfoByID[rootID], !item.globPatterns.isEmpty else { return }
+            let checkPath = fm.fileExists(atPath: item.targetPath)
+                ? item.targetPath
+                : URL(fileURLWithPath: item.targetPath).deletingLastPathComponent().path
+            let caseInsensitive = !DurableFileIO.isVolumeCaseSensitive(forPath: checkPath)
+            let allowed = item.globPatterns.contains {
+                Self.matchesGlob(relativePath, pattern: $0, caseInsensitive: caseInsensitive)
+            }
+            if !allowed {
+                throw SaveVaultError.unapprovedSaveFile(rootID: rootID, relativePath: relativePath)
+            }
+        }
         var verifiedBlobs: [String: Data] = [:]
         for entry in filesToRestore {
             _ = try DurableFileIO.validatedRelativeComponents(entry.relativePath)
+            try verifyAllowedByCurrentGlob(rootID: entry.rootID, relativePath: entry.relativePath)
             if verifiedBlobs[entry.blobSHA256] == nil {
                 verifiedBlobs[entry.blobSHA256] = try loadAndVerifyBlob(sha256: entry.blobSHA256, fromRoot: blobSourceRoot)
             }
         }
         for created in undoSet.createdPaths {
             _ = try DurableFileIO.validatedRelativeComponents(created.relativePath)
+            try verifyAllowedByCurrentGlob(rootID: created.rootID, relativePath: created.relativePath)
         }
 
         var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
@@ -1672,10 +1731,31 @@ public actor SaveVaultManager {
     private func performSingleReconcilePass() async -> StartupRecoveryReport {
         let fm = FileManager.default
         let baseDir = paths.restoreRecoveryDirectory
-        guard fm.fileExists(atPath: baseDir.path),
-              let entries = try? fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
-            lastCorruptedJournalCount = 0
-            await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
+        var baseStat = stat()
+        if Darwin.lstat(baseDir.path, &baseStat) != 0 {
+            let code = errno
+            if code == ENOENT {
+                for staleOwner in activeCorruptLockOwners {
+                    await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
+                }
+                activeCorruptLockOwners.removeAll()
+                lastCorruptedJournalCount = 0
+                await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
+                return StartupRecoveryReport(
+                    discardedPreparingCount: 0,
+                    rolledBackApplyingCount: 0,
+                    deferredApplyingCount: 0,
+                    promotedPendingCount: 0,
+                    stillOfflinePromotionCount: 0,
+                    cleanedTerminalCount: 0,
+                    corruptedJournalCount: 0
+                )
+            }
+            // RestoreRecovery exists but cannot be stat'd (e.g. EACCES) -> FAIL CLOSED!
+            lastCorruptedJournalCount = max(1, lastCorruptedJournalCount)
+            await sessionMonitor.setGlobalVaultRecoveryBarrier(
+                "RestoreRecovery directory is unreadable (\(String(cString: strerror(code)))) — launches and vault mutations paused."
+            )
             return StartupRecoveryReport(
                 discardedPreparingCount: 0,
                 rolledBackApplyingCount: 0,
@@ -1683,7 +1763,27 @@ public actor SaveVaultManager {
                 promotedPendingCount: 0,
                 stillOfflinePromotionCount: 0,
                 cleanedTerminalCount: 0,
-                corruptedJournalCount: 0
+                corruptedJournalCount: lastCorruptedJournalCount
+            )
+        }
+
+        let entries: [URL]
+        do {
+            entries = try fm.contentsOfDirectory(at: baseDir, includingPropertiesForKeys: [.isDirectoryKey])
+        } catch {
+            // RestoreRecovery directory exists but cannot be read (e.g. chmod 000) -> FAIL CLOSED!
+            lastCorruptedJournalCount = max(1, lastCorruptedJournalCount)
+            await sessionMonitor.setGlobalVaultRecoveryBarrier(
+                "RestoreRecovery directory is unreadable (\(error.localizedDescription)) — launches and vault mutations paused."
+            )
+            return StartupRecoveryReport(
+                discardedPreparingCount: 0,
+                rolledBackApplyingCount: 0,
+                deferredApplyingCount: 0,
+                promotedPendingCount: 0,
+                stillOfflinePromotionCount: 0,
+                cleanedTerminalCount: 0,
+                corruptedJournalCount: lastCorruptedJournalCount
             )
         }
 
@@ -1695,6 +1795,7 @@ public actor SaveVaultManager {
         var cleanedTerminal = 0
         var corruptedJournal = 0
         var unidentifiableCorruptDir: String?
+        var seenCorruptLockOwners: Set<String> = []
 
         for recoveryDir in entries {
             var isDir: ObjCBool = false
@@ -1709,19 +1810,26 @@ public actor SaveVaultManager {
             }
 
             // If `restore-journal.json` EXISTS but fails to read or decode -> NEVER DELETE the backup directory,
-            // AND preserve safety locks (game-specific if `pre-restore-manifest.json` is intact, else global barrier)!
+            // AND preserve safety locks (game-specific ONLY if lock succeeds, else engage global barrier so we NEVER fail open)!
             guard let journalData = try? Data(contentsOf: journalURL),
                   var journal = try? Self.decodeJournal(journalData) else {
                 corruptedJournal += 1
+                let corruptOwner = "corrupt-recovery-\(recoveryDir.lastPathComponent)"
                 let siblingManifestURL = recoveryDir.appendingPathComponent("pre-restore-manifest.json")
                 if let mData = try? Data(contentsOf: siblingManifestURL),
                    let m = try? JSONDecoder().decode(SaveSnapshotManifest.self, from: mData) {
-                    try? await sessionMonitor.acquireExternalLock(
-                        ownerID: "corrupt-recovery-\(recoveryDir.lastPathComponent)",
-                        gameID: m.gameID,
-                        protectedSaveRoots: m.roots.map(\.canonicalPath),
-                        isPendingRecovery: true
-                    )
+                    do {
+                        try await sessionMonitor.acquireExternalLock(
+                            ownerID: corruptOwner,
+                            gameID: m.gameID,
+                            protectedSaveRoots: m.roots.map(\.canonicalPath),
+                            isPendingRecovery: true
+                        )
+                        seenCorruptLockOwners.insert(corruptOwner)
+                    } catch {
+                        // Could not lock game/shared container (e.g. another game currently holds it) -> fail CLOSED globally!
+                        unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                    }
                 } else {
                     unidentifiableCorruptDir = recoveryDir.lastPathComponent
                 }
@@ -1813,6 +1921,13 @@ public actor SaveVaultManager {
                 }
             }
         }
+
+        // Release any stale `corrupt-recovery-*` locks whose recovery directories have now been resolved/removed!
+        let staleCorruptOwners = activeCorruptLockOwners.subtracting(seenCorruptLockOwners)
+        for staleOwner in staleCorruptOwners {
+            await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
+        }
+        activeCorruptLockOwners = seenCorruptLockOwners
 
         lastCorruptedJournalCount = corruptedJournal
         if let badDir = unidentifiableCorruptDir {
@@ -1938,12 +2053,11 @@ public actor SaveVaultManager {
                   currentUUID == root.volumeUUID else {
                 return false
             }
-            // Enforce original directory `(st_dev, st_ino)` identity when recorded so renaming a save
-            // directory and placing a replacement directory at the same path NEVER overwrites the replacement!
-            if let expectedDev = root.rootDeviceID, let expectedIno = root.rootInode {
+            // Enforce original `volumeUUID` + `st_ino` (NEVER `st_dev`, which macOS reassigns dynamically
+            // when an external APFS/ExFAT volume remounts!). Still detects same-volume replacement directories!
+            if let expectedIno = root.rootInode {
                 var st = stat()
                 guard Darwin.lstat(root.canonicalPath, &st) == 0,
-                      UInt64(UInt32(bitPattern: st.st_dev)) == expectedDev,
                       UInt64(st.st_ino) == expectedIno else {
                     return false
                 }
@@ -1963,20 +2077,17 @@ public actor SaveVaultManager {
             throw SaveVaultError.injectedFault("Simulated I/O failure during rollback.")
         }
 
-        // Open and hold descriptors verified against each root's exact recorded `volumeUUID` AND `(st_dev, st_ino)`!
+        // Open and hold descriptors verified against each root's exact recorded `volumeUUID` AND `st_ino`!
         var descriptors: [String: HeldDirectoryDescriptor] = [:]
         defer {
             for d in descriptors.values { d.close() }
         }
         for root in journal.roots {
-            let expectedIdentity: FileSystemIdentity? = {
-                guard let dev = root.rootDeviceID, let ino = root.rootInode else { return nil }
-                return FileSystemIdentity(dev: dev_t(bitPattern: UInt32(truncatingIfNeeded: dev)), ino: ino_t(ino))
-            }()
+            let expectedInode: ino_t? = root.rootInode.map { ino_t($0) }
             descriptors[root.rootID] = try HeldDirectoryDescriptor(
                 directoryPath: root.canonicalPath,
                 expectedVolumeUUID: root.volumeUUID,
-                expectedIdentity: expectedIdentity
+                expectedInode: expectedInode
             )
         }
 
