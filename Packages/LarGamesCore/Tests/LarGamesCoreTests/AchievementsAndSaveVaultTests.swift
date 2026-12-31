@@ -1379,6 +1379,42 @@ struct AchievementsAndSaveVaultTests {
             #expect(code == EINVAL)
         }
 
+        // Search-only (`0111`) intermediate parent traversal via `O_SEARCH` fallback succeeds!
+        let searchOnlyParent = URL(fileURLWithPath: resolvedRoot).appendingPathComponent("SearchOnlyParent", isDirectory: true)
+        let searchOnlyLeaf = searchOnlyParent.appendingPathComponent("Leaf", isDirectory: true)
+        try FileManager.default.createDirectory(at: searchOnlyLeaf, withIntermediateDirectories: true)
+        try Data("ok".utf8).write(to: searchOnlyLeaf.appendingPathComponent("s.sav"))
+        #expect(Darwin.chmod(searchOnlyParent.path, 0o111) == 0)
+        defer { _ = Darwin.chmod(searchOnlyParent.path, 0o755) }
+        let searchDesc = try HeldDirectoryDescriptor(directoryPath: searchOnlyLeaf.path, rejectSymlinks: true)
+        defer { searchDesc.close() }
+        #expect(try searchDesc.enumerateSafeFiles(globPatterns: []) { _, _, _ in true } == ["s.sav"])
+        _ = Darwin.chmod(searchOnlyParent.path, 0o755)
+
+        // `fstatat` metadata failure (`EACCES` via deny-readattr ACL) MUST throw (never silently drop a save file)!
+        let aclFile = searchOnlyLeaf.appendingPathComponent("denied.sav")
+        try Data("secret".utf8).write(to: aclFile)
+        let chmodProc = Process()
+        chmodProc.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmodProc.arguments = ["+a", "everyone deny readattr", aclFile.path]
+        try chmodProc.run()
+        chmodProc.waitUntilExit()
+        defer {
+            let clearProc = Process()
+            clearProc.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            clearProc.arguments = ["-N", aclFile.path]
+            try? clearProc.run()
+            clearProc.waitUntilExit()
+        }
+        if chmodProc.terminationStatus == 0 {
+            do {
+                _ = try searchDesc.enumerateSafeFiles(globPatterns: []) { _, _, _ in true }
+                Issue.record("Expected openFailed(EACCES) when fstatat fails on a save file")
+            } catch DurableIOError.openFailed(_, errno: let code) {
+                #expect(code == EACCES)
+            }
+        }
+
         // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
         // with `.unapprovedSaveRoot` for createSnapshot, Restore, AND Undo before touching B!
         let staleLink = root.appendingPathComponent("StaleSymlinkRoot")

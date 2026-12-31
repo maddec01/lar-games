@@ -491,14 +491,15 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         path: String,
         createIfMissing: Bool,
         mode: mode_t
-    ) throws -> (fd: Int32, didCreateDirectory: Bool) {
+    ) throws -> (fd: Int32, didCreateLeafDirectory: Bool) {
         let normalized = DurableFileIO.lexicallyNormalizePath(path)
         let components = normalized.split(separator: "/").map(String.init)
         var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY)
         guard curFD >= 0 else {
             throw DurableIOError.openFailed(path: "/", errno: errno)
         }
-        var didCreate = false
+        var didCreateAny = false
+        var didCreateLeaf = false
         var createdParentsToSync: [(fd: Int32, path: String)] = []
         var prefix = ""
 
@@ -532,10 +533,13 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 if openErr == ENOENT && createIfMissing {
                     let mkdirRes = Darwin.mkdirat(curFD, comp, mode)
                     if mkdirRes == 0 {
-                        // Only treat this root as newly created when OUR `mkdirat` created it;
-                        // if another process created it concurrently (`EEXIST`), keep `didCreate`
-                        // unchanged so `expectedInode` is still enforced!
-                        didCreate = true
+                        // Track `didCreateLeaf` separately from `didCreateAny`: creating a missing
+                        // ancestor must NEVER skip `expectedInode` if another process created the
+                        // final save root concurrently (`EEXIST` on the final component)!
+                        didCreateAny = true
+                        if isFinalComponent {
+                            didCreateLeaf = true
+                        }
                         let parentDup = Darwin.dup(curFD)
                         if parentDup >= 0 {
                             createdParentsToSync.append((parentDup, parentPath))
@@ -568,14 +572,14 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 throw DurableIOError.openFailed(path: prefix, errno: openErr)
             }
 
-            if didCreate {
+            if didCreateAny {
                 try DurableFileIO.fullFsync(fd: curFD, pathForError: normalized)
                 for item in createdParentsToSync.reversed() {
                     try DurableFileIO.fullFsync(fd: item.fd, pathForError: item.path)
                 }
             }
             for item in createdParentsToSync { Darwin.close(item.fd) }
-            return (curFD, didCreate)
+            return (curFD, didCreateLeaf)
         } catch {
             for item in createdParentsToSync { Darwin.close(item.fd) }
             Darwin.close(curFD)
@@ -595,7 +599,7 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             throw DurableIOError.volumeUnmounted(path: directoryPath)
         }
         let openedFD: Int32
-        let didCreateDirectory: Bool
+        let didCreateLeafDirectory: Bool
         if rejectSymlinks {
             let result = try Self.openDirectoryNoFollow(
                 path: directoryPath,
@@ -603,14 +607,14 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 mode: mode
             )
             openedFD = result.fd
-            didCreateDirectory = result.didCreateDirectory
+            didCreateLeafDirectory = result.didCreateLeafDirectory
         } else {
             let resolved = URL(fileURLWithPath: directoryPath).resolvingSymlinksInPath().standardizedFileURL.path
             if createIfMissing && !FileManager.default.fileExists(atPath: resolved) {
                 try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: resolved, isDirectory: true), mode: mode)
-                didCreateDirectory = true
+                didCreateLeafDirectory = true
             } else {
-                didCreateDirectory = false
+                didCreateLeafDirectory = false
             }
             let fd = Darwin.open(resolved, O_RDONLY | O_DIRECTORY)
             guard fd >= 0 else {
@@ -636,8 +640,8 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
 
         // Cross-remount verification compares `volumeUUID` + `st_ino` (never `st_dev`, which macOS
         // reassigns dynamically whenever an external APFS/ExFAT volume remounts!).
-        // When `createIfMissing` freshly created a deleted root, skip the old-inode check.
-        if let requiredInode, !didCreateDirectory, st.st_ino != requiredInode {
+        // Skip the old-inode check ONLY when OUR `mkdirat` freshly created the final save root.
+        if let requiredInode, !didCreateLeafDirectory, st.st_ino != requiredInode {
             Darwin.close(openedFD)
             throw DurableIOError.directoryIdentityChanged(path: actualPath)
         }
@@ -764,7 +768,11 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 }
 
                 var st = stat()
-                guard Darwin.fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                if Darwin.fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+                    let statErr = errno
+                    if statErr == ENOENT { continue }
+                    throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relPath)", errno: statErr)
+                }
                 let fileType = st.st_mode & S_IFMT
                 if fileType == S_IFLNK {
                     continue
