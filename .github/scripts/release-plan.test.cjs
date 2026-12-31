@@ -181,18 +181,21 @@ test('a Nightly refuses to publish with a run number not newer than existing Nig
 });
 
 test('parses Sparkle 2 element and legacy attribute build numbers from appcast XML', () => {
-    const sparkle2Xml = `<rss><channel><!-- sparkle:version="999" --><item><sparkle:version>56</sparkle:version></item><item><sparkle:version>58</sparkle:version><enclosure url="x" length="1"/></item></channel></rss>`;
-    const legacyXml = `<rss><channel><item><enclosure url="x" sparkle:version="42"/></item></channel></rss>`;
-    const truncatedXml = `<rss><channel><item><sparkle:version>58</sparkle:version></item>`;
-    assert.equal(parseAppcastBuildVersion(sparkle2Xml), 58);
+    const ns = 'xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"';
+    const sparkle2Xml = `<?xml version="1.0" encoding="utf-8"?><rss version="2.0" ${ns}><channel><!-- <sparkle:version>999</sparkle:version> --><item><description><![CDATA[<sparkle:version>58</sparkle:version>]]></description><sparkle:version>60</sparkle:version><enclosure url="x" length="1"/></item><item><sparkle:version>56</sparkle:version></item></channel></rss>`;
+    const legacyXml = `<rss version="2.0" ${ns}><channel><item><enclosure url="x" sparkle:version="42"/></item></channel></rss>`;
+    const truncatedXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>58</sparkle:version></item>`;
+    const unclosedItemXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>56</sparkle:version></item><item><sparkle:version>60</sparkle:version></channel></rss>`;
+    assert.equal(parseAppcastBuildVersion(sparkle2Xml), 60);
     assert.equal(parseAppcastBuildVersion(legacyXml), 42);
-    assert.throws(() => parseAppcastBuildVersion('<rss><channel></channel></rss>'), /sparkle:version/);
-    assert.throws(() => parseAppcastBuildVersion(truncatedXml), /Malformed or truncated/);
+    assert.throws(() => parseAppcastBuildVersion(`<rss version="2.0" ${ns}><channel></channel></rss>`), /No <item>/);
+    assert.throws(() => parseAppcastBuildVersion(truncatedXml), /Malformed appcast\.xml/);
+    assert.throws(() => parseAppcastBuildVersion(unclosedItemXml), /Malformed appcast\.xml/);
 });
 
 test('evaluateNightlyFeedUpdate blocks rollback across deleted or incomplete newer Nightlies', () => {
     const makeAppcast = (build) =>
-        `<rss><channel><item><sparkle:version>${build}</sparkle:version></item></channel></rss>`;
+        `<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><item><sparkle:version>${build}</sparkle:version></item></channel></rss>`;
     const r57 = { tag_name: 'v0.1.0-nightly.20261023.57', ...COMPLETE_RELEASE };
     const r58Incomplete = {
         tag_name: 'v0.1.0-nightly.20261024.58',

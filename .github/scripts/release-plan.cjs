@@ -4,6 +4,8 @@
 // (https://github.com/pingdotgg/t3code).
 // Copyright (c) 2026 T3 Tools Inc. MIT License; the full notice is in THIRD_PARTY_NOTICES.md.
 
+const { execFileSync } = require('node:child_process');
+
 const NIGHTLY_TAG = /^v(?<version>\d+\.\d+\.\d+)-nightly\.(?<date>\d{8})\.(?<run>\d+)$/;
 
 function nightlyDate(now) {
@@ -21,43 +23,67 @@ function parseInfoPlistVersion(plistXml) {
     return match.groups.version.trim();
 }
 
-// Reads the highest numeric build number across <item> elements in a Sparkle appcast XML.
-// Strips XML comments, validates <rss>/<channel>/<item> closing structure, and supports both
-// Sparkle 2 <sparkle:version> elements and legacy <enclosure sparkle:version="..."> attributes.
+// Reads the highest numeric Sparkle build version across all <item> elements using Python's
+// standard-library W3C XML parser (xml.etree.ElementTree), rejecting malformed/truncated XML,
+// unclosed tags, CDATA-spoofed strings, and comments.
 function parseAppcastBuildVersion(appcastXml) {
-    if (typeof appcastXml !== 'string') {
-        throw new Error('appcast.xml content must be a string.');
-    }
-    const stripped = appcastXml.replace(/<!--[\s\S]*?-->/g, '');
-    if (stripped.includes('<!--')) {
-        throw new Error('Malformed appcast.xml: unclosed XML comment.');
-    }
-    const channelMatch = /<rss\b[^>]*>[\s\S]*?<channel\b[^>]*>([\s\S]*?)<\/channel>[\s\S]*?<\/rss>\s*$/.exec(stripped);
-    if (!channelMatch) {
-        throw new Error('Malformed or truncated appcast.xml: missing closing </channel> or </rss>.');
+    if (typeof appcastXml !== 'string' || appcastXml.trim().length === 0) {
+        throw new Error('Malformed or empty appcast.xml.');
     }
 
-    const builds = [];
-    const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/g;
-    let itemMatch;
-    while ((itemMatch = itemRegex.exec(channelMatch[1])) !== null) {
-        const body = itemMatch[1];
-        const elemMatch = /<sparkle:version>\s*(?<v>\d+)\s*<\/sparkle:version>/.exec(body);
-        if (elemMatch) {
-            builds.push(Number(elemMatch.groups.v));
-            continue;
+    const pyScript = `
+import sys, xml.etree.ElementTree as ET
+NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+try:
+    root = ET.fromstring(sys.stdin.read())
+except ET.ParseError as exc:
+    sys.stderr.write(f"Malformed appcast.xml: {exc}\\n")
+    sys.exit(1)
+if root.tag != "rss":
+    sys.stderr.write(f"Unexpected root element <{root.tag}>; expected <rss>.\\n")
+    sys.exit(1)
+channel = root.find("channel")
+if channel is None:
+    sys.stderr.write("Missing <channel> in appcast.xml.\\n")
+    sys.exit(1)
+items = channel.findall("item")
+if not items:
+    sys.stderr.write("No <item> elements found in appcast.xml.\\n")
+    sys.exit(1)
+builds = []
+for item in items:
+    val = None
+    ver_el = item.find(f"{{{NS}}}version")
+    if ver_el is not None and ver_el.text is not None:
+        val = ver_el.text.strip()
+    else:
+        enc = item.find("enclosure")
+        if enc is not None:
+            val = enc.attrib.get(f"{{{NS}}}version")
+            if val is not None:
+                val = val.strip()
+    if val is None or not val.isdigit():
+        sys.stderr.write("Missing or non-numeric sparkle:version in appcast <item>.\\n")
+        sys.exit(1)
+    builds.append(int(val))
+print(max(builds))
+`;
+
+    try {
+        const out = execFileSync('python3', ['-c', pyScript], {
+            input: appcastXml,
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+        }).trim();
+        const parsed = Number(out);
+        if (!Number.isInteger(parsed)) {
+            throw new Error(`Unexpected parsed build version "${out}".`);
         }
-        const enclosureMatch = /<enclosure\b[^>]*\bsparkle:version="(?<v>\d+)"[^>]*\/?>/.exec(body);
-        if (enclosureMatch) {
-            builds.push(Number(enclosureMatch.groups.v));
-        }
+        return parsed;
+    } catch (error) {
+        const stderr = error.stderr ? String(error.stderr).trim() : error.message;
+        throw new Error(stderr || 'Failed to parse appcast.xml.');
     }
-
-    if (builds.length === 0) {
-        throw new Error('Could not parse numeric <sparkle:version> from any <item> in appcast.xml.');
-    }
-
-    return Math.max(...builds);
 }
 
 // `git ls-remote --tags` lists an annotated tag twice; the `^{}` line holds the commit.
@@ -321,7 +347,6 @@ module.exports = {
 
 if (require.main === module) {
     const fs = require('node:fs');
-    const { execFileSync } = require('node:child_process');
     const { env } = process;
 
     if (process.argv[2] === '--check-feed') {
