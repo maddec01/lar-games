@@ -17,6 +17,12 @@ All your games, native on Mac.
 
 Settings displays interactive visual mockups illustrating each policy on a Mac display. Individual games may override the global policy inside the Per-Game Overrides sheet, and each game's detail view transparently displays if a runner falls back to an approximate mode.
 
+## Game & Console Artwork
+- Every game has four distinct artwork slots: `cover` (grid), `hero` (detail & Couch backdrop), `logo` (transparent overlay), and `icon` (compact rows / macOS apps), plus a per-game **Change Artwork** picker for candidate browsing, re-scraping, and custom local image overrides.
+- Users can switch grid aspect ratio in Settings between **Uniform 2:3 Posters** (default) and **Native Box Shapes** per console.
+- Settings → Artwork lets users enable/disable and prioritize artwork providers: zero-login local sources (Steam librarycache/custom grid, ROM sidecars, embedded ROM art, macOS `.icns`), Steam CDN, Libretro Thumbnails, and RetroAchievements media by default, plus optional Keychain-authenticated SteamGridDB, ScreenScraper, and IGDB providers.
+- Ships clean Lar-styled minimalist monochrome/tinted vector console glyphs (no trademarked logos committed in the public repo), optional local custom console art packs, procedural fallback cover cards, and a strictly local bounded `CGImageSource`-downsampled disk + `NSCache` memory cache.
+
 ## Compatibility Profiles & Per-Game Overrides
 - Default experience is clutter-free: bundled JSON compatibility profiles automatically supply per-game Metal/DXMT/`MTLD3D_CONFIG` tuning, launch flags, and emulator core mappings using a strict exact-key environment allowlist (runner-owned isolation variables are always applied last and cannot be overridden).
 - Power users can open **Per-Game Overrides** from any game's detail view to override:

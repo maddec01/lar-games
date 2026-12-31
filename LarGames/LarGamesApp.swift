@@ -4,49 +4,33 @@ import SwiftUI
 @main
 struct LarGamesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var appState = AppState()
+    @State private var gamepad = GamepadNavigator()
 
     var body: some Scene {
         WindowGroup("Lar Games") {
-            FoundationPlaceholderView()
+            MainWindowView(appState: appState, gamepad: gamepad)
+                .frame(minWidth: 880, minHeight: 560)
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)
-        .defaultSize(width: 1120, height: 740)
+        .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") {
                     appDelegate.checkForUpdates()
                 }
             }
-        }
-    }
-}
-
-private struct FoundationPlaceholderView: View {
-    private let capabilities = HostCapabilities.current
-
-    var body: some View {
-        VStack(spacing: 16) {
-            LarLockupView(fontSize: 32)
-            Text("All your games, native on Mac.")
-                .font(.title3)
-                .foregroundStyle(.secondary)
-            HStack(spacing: 12) {
-                Label(
-                    capabilities.supportsNativeAndEmulators ? "Native & Emulators Ready" : "Requires Apple silicon macOS 15+",
-                    systemImage: capabilities.supportsNativeAndEmulators ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                )
-                .foregroundStyle(capabilities.supportsNativeAndEmulators ? .green : .orange)
-                Label(
-                    capabilities.supportsWindowsARM64Runtime ? "ARM64 Windows Runtime Ready" : "Windows Runtime requires macOS 27+",
-                    systemImage: capabilities.supportsWindowsARM64Runtime ? "checkmark.circle.fill" : "info.circle"
-                )
-                .foregroundStyle(capabilities.supportsWindowsARM64Runtime ? .green : .secondary)
+            CommandGroup(after: .toolbar) {
+                Button("Rescan Library") {
+                    Task { await appState.scanLibrary() }
+                }
+                .keyboardShortcut("r", modifiers: .command)
             }
-            .font(.callout)
-            .padding(.top, 4)
         }
-        .frame(minWidth: 720, minHeight: 480)
-        .padding(32)
+
+        Settings {
+            SettingsView(appState: appState, appDelegate: appDelegate)
+        }
     }
 }
