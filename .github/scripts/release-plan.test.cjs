@@ -181,11 +181,13 @@ test('a Nightly refuses to publish with a run number not newer than existing Nig
 });
 
 test('parses Sparkle 2 element and legacy attribute build numbers from appcast XML', () => {
-    const sparkle2Xml = `<rss><channel><item><sparkle:version>58</sparkle:version><enclosure url="x" length="1"/></item></channel></rss>`;
-    const legacyXml = `<rss><channel><item><enclosure sparkle:version="42"/></item></channel></rss>`;
+    const sparkle2Xml = `<rss><channel><!-- sparkle:version="999" --><item><sparkle:version>56</sparkle:version></item><item><sparkle:version>58</sparkle:version><enclosure url="x" length="1"/></item></channel></rss>`;
+    const legacyXml = `<rss><channel><item><enclosure url="x" sparkle:version="42"/></item></channel></rss>`;
+    const truncatedXml = `<rss><channel><item><sparkle:version>58</sparkle:version></item>`;
     assert.equal(parseAppcastBuildVersion(sparkle2Xml), 58);
     assert.equal(parseAppcastBuildVersion(legacyXml), 42);
     assert.throws(() => parseAppcastBuildVersion('<rss><channel></channel></rss>'), /sparkle:version/);
+    assert.throws(() => parseAppcastBuildVersion(truncatedXml), /Malformed or truncated/);
 });
 
 test('evaluateNightlyFeedUpdate blocks rollback across deleted or incomplete newer Nightlies', () => {

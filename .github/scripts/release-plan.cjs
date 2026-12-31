@@ -21,16 +21,43 @@ function parseInfoPlistVersion(plistXml) {
     return match.groups.version.trim();
 }
 
-// Reads the numeric build number from a Sparkle appcast XML.
-// Sparkle 2 generate_appcast emits <sparkle:version>57</sparkle:version>; also accepts legacy attribute form.
+// Reads the highest numeric build number across <item> elements in a Sparkle appcast XML.
+// Strips XML comments, validates <rss>/<channel>/<item> closing structure, and supports both
+// Sparkle 2 <sparkle:version> elements and legacy <enclosure sparkle:version="..."> attributes.
 function parseAppcastBuildVersion(appcastXml) {
-    const elemMatch = /<sparkle:version>\s*(?<v>\d+)\s*<\/sparkle:version>/.exec(appcastXml);
-    if (elemMatch) return Number(elemMatch.groups.v);
+    if (typeof appcastXml !== 'string') {
+        throw new Error('appcast.xml content must be a string.');
+    }
+    const stripped = appcastXml.replace(/<!--[\s\S]*?-->/g, '');
+    if (stripped.includes('<!--')) {
+        throw new Error('Malformed appcast.xml: unclosed XML comment.');
+    }
+    const channelMatch = /<rss\b[^>]*>[\s\S]*?<channel\b[^>]*>([\s\S]*?)<\/channel>[\s\S]*?<\/rss>\s*$/.exec(stripped);
+    if (!channelMatch) {
+        throw new Error('Malformed or truncated appcast.xml: missing closing </channel> or </rss>.');
+    }
 
-    const attrMatch = /sparkle:version="(?<v>\d+)"/.exec(appcastXml);
-    if (attrMatch) return Number(attrMatch.groups.v);
+    const builds = [];
+    const itemRegex = /<item\b[^>]*>([\s\S]*?)<\/item>/g;
+    let itemMatch;
+    while ((itemMatch = itemRegex.exec(channelMatch[1])) !== null) {
+        const body = itemMatch[1];
+        const elemMatch = /<sparkle:version>\s*(?<v>\d+)\s*<\/sparkle:version>/.exec(body);
+        if (elemMatch) {
+            builds.push(Number(elemMatch.groups.v));
+            continue;
+        }
+        const enclosureMatch = /<enclosure\b[^>]*\bsparkle:version="(?<v>\d+)"[^>]*\/?>/.exec(body);
+        if (enclosureMatch) {
+            builds.push(Number(enclosureMatch.groups.v));
+        }
+    }
 
-    throw new Error('Could not parse numeric <sparkle:version> from appcast.xml.');
+    if (builds.length === 0) {
+        throw new Error('Could not parse numeric <sparkle:version> from any <item> in appcast.xml.');
+    }
+
+    return Math.max(...builds);
 }
 
 // `git ls-remote --tags` lists an annotated tag twice; the `^{}` line holds the commit.

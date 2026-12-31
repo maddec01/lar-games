@@ -137,8 +137,13 @@ jobs:
                   gh release download "$TAG" --pattern appcast.xml --dir "$RUNNER_TEMP" --clobber
 
                   current_feed_arg="NONE"
-                  has_feed_asset=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
-                  if [ "$has_feed_asset" -gt 0 ]; then
+                  feed_asset_count=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml")] | length' "$RUNNER_TEMP/all-releases.json")
+                  if [ "$feed_asset_count" -gt 0 ]; then
+                    valid_feed_count=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
+                    if [ "$valid_feed_count" -eq 0 ]; then
+                      echo "::error::nightly-feed already has an incomplete or zero-byte appcast.xml asset; repair it before updating."
+                      exit 1
+                    fi
                     mkdir -p "$RUNNER_TEMP/current-feed"
                     gh release download nightly-feed --pattern appcast.xml --dir "$RUNNER_TEMP/current-feed" --clobber
                     current_feed_arg="$RUNNER_TEMP/current-feed/appcast.xml"
@@ -263,8 +268,13 @@ jobs:
                   gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cs 'add // []' > "$RUNNER_TEMP/all-releases.json"
 
                   current_feed_arg="NONE"
-                  has_feed_asset=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
-                  if [ "$has_feed_asset" -gt 0 ]; then
+                  feed_asset_count=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml")] | length' "$RUNNER_TEMP/all-releases.json")
+                  if [ "$feed_asset_count" -gt 0 ]; then
+                    valid_feed_count=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
+                    if [ "$valid_feed_count" -eq 0 ]; then
+                      echo "::error::nightly-feed already has an incomplete or zero-byte appcast.xml asset; repair it before updating."
+                      exit 1
+                    fi
                     mkdir -p "$RUNNER_TEMP/current-feed"
                     gh release download nightly-feed --pattern appcast.xml --dir "$RUNNER_TEMP/current-feed" --clobber
                     current_feed_arg="$RUNNER_TEMP/current-feed/appcast.xml"
