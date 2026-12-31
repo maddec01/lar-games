@@ -64,14 +64,16 @@ struct GameOverridesSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 12) {
+                PlatformGlyphView(system: libraryGame.game.platformSystem, size: 18)
+                    .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Game Options")
-                        .font(.headline)
                     Text(libraryGame.game.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        .font(.headline)
                         .lineLimit(1)
+                    Text(libraryGame.game.platformSystem.displayName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Reset to Defaults") {
@@ -80,7 +82,8 @@ struct GameOverridesSheet: View {
                 .disabled(isSaving)
                 .controlSize(.small)
             }
-            .padding(16)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
 
             Divider()
 
@@ -144,7 +147,7 @@ struct GameOverridesSheet: View {
 
                 Section("Launch Arguments & Environment") {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Launch Arguments (one argument per line; spaces are preserved)")
+                        Text("Launch Arguments — one per line")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $launchArgsText)
@@ -161,7 +164,7 @@ struct GameOverridesSheet: View {
                     }
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Environment Variables (KEY=VALUE per line; validated against runner allowlist at launch)")
+                        Text("Environment Variables — KEY=VALUE per line")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $envVarsText)
@@ -180,7 +183,7 @@ struct GameOverridesSheet: View {
 
                 Section("Save Vault Paths") {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Custom Save Paths (one per line)")
+                        Text("Custom Save Paths — one per line")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         TextEditor(text: $customSavePathsText)
@@ -219,26 +222,18 @@ struct GameOverridesSheet: View {
                 Button("Cancel") { dismiss() }
                     .disabled(isSaving)
                     .keyboardShortcut(.cancelAction)
-                Button {
+                Button("Save Options") {
                     Task { await performSave() }
-                } label: {
-                    Text("Save Options")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(LarTheme.brandFill)
-                        )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
                 .disabled(isSaving)
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(16)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
         }
-        .frame(width: 560, height: 650)
+        .frame(width: 560, height: 640)
     }
 
     private func performSave() async {
@@ -305,7 +300,8 @@ struct GameOverridesSheet: View {
         saveError = nil
         defer { isSaving = false }
 
-        let error = await onReset(targetInstallation?.id)
+        // Pass `nil` so Reset to Defaults clears machine-local custom paths across all builds of this game.
+        let error = await onReset(nil)
         if let error {
             saveError = error
         } else {

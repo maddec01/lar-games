@@ -19,7 +19,7 @@ Settings displays interactive visual mockups illustrating each policy on a Mac d
 
 ## Game & Console Artwork
 - Every game has four distinct artwork slots: `cover` (grid), `hero` (detail & Couch backdrop), `logo` (transparent overlay), and `icon` (compact rows / macOS apps), plus a per-game **Change Artwork** picker for candidate browsing, re-scraping, and custom local image overrides.
-- Users can switch grid aspect ratio in Settings between **Uniform 2:3 Posters** (default) and **Native Box Shapes** per console.
+- Users can switch grid layout in Settings (or the toolbar View menu) between **Adaptive Shelf** (default — equal-row-height shelf preserving each cover's natural box proportions without cropping) and **Uniform 2:3 Posters** (consistent poster frames with fitted blurred backdrops for mismatched art).
 - Settings → Artwork lets users enable/disable and prioritize artwork providers: zero-login local sources (Steam librarycache/custom grid, ROM sidecars, embedded ROM art, macOS `.icns`), Steam CDN, Libretro Thumbnails, and RetroAchievements media by default, plus optional Keychain-authenticated SteamGridDB, ScreenScraper, and IGDB providers.
 - Ships clean Lar-styled minimalist monochrome/tinted vector console glyphs (no trademarked logos committed in the public repo), optional local custom console art packs, procedural fallback cover cards, and a strictly local bounded `CGImageSource`-downsampled disk + `NSCache` memory cache.
 

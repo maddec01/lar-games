@@ -3,14 +3,17 @@ import LarGamesCore
 import SwiftUI
 
 /// Lightweight AppKit bridge that registers the main window reference with `GamepadNavigator`
-/// so controller input is strictly scoped to the main library window (never Settings or modal sheets).
+/// (strictly scoping controller input to the main library window) and cleanly hides/restores
+/// macOS traffic lights when entering or exiting chrome-free Couch Mode.
 private struct MainWindowRegistrar: NSViewRepresentable {
+    let isCouchModeActive: Bool
     let onWindow: @MainActor (NSWindow) -> Void
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
         DispatchQueue.main.async {
             if let window = view.window {
+                applyChrome(to: window)
                 onWindow(window)
             }
         }
@@ -19,7 +22,30 @@ private struct MainWindowRegistrar: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         if let window = nsView.window {
+            applyChrome(to: window)
             onWindow(window)
+        }
+    }
+
+    @MainActor
+    private func applyChrome(to window: NSWindow) {
+        for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(buttonType)?.isHidden = isCouchModeActive
+        }
+        window.titleVisibility = isCouchModeActive ? .hidden : .visible
+        window.titlebarAppearsTransparent = isCouchModeActive
+    }
+}
+
+private struct ConditionalSearchableModifier: ViewModifier {
+    let isEnabled: Bool
+    @Binding var text: String
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.searchable(text: $text, placement: .toolbar, prompt: "Search games")
+        } else {
+            content
         }
     }
 }
@@ -28,11 +54,23 @@ struct MainWindowView: View {
     @Bindable var appState: AppState
     @Bindable var gamepad: GamepadNavigator
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var visibilityBeforeCouch: NavigationSplitViewVisibility?
     @State private var detailGameID: String?
+    @State private var couchDetailGameID: String?
     @State private var packedRows: [ShelfRow] = []
     @State private var detailConfirmTrigger: Int = 0
+
+    init(
+        appState: AppState,
+        gamepad: GamepadNavigator,
+        initialDetailGameID: String? = nil
+    ) {
+        self.appState = appState
+        self.gamepad = gamepad
+        _detailGameID = State(initialValue: initialDetailGameID)
+    }
 
     private var activeNavigationTitle: String {
         if appState.isCouchModeActive { return "" }
@@ -58,14 +96,10 @@ struct MainWindowView: View {
             if appState.isCouchModeActive {
                 CouchModeOverlayView(
                     appState: appState,
-                    onOpenDetail: { game in
-                        appState.selectedGameID = game.id
-                        detailGameID = game.id
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            appState.isCouchModeActive = false
-                        }
-                    },
+                    couchDetailGameID: $couchDetailGameID,
+                    confirmTrigger: detailConfirmTrigger,
                     onExit: {
+                        couchDetailGameID = nil
                         withAnimation(.easeInOut(duration: 0.2)) {
                             appState.isCouchModeActive = false
                         }
@@ -85,10 +119,25 @@ struct MainWindowView: View {
                     }
                     .navigationTitle(activeNavigationTitle)
                     .navigationSubtitle(activeNavigationSubtitle)
+                    .toolbarBackgroundVisibility(
+                        (detailGameID != nil && colorScheme == .dark) ? .hidden : .automatic,
+                        for: .windowToolbar
+                    )
                 }
                 .navigationSplitViewStyle(.balanced)
-                .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games or systems")
+                .modifier(ConditionalSearchableModifier(isEnabled: detailGameID == nil, text: $appState.searchText))
                 .toolbar {
+                    if detailGameID != nil {
+                        ToolbarItem(placement: .navigation) {
+                            Button {
+                                detailGameID = nil
+                            } label: {
+                                Label("Back", systemImage: "chevron.left")
+                            }
+                            .help("Back to \(appState.selectedSection.title)")
+                        }
+                    }
+
                     ToolbarItemGroup(placement: .primaryAction) {
                         if !gamepad.connectedControllerNames.isEmpty {
                             Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
@@ -101,6 +150,7 @@ struct MainWindowView: View {
                         }
 
                         Button {
+                            couchDetailGameID = nil
                             withAnimation(.easeInOut(duration: 0.22)) {
                                 appState.isCouchModeActive = true
                             }
@@ -113,17 +163,49 @@ struct MainWindowView: View {
                 }
             }
         }
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.rightArrow) {
+            handleGamepadCommand(.moveRight)
+            return .handled
+        }
+        .onKeyPress(.leftArrow) {
+            handleGamepadCommand(.moveLeft)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            handleGamepadCommand(.moveDown)
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            handleGamepadCommand(.moveUp)
+            return .handled
+        }
+        .onKeyPress(.return) {
+            handleGamepadCommand(.confirm)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            if appState.isCouchModeActive || detailGameID != nil {
+                handleGamepadCommand(.back)
+                return .handled
+            }
+            return .ignored
+        }
         .onChange(of: appState.isCouchModeActive) { _, isCouch in
             if isCouch {
                 visibilityBeforeCouch = columnVisibility
                 columnVisibility = .detailOnly
-            } else if let prior = visibilityBeforeCouch {
-                columnVisibility = prior
-                visibilityBeforeCouch = nil
+            } else {
+                couchDetailGameID = nil
+                if let prior = visibilityBeforeCouch {
+                    columnVisibility = prior
+                    visibilityBeforeCouch = nil
+                }
             }
         }
         .background(
-            MainWindowRegistrar { window in
+            MainWindowRegistrar(isCouchModeActive: appState.isCouchModeActive) { window in
                 gamepad.mainWindow = window
             }
         )
@@ -276,12 +358,16 @@ struct MainWindowView: View {
         .tag(section)
     }
 
+    /// Uses native `Label` with `PlatformGlyphView` in the `icon:` slot so Platform text aligns to the
+    /// exact same horizontal column as `Library` and `Tools` rows and inherits sidebar icon tinting + selection inversion.
     private func sidebarPlatformRow(_ system: PlatformSystem, count: Int) -> some View {
-        HStack(spacing: 8) {
-            PlatformGlyphView(system: system, size: 15)
-                .foregroundStyle(.secondary)
-            Text(system.displayName)
-                .lineLimit(1)
+        HStack {
+            Label {
+                Text(system.displayName)
+                    .lineLimit(1)
+            } icon: {
+                PlatformGlyphView(system: system, size: 15)
+            }
             Spacer()
             if count > 0 {
                 Text("\(count)")
@@ -346,6 +432,25 @@ struct MainWindowView: View {
         let visible = appState.filteredGames
 
         if appState.isCouchModeActive {
+            if couchDetailGameID != nil {
+                switch command {
+                case .confirm:
+                    detailConfirmTrigger += 1
+                case .back:
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        couchDetailGameID = nil
+                    }
+                case .toggleCouchMode:
+                    couchDetailGameID = nil
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        appState.isCouchModeActive = false
+                    }
+                default:
+                    break
+                }
+                return
+            }
+
             switch command {
             case .moveRight:
                 moveLinearSelection(in: visible, delta: 1)
@@ -354,9 +459,8 @@ struct MainWindowView: View {
             case .confirm:
                 if let focused = Self.resolvedCouchFocus(in: visible, selectedGameID: appState.selectedGameID) {
                     appState.selectedGameID = focused.id
-                    detailGameID = focused.id
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        appState.isCouchModeActive = false
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        couchDetailGameID = focused.id
                     }
                 }
             case .back, .toggleCouchMode:
@@ -402,6 +506,7 @@ struct MainWindowView: View {
         case .previousSection:
             cycleSection(delta: -1)
         case .toggleCouchMode:
+            couchDetailGameID = nil
             withAnimation(.easeInOut(duration: 0.22)) {
                 appState.isCouchModeActive.toggle()
             }
@@ -427,33 +532,40 @@ struct MainWindowView: View {
         let next = (idx + delta + sections.count) % sections.count
         appState.selectedSection = sections[next]
         detailGameID = nil
+        couchDetailGameID = nil
         appState.selectedGameID = appState.filteredGames.first?.id
     }
 }
 
-/// Full-window controller-first Couch Mode experience (hides desktop chrome completely,
-/// renders ambient hero backdrop + equal-height natural-aspect cover shelf + crisp captions + TV-legible hints).
+/// Full-window chrome-free controller-first Couch Mode experience:
+/// - Zero desktop traffic lights or sidebar chrome
+/// - Vivid hero backdrop + equal-height natural-aspect cover carousel with flat baseline captions
+/// - Opening a game stays INSIDE Couch Mode (`CouchGameDetailOverlay`) until the user presses B/Esc or exits Couch Mode.
 private struct CouchModeOverlayView: View {
     @Bindable var appState: AppState
-    let onOpenDetail: (LibraryGame) -> Void
+    @Binding var couchDetailGameID: String?
+    let confirmTrigger: Int
     let onExit: () -> Void
 
     @State private var backdropImage: NSImage?
+    @State private var probedAspects: [String: Double] = [:]
+    @State private var couchLaunchNote: String?
 
     private let darkAccent = LarTheme.accent(for: .dark)
 
     var body: some View {
         let visibleGames = appState.filteredGames
-        let focusedGame = MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
+        let detailGame = couchDetailGameID.flatMap { id in appState.games.first { $0.id == id } }
+        let focusedGame = detailGame ?? MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
         let focusedHeroPath = focusedGame.flatMap { LocalImageCache.resolveLocalPath(for: $0.artwork[.hero]) }
         let focusedPalette = focusedGame.map { CollectorPalette.swatch(for: $0.game.syncID) }
 
         ZStack {
             LinearGradient(
                 colors: [
-                    Color(red: 0.06, green: 0.06, blue: 0.09),
-                    (focusedPalette?.bottom ?? Color(red: 0.10, green: 0.08, blue: 0.14)).opacity(0.85),
                     Color(red: 0.05, green: 0.05, blue: 0.08),
+                    (focusedPalette?.bottom ?? Color(red: 0.10, green: 0.08, blue: 0.14)).opacity(0.90),
+                    Color(red: 0.04, green: 0.04, blue: 0.07),
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
@@ -466,14 +578,14 @@ private struct CouchModeOverlayView: View {
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: geo.size.width, height: geo.size.height * 0.68)
+                        .frame(width: geo.size.width, height: geo.size.height * 0.72)
                         .clipped()
-                        .opacity(0.34)
+                        .opacity(0.46)
                         .mask(
                             LinearGradient(
                                 stops: [
                                     .init(color: .white, location: 0.0),
-                                    .init(color: .white.opacity(0.50), location: 0.55),
+                                    .init(color: .white.opacity(0.56), location: 0.52),
                                     .init(color: .clear, location: 1.0),
                                 ],
                                 startPoint: .top,
@@ -484,7 +596,7 @@ private struct CouchModeOverlayView: View {
                 .ignoresSafeArea()
             } else if let focusedPalette {
                 RadialGradient(
-                    colors: [focusedPalette.glow.opacity(0.22), Color.clear],
+                    colors: [focusedPalette.glow.opacity(0.28), Color.clear],
                     center: .topTrailing,
                     startRadius: 40,
                     endRadius: 680
@@ -492,17 +604,17 @@ private struct CouchModeOverlayView: View {
                 .ignoresSafeArea()
             }
 
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: 20) {
                 HStack {
                     LarLockupView(fontSize: 19)
                         .environment(\.colorScheme, .dark)
                     Spacer()
-                    Text(appState.selectedSection.title)
+                    Text(detailGame != nil ? "Game Details" : appState.selectedSection.title)
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.82))
+                        .foregroundStyle(.white.opacity(0.84))
                         .padding(.horizontal, 13)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(.white.opacity(0.10)))
+                        .background(Capsule().fill(.white.opacity(0.11)))
                     Button {
                         onExit()
                     } label: {
@@ -513,118 +625,21 @@ private struct CouchModeOverlayView: View {
                             .padding(.vertical, 5)
                             .background(
                                 Capsule()
-                                    .fill(.white.opacity(0.12))
-                                    .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.75))
+                                    .fill(.white.opacity(0.13))
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.75))
                             )
                     }
                     .buttonStyle(.plain)
-                    .keyboardShortcut(.cancelAction)
                 }
                 .padding(.horizontal, 40)
                 .padding(.top, 26)
 
                 Spacer(minLength: 4)
 
-                if let focusedGame {
-                    VStack(alignment: .leading, spacing: 9) {
-                        HStack(spacing: 7) {
-                            PlatformGlyphView(
-                                system: focusedGame.game.platformSystem,
-                                size: 15,
-                                color: darkAccent
-                            )
-                            Text(focusedGame.game.platformSystem.displayName)
-                                .font(.callout.weight(.semibold))
-                                .foregroundStyle(darkAccent)
-                        }
-
-                        Text(focusedGame.game.title)
-                            .font(.system(size: 40, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-
-                        HStack(spacing: 12) {
-                            Text(AppState.formatPlaytime(seconds: focusedGame.combinedPlaytimeSeconds))
-                            if focusedGame.isInstalled {
-                                Text("·")
-                                Text("Ready to Play")
-                            }
-                        }
-                        .font(.callout)
-                        .foregroundStyle(.white.opacity(0.75))
-
-                        HStack(spacing: 12) {
-                            Button {
-                                onOpenDetail(focusedGame)
-                            } label: {
-                                Label("Open Game", systemImage: "play.fill")
-                                    .font(.headline)
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 26)
-                                    .padding(.vertical, 11)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(LarTheme.brandFill)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .strokeBorder(.white.opacity(0.24), lineWidth: 0.75)
-                                    )
-                                    .shadow(color: LarTheme.brandFill.opacity(0.55), radius: 14, y: 5)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.top, 6)
-                    }
-                    .padding(.horizontal, 40)
-
-                    // Edge-to-edge equal-height natural-aspect carousel with crisp captions
-                    ScrollViewReader { proxy in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .bottom, spacing: 20) {
-                                ForEach(visibleGames) { item in
-                                    let isFocused = item.id == focusedGame.id
-                                    let rowHeight: CGFloat = isFocused ? 248 : 216
-                                    let aspect = couchAspect(for: item)
-                                    let cardWidth = max(124, floor(rowHeight * aspect))
-
-                                    Button {
-                                        appState.selectedGameID = item.id
-                                        onOpenDetail(item)
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 9) {
-                                            GameCoverArtworkView(
-                                                libraryGame: item,
-                                                width: cardWidth,
-                                                height: rowHeight,
-                                                isSelected: isFocused
-                                            )
-
-                                            Text(verbatim: item.game.title)
-                                                .font(isFocused ? .callout.weight(.semibold) : .caption.weight(.medium))
-                                                .foregroundStyle(isFocused ? .white : .white.opacity(0.72))
-                                                .larSingleLine()
-                                                .frame(width: cardWidth, alignment: .leading)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .id(item.id)
-                                }
-                            }
-                            .padding(.horizontal, 40)
-                            .padding(.vertical, 14)
-                        }
-                        .onAppear {
-                            proxy.scrollTo(focusedGame.id, anchor: .center)
-                        }
-                        .onChange(of: appState.selectedGameID) { _, newID in
-                            if let newID {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    proxy.scrollTo(newID, anchor: .center)
-                                }
-                            }
-                        }
-                    }
+                if let detailGame {
+                    couchDetailPanel(for: detailGame)
+                } else if let focusedGame {
+                    couchCarouselContent(visibleGames: visibleGames, focusedGame: focusedGame)
                 } else {
                     ContentUnavailableView(
                         "No Games in Section",
@@ -638,10 +653,15 @@ private struct CouchModeOverlayView: View {
                 Spacer(minLength: 4)
 
                 HStack(spacing: 24) {
-                    couchHint("D-Pad", label: "Browse")
-                    couchHint("A", label: "Open")
-                    couchHint("B / Esc", label: "Exit")
-                    couchHint("LB / RB", label: "Section")
+                    if detailGame != nil {
+                        couchHint("A", label: detailGame?.isInstalled == true ? "Play" : "Install")
+                        couchHint("B / Esc", label: "Back to Shelf")
+                    } else {
+                        couchHint("D-Pad", label: "Browse")
+                        couchHint("A", label: "Open")
+                        couchHint("B / Esc", label: "Exit")
+                        couchHint("LB / RB", label: "Section")
+                    }
                     Spacer()
                 }
                 .padding(.horizontal, 40)
@@ -649,6 +669,13 @@ private struct CouchModeOverlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .onChange(of: couchDetailGameID) { _, _ in
+            couchLaunchNote = nil
+        }
+        .onChange(of: confirmTrigger) { _, newValue in
+            guard newValue > 0, let detailGame else { return }
+            triggerCouchPlay(for: detailGame)
+        }
         .task(id: focusedHeroPath) {
             guard let path = focusedHeroPath else {
                 backdropImage = nil
@@ -658,6 +685,23 @@ private struct CouchModeOverlayView: View {
             guard !Task.isCancelled else { return }
             backdropImage = img
         }
+        .task(id: visibleGames.map(\.id).joined(separator: ",")) {
+            var updates: [String: Double] = [:]
+            for item in visibleGames {
+                guard let record = item.artwork[.cover] ?? item.artwork[.icon],
+                      record.width == nil || record.height == nil,
+                      let path = LocalImageCache.resolveLocalPath(for: record),
+                      probedAspects[item.id] == nil
+                else { continue }
+                if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
+                    guard !Task.isCancelled else { return }
+                    updates[item.id] = ratio
+                }
+            }
+            if !updates.isEmpty {
+                probedAspects.merge(updates) { _, new in new }
+            }
+        }
         .onAppear {
             if let resolved = MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID) {
                 appState.selectedGameID = resolved.id
@@ -665,11 +709,229 @@ private struct CouchModeOverlayView: View {
         }
     }
 
+    private func triggerCouchPlay(for game: LibraryGame) {
+        if let primary = game.primaryInstallation {
+            let target = primary.customExecutablePath ?? primary.executablePath ?? primary.installPath
+            couchLaunchNote = "Game launching is coming soon. Target: \(target)"
+        } else {
+            couchLaunchNote = "Remote installation is coming soon."
+        }
+    }
+
+    @ViewBuilder
+    private func couchCarouselContent(visibleGames: [LibraryGame], focusedGame: LibraryGame) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                PlatformGlyphView(
+                    system: focusedGame.game.platformSystem,
+                    size: 15,
+                    color: darkAccent
+                )
+                Text(focusedGame.game.platformSystem.displayName)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(darkAccent)
+            }
+
+            Text(focusedGame.game.title)
+                .font(.system(size: 42, weight: .bold))
+                .foregroundStyle(.white)
+                .lineLimit(2)
+
+            HStack(spacing: 12) {
+                Text(AppState.formatPlaytime(seconds: focusedGame.combinedPlaytimeSeconds))
+                if focusedGame.isInstalled {
+                    Text("·")
+                    Text("Ready to Play")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.white.opacity(0.76))
+
+            HStack(spacing: 12) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        couchDetailGameID = focusedGame.id
+                    }
+                } label: {
+                    Label("Open Game", systemImage: "play.fill")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(LarTheme.brandFill)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(.white.opacity(0.24), lineWidth: 0.75)
+                        )
+                        .shadow(color: LarTheme.brandFill.opacity(0.55), radius: 14, y: 5)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 6)
+        }
+        .padding(.horizontal, 40)
+
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .bottom, spacing: 20) {
+                    ForEach(visibleGames) { item in
+                        let isFocused = item.id == focusedGame.id
+                        let rowHeight: CGFloat = isFocused ? 248 : 216
+                        let aspect = couchAspect(for: item)
+                        let cardWidth = max(124, floor(rowHeight * aspect))
+
+                        Button {
+                            appState.selectedGameID = item.id
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                couchDetailGameID = item.id
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 9) {
+                                GameCoverArtworkView(
+                                    libraryGame: item,
+                                    width: cardWidth,
+                                    height: rowHeight,
+                                    isSelected: isFocused
+                                )
+
+                                // Uniform height & TV-legible size keep every card on a razor-flat horizontal baseline!
+                                Text(verbatim: item.game.title)
+                                    .font(.system(size: 13.5, weight: isFocused ? .semibold : .medium))
+                                    .foregroundStyle(isFocused ? .white : .white.opacity(0.74))
+                                    .larSingleLine()
+                                    .frame(width: cardWidth, height: 20, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .id(item.id)
+                    }
+                }
+                .padding(.horizontal, 40)
+                .padding(.vertical, 14)
+            }
+            .onAppear {
+                proxy.scrollTo(focusedGame.id, anchor: .center)
+            }
+            .onChange(of: appState.selectedGameID) { _, newID in
+                if let newID {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    private func couchDetailPanel(for game: LibraryGame) -> some View {
+        let aspect = couchAspect(for: game)
+        let cardHeight: CGFloat = 276
+        let cardWidth = max(150, floor(cardHeight * aspect))
+
+        return HStack(alignment: .center, spacing: 34) {
+            GameCoverArtworkView(
+                libraryGame: game,
+                width: cardWidth,
+                height: cardHeight,
+                isSelected: true
+            )
+
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    PlatformGlyphView(system: game.game.platformSystem, size: 16, color: darkAccent)
+                    Text(game.game.platformSystem.displayName)
+                        .font(.headline)
+                        .foregroundStyle(darkAccent)
+                }
+
+                Text(game.game.title)
+                    .font(.system(size: 44, weight: .bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+
+                HStack(spacing: 14) {
+                    Text(AppState.formatPlaytime(seconds: game.combinedPlaytimeSeconds))
+                    if let last = game.lastPlayedAt {
+                        Text("·")
+                        Text("Last played \(last.formatted(date: .abbreviated, time: .omitted))")
+                    }
+                    Text("·")
+                    Text((game.override?.displayPolicy ?? appState.globalDisplayPolicy).title)
+                }
+                .font(.callout)
+                .foregroundStyle(.white.opacity(0.76))
+
+                if let couchLaunchNote {
+                    Text(couchLaunchNote)
+                        .font(.callout)
+                        .foregroundStyle(.white.opacity(0.84))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.white.opacity(0.10)))
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        triggerCouchPlay(for: game)
+                    } label: {
+                        Label(game.isInstalled ? "Play" : "Install", systemImage: game.isInstalled ? "play.fill" : "arrow.down.circle")
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 28)
+                            .padding(.vertical, 12)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(LarTheme.brandFill))
+                            .shadow(color: LarTheme.brandFill.opacity(0.55), radius: 14, y: 5)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await appState.toggleFavorite(gameID: game.id) }
+                    } label: {
+                        Label(game.game.isFavorite ? "Favorited" : "Favorite", systemImage: game.game.isFavorite ? "star.fill" : "star")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            couchDetailGameID = nil
+                        }
+                    } label: {
+                        Label("Back to Shelf", systemImage: "chevron.left")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 6)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 40)
+    }
+
     private func couchAspect(for item: LibraryGame) -> CGFloat {
-        if let record = item.artwork[.cover] ?? item.artwork[.icon],
-           let path = LocalImageCache.resolveLocalPath(for: record),
-           let ratio = LocalImageCache.shared.imageAspectRatio(atPath: path) {
-            return CGFloat(min(max(ratio, 0.58), 2.15))
+        if let record = item.artwork[.cover] ?? item.artwork[.icon] {
+            if let w = record.width, let h = record.height, w > 0, h > 0 {
+                return CGFloat(min(max(Double(w) / Double(h), 0.58), 2.15))
+            }
+            if let probed = probedAspects[item.id] {
+                return CGFloat(min(max(probed, 0.58), 2.15))
+            }
+            if let path = LocalImageCache.resolveLocalPath(for: record),
+               let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
+                return CGFloat(min(max(cached, 0.58), 2.15))
+            }
         }
         return CGFloat(min(max(item.game.platformSystem.nativeBoxAspectRatio, 0.58), 2.15))
     }

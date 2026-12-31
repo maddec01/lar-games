@@ -3,8 +3,8 @@ import ImageIO
 import LarGamesCore
 import SwiftUI
 
-/// Lightweight local-file image loader with bounded NSCache, header-only aspect measurement,
-/// and CGImageSource downsampling.
+/// Lightweight local-file image loader with bounded NSCache, asynchronous header-only aspect probing,
+/// and CGImageSource downsampling. Never performs synchronous disk I/O on the main thread during layout.
 final class LocalImageCache: @unchecked Sendable {
     static let shared = LocalImageCache()
 
@@ -34,32 +34,34 @@ final class LocalImageCache: @unchecked Sendable {
         return nil
     }
 
-    /// Reads image pixel aspect ratio directly from file headers (`CGImageSourceCopyPropertiesAtIndex`)
-    /// without decoding pixels, so the adaptive shelf knows every cover's true proportions immediately.
-    func imageAspectRatio(atPath path: String) -> Double? {
+    /// Returns a cached aspect ratio purely from memory (zero disk I/O, safe in SwiftUI `body`).
+    func cachedAspectRatio(atPath path: String) -> Double? {
+        guard let cached = aspectCache.object(forKey: path as NSString) else { return nil }
+        let value = cached.doubleValue
+        return value > 0 ? value : nil
+    }
+
+    /// Reads image pixel aspect ratio off the main thread via `ImageHeaderProbe` and caches it in memory.
+    func probeAspectRatioAsync(atPath path: String) async -> Double? {
+        if let cached = cachedAspectRatio(atPath: path) {
+            return cached
+        }
         let key = path as NSString
-        if let cached = aspectCache.object(forKey: key) {
-            let value = cached.doubleValue
-            return value > 0 ? value : nil
-        }
-        let url = URL(fileURLWithPath: path)
-        if url.pathExtension.lowercased() == "app" {
-            aspectCache.setObject(NSNumber(value: 1.0), forKey: key)
-            return 1.0
-        }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? Double,
-              let h = props[kCGImagePropertyPixelHeight] as? Double,
-              w > 0, h > 0
-        else {
-            aspectCache.setObject(NSNumber(value: 0.0), forKey: key)
-            return nil
-        }
-        let orientation = (props[kCGImagePropertyOrientation] as? Int) ?? 1
-        let ratio = (orientation >= 5 && orientation <= 8) ? (h / w) : (w / h)
-        aspectCache.setObject(NSNumber(value: ratio), forKey: key)
-        return ratio
+        return await Task.detached(priority: .utility) { [aspectCache] () -> Double? in
+            if Task.isCancelled { return nil }
+            let url = URL(fileURLWithPath: path)
+            if url.pathExtension.lowercased() == "app" {
+                aspectCache.setObject(NSNumber(value: 1.0), forKey: key)
+                return 1.0
+            }
+            guard let dims = ImageHeaderProbe.pixelDimensions(atPath: path), dims.width > 0, dims.height > 0 else {
+                aspectCache.setObject(NSNumber(value: 0.0), forKey: key)
+                return nil
+            }
+            let ratio = Double(dims.width) / Double(dims.height)
+            aspectCache.setObject(NSNumber(value: ratio), forKey: key)
+            return ratio
+        }.value
     }
 
     func loadThumbnail(atPath path: String, maxPixelSize: Int = 600) async -> NSImage? {
@@ -158,8 +160,8 @@ enum CollectorPalette {
     }
 }
 
-/// Clean, full-bleed game cover artwork with gaming-pop hover affordances (Play circle + `…` menu + ambient glow)
-/// and collector-sleeve procedural fallback art (zero badge clutter over cover corners, zero muddy slabs).
+/// Clean, full-bleed game cover artwork with macOS hover affordances (open circle + `…` menu + ambient glow)
+/// and collector-sleeve procedural fallback art (zero badge clutter over cover corners, zero cropped typography).
 struct GameCoverArtworkView: View {
     let libraryGame: LibraryGame
     let width: CGFloat
@@ -172,7 +174,7 @@ struct GameCoverArtworkView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var loadedImage: NSImage?
     @State private var isHovered = false
-    @State private var isPlayHovered = false
+    @State private var isOpenHovered = false
     @State private var isMenuHovered = false
 
     private var accentColor: Color {
@@ -205,13 +207,14 @@ struct GameCoverArtworkView: View {
         return "\(artworkSourcePath ?? "none")|\(coverUpdated)|\(iconUpdated)"
     }
 
-    /// Detects severe aspect mismatch ONLY when the user explicitly chose Uniform 2:3 Posters
-    /// and a wide banner (e.g. 460x215) is placed in a portrait slot.
+    /// Uses a fitted blurred backdrop whenever the image's natural shape diverges materially from
+    /// the card slot (for example 1:1 square GB/GBC covers, 1.38 SNES boxes, or 460x215 Steam headers
+    /// placed inside Uniform 2:3 Posters) so cover art and typography are never clipped.
     private func needsFittedBackdrop(_ image: NSImage) -> Bool {
         guard image.size.height > 0, height > 0 else { return false }
         let imageAspect = Double(image.size.width / image.size.height)
         let cardAspect = Double(width / height)
-        return (imageAspect / cardAspect) > 1.72
+        return (imageAspect / cardAspect) > 1.20 || (cardAspect / imageAspect) > 1.16
     }
 
     var body: some View {
@@ -232,12 +235,18 @@ struct GameCoverArtworkView: View {
                                     .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
                             }
                     } else if needsFittedBackdrop(loadedImage) {
-                        Image(nsImage: loadedImage)
-                            .resizable()
-                            .interpolation(.medium)
-                            .aspectRatio(contentMode: .fill)
-                            .blur(radius: 16)
-                            .overlay(Color.black.opacity(0.46))
+                        // Scale oversized BEFORE strong opaque blur over a dark base so the backdrop reads as
+                        // pure dominant-color atmosphere with zero grey edge bleed and zero distracting ghost text.
+                        ZStack {
+                            Color.black
+                            Image(nsImage: loadedImage)
+                                .resizable()
+                                .interpolation(.medium)
+                                .aspectRatio(contentMode: .fill)
+                                .scaleEffect(1.65)
+                                .blur(radius: 42, opaque: true)
+                            Color.black.opacity(0.46)
+                        }
                     } else {
                         Image(nsImage: loadedImage)
                             .resizable()
@@ -248,20 +257,24 @@ struct GameCoverArtworkView: View {
                     collectorSleeveFallback
                 }
             }
-            // Separate overlay constrained strictly to `(width, height)` so `.fit` foreground art is never stretched
-            // by the blurred `.fill` backdrop's unconstrained layout width.
+            // Separate overlay constrained strictly to `(width, height)` so `.fit` foreground art is never
+            // stretched by the `.fill` backdrop, with crisp rounded corners clipped directly to the fitted image.
             .overlay {
                 if let loadedImage, artworkSourcePath?.hasSuffix(".app") != true, needsFittedBackdrop(loadedImage) {
                     Image(nsImage: loadedImage)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: width - 10, maxHeight: height - 10)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                        }
                         .shadow(color: .black.opacity(0.50), radius: 8, y: 3)
+                        .padding(7)
                 }
             }
-            // Only show an ultra-clean update indicator when an update is actually pending — never noisy platform pills!
+            // Ultra-clean update indicator only when an update is pending — never noisy platform pills!
             .overlay(alignment: .topLeading) {
                 if libraryGame.hasUpdateAvailable && !isHovered {
                     HStack(spacing: 4) {
@@ -279,7 +292,6 @@ struct GameCoverArtworkView: View {
                     .padding(8)
                 }
             }
-            // macOS hover affordances modeled after `lar-apple`'s `LarArtworkCard`: Play circle + top-trailing `…` menu
             .overlay {
                 if isHovered, onOpenDetail != nil {
                     hoverOverlay(cornerRadius: cornerRadius)
@@ -330,29 +342,28 @@ struct GameCoverArtworkView: View {
     private func hoverOverlay(cornerRadius: CGFloat) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(Color.black.opacity(0.24))
+                .fill(Color.black.opacity(0.22))
                 .allowsHitTesting(false)
 
             if let onOpenDetail {
                 Button(action: onOpenDetail) {
-                    Image(systemName: "play.fill")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(isPlayHovered ? Color.black : Color.white)
-                        .offset(x: 1)
-                        .frame(width: 44, height: 44)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isOpenHovered ? Color.black : Color.white)
+                        .frame(width: 42, height: 42)
                         .background(
-                            isPlayHovered ? Color.white.opacity(0.95) : Color.black.opacity(0.62),
+                            isOpenHovered ? Color.white.opacity(0.95) : Color.black.opacity(0.60),
                             in: Circle()
                         )
                         .overlay {
-                            Circle().strokeBorder(Color.white.opacity(isPlayHovered ? 0 : 0.28), lineWidth: 0.75)
+                            Circle().strokeBorder(Color.white.opacity(isOpenHovered ? 0 : 0.28), lineWidth: 0.75)
                         }
-                        .scaleEffect(isPlayHovered ? 1.08 : 1.0)
-                        .animation(.easeOut(duration: 0.12), value: isPlayHovered)
+                        .scaleEffect(isOpenHovered ? 1.08 : 1.0)
+                        .animation(.easeOut(duration: 0.12), value: isOpenHovered)
                 }
                 .buttonStyle(.plain)
-                .onHover { isPlayHovered = $0 }
-                .help("Open \(libraryGame.game.title)")
+                .onHover { isOpenHovered = $0 }
+                .help("Show details for \(libraryGame.game.title)")
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -398,14 +409,12 @@ struct GameCoverArtworkView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            // Soft studio rim glow
             RadialGradient(
                 colors: [palette.glow.opacity(0.28), Color.clear],
                 center: .topTrailing,
                 startRadius: 8,
                 endRadius: max(width, height) * 0.9
             )
-            // Subtle case-spine highlight along the leading edge
             HStack(spacing: 0) {
                 LinearGradient(
                     colors: [Color.white.opacity(0.14), Color.black.opacity(0.18), Color.clear],
@@ -419,7 +428,7 @@ struct GameCoverArtworkView: View {
     }
 
     /// Deliberate collector-sleeve aesthetic for games without cover art yet:
-    /// rich studio palette + case spine + large crisp platform silhouette (NEVER repeating the title twice).
+    /// rich studio palette + case spine + large crisp platform silhouette (never repeating the title twice).
     private var collectorSleeveFallback: some View {
         ZStack {
             collectorSleeveBackdrop
@@ -449,10 +458,11 @@ struct LibraryGridView: View {
     nonisolated static let horizontalPadding: CGFloat = 24
 
     @State private var containerWidth: CGFloat = 900
+    @State private var probedAspects: [String: Double] = [:]
 
     var body: some View {
         let displayedGames = appState.filteredGames
-        let aspectMap = measureArtworkAspects(for: displayedGames)
+        let aspectMap = resolvedArtworkAspects(for: displayedGames)
         let available = max(240, containerWidth - Self.horizontalPadding * 2)
         let rows = AdaptiveShelfPacker.pack(
             games: displayedGames,
@@ -461,6 +471,14 @@ struct LibraryGridView: View {
             artworkAspects: aspectMap,
             spacing: Self.shelfSpacing
         )
+        let missingDimensionKey = displayedGames
+            .compactMap { item -> String? in
+                guard let record = item.artwork[.cover] ?? item.artwork[.icon] else { return nil }
+                if let w = record.width, let h = record.height, w > 0, h > 0 { return nil }
+                guard let path = LocalImageCache.resolveLocalPath(for: record) else { return nil }
+                return "\(item.id)=\(path)"
+            }
+            .joined(separator: "|")
 
         VStack(spacing: 0) {
             if appState.filterMode != .all {
@@ -513,10 +531,30 @@ struct LibraryGridView: View {
                 }
             }
         }
+        // Off-main-thread fallback probe ONLY for legacy rows that lack persisted SQLite `width`/`height`.
+        .task(id: missingDimensionKey) {
+            guard !missingDimensionKey.isEmpty else { return }
+            var updates: [String: Double] = [:]
+            for item in displayedGames {
+                guard let record = item.artwork[.cover] ?? item.artwork[.icon],
+                      record.width == nil || record.height == nil,
+                      let path = LocalImageCache.resolveLocalPath(for: record),
+                      probedAspects[item.id] == nil
+                else { continue }
+                if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
+                    guard !Task.isCancelled else { return }
+                    updates[item.id] = ratio
+                }
+            }
+            if !updates.isEmpty {
+                probedAspects.merge(updates) { _, new in new }
+            }
+        }
     }
 
     private func shelfCard(entry: ShelfRow.Entry, artworkHeight: CGFloat) -> some View {
         let item = entry.game
+        let trailingMeta = trailingCaptionMeta(for: item)
         return VStack(alignment: .leading, spacing: 7) {
             GameCoverArtworkView(
                 libraryGame: item,
@@ -534,11 +572,6 @@ struct LibraryGridView: View {
                     Task { await appState.hideGame(gameID: item.id) }
                 }
             )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onTapGesture {
-                appState.selectedGameID = item.id
-                onOpenDetail(item)
-            }
 
             VStack(alignment: .leading, spacing: 2.5) {
                 Text(verbatim: item.game.title)
@@ -546,26 +579,50 @@ struct LibraryGridView: View {
                     .foregroundStyle(.primary)
                     .larSingleLine()
 
-                HStack(spacing: 5) {
+                // Platform name yields gracefully while playtime & favorite star keep layout priority
+                // (modeled after `lar-apple`'s `LarTVCardMetadata` so playtime numbers are never sliced mid-digit).
+                HStack(spacing: 4) {
                     PlatformGlyphView(system: item.game.platformSystem, size: 11)
                         .foregroundStyle(.secondary)
+                        .layoutPriority(2)
 
-                    Text(verbatim: captionSubtitle(for: item))
+                    Text(verbatim: item.game.platformSystem.displayName)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .larSingleLine()
+
+                    if let trailingMeta {
+                        Text(verbatim: "· \(trailingMeta)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
 
                     if item.game.isFavorite {
                         Image(systemName: "star.fill")
                             .font(.system(size: 9))
                             .foregroundStyle(.yellow)
-                            .layoutPriority(1)
+                            .layoutPriority(2)
                     }
                 }
             }
             .frame(width: entry.width, alignment: .leading)
         }
         .frame(width: entry.width, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            appState.selectedGameID = item.id
+            onOpenDetail(item)
+        }
+        .help(item.game.title)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabel(for: item))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default) {
+            appState.selectedGameID = item.id
+            onOpenDetail(item)
+        }
         .contextMenu {
             Button("Show Details") {
                 appState.selectedGameID = item.id
@@ -583,26 +640,41 @@ struct LibraryGridView: View {
         }
     }
 
-    private func captionSubtitle(for item: LibraryGame) -> String {
-        var parts = [item.game.platformSystem.displayName]
+    private func trailingCaptionMeta(for item: LibraryGame) -> String? {
         if item.combinedPlaytimeSeconds > 0 {
-            parts.append(AppState.formatPlaytime(seconds: item.combinedPlaytimeSeconds))
-        } else if !item.isInstalled {
-            parts.append("Not Installed")
+            return AppState.formatPlaytime(seconds: item.combinedPlaytimeSeconds)
         }
-        return parts.joined(separator: " · ")
+        if !item.isInstalled {
+            return "Not Installed"
+        }
+        return nil
     }
 
-    private func measureArtworkAspects(for games: [LibraryGame]) -> [String: Double] {
+    private func accessibilityLabel(for item: LibraryGame) -> String {
+        var parts = [item.game.title, item.game.platformSystem.displayName]
+        if let meta = trailingCaptionMeta(for: item) {
+            parts.append(meta)
+        }
+        if item.game.isFavorite {
+            parts.append("Favorite")
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Pure in-memory aspect lookup: reads SQLite-persisted `width`/`height` first, then memory-cached
+    /// async probes — strictly zero synchronous disk I/O during layout.
+    private func resolvedArtworkAspects(for games: [LibraryGame]) -> [String: Double] {
         var map: [String: Double] = [:]
         map.reserveCapacity(games.count)
         for item in games {
             if let record = item.artwork[.cover] ?? item.artwork[.icon] {
                 if let w = record.width, let h = record.height, w > 0, h > 0 {
                     map[item.id] = Double(w) / Double(h)
+                } else if let probed = probedAspects[item.id] {
+                    map[item.id] = probed
                 } else if let path = LocalImageCache.resolveLocalPath(for: record),
-                          let ratio = LocalImageCache.shared.imageAspectRatio(atPath: path) {
-                    map[item.id] = ratio
+                          let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
+                    map[item.id] = cached
                 }
             }
         }
