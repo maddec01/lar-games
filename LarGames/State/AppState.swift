@@ -177,6 +177,11 @@ final class AppState {
     var pendingLocalUndos: [PendingLocalUndoInfo] = []
     var pendingRecoveryLockedGameIDs: Set<String> = []
     var sharedLockedGameIDs: Set<String> = []
+    var corruptedRecoveryJournalCount: Int = 0
+    var globalVaultRecoveryBarrier: String? = nil
+    /// Incremented whenever Save Vault state changes externally (remount, promotion, post-exit snapshot)
+    /// so `SaveVaultView` refreshes the currently selected game's timeline and root status.
+    var saveVaultRefreshToken: Int = 0
     var saveVaultStats: SaveVaultStats = SaveVaultStats(
         vaultPath: LarGamesPaths.defaultLocal().defaultSaveVaultDirectory.path,
         isAvailable: true,
@@ -449,11 +454,10 @@ final class AppState {
 
     private func handleVolumeMounted() async {
         guard let saveVaultManager else { return }
-        let report = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
-        if report.rolledBackApplyingCount > 0 || report.promotedPendingCount > 0 {
-            await refreshActiveSessions()
-            await refreshSaveVaultSummary()
-        }
+        _ = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
+        await refreshActiveSessions()
+        await refreshSaveVaultSummary()
+        saveVaultRefreshToken += 1
     }
 
     func reloadFromDatabase() async {
@@ -1273,6 +1277,12 @@ final class AppState {
         let steamAcct = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         let raAcct = raSession?.username
         let activeSteam: String? = (hasSteamWebAPIKey && !steamAcct.isEmpty) ? steamAcct : nil
+        if activeSteam == nil && raAcct == nil {
+            self.achievementFeed = []
+            self.achievementKPIs = AchievementKPIs()
+            self.achievementSummariesByGameID = [:]
+            return
+        }
         do {
             async let feed = repository.fetchUnifiedAchievementFeed(
                 limit: 500,
@@ -1370,9 +1380,11 @@ final class AppState {
         if let saveVaultManager {
             saveVaultStats = await saveVaultManager.vaultStats()
             pendingLocalUndos = await saveVaultManager.pendingLocalUndos()
+            corruptedRecoveryJournalCount = await saveVaultManager.corruptedJournalCount()
         }
         if let sessionMonitor {
             pendingRecoveryLockedGameIDs = await sessionMonitor.pendingRecoveryLockedGameIDs()
+            globalVaultRecoveryBarrier = await sessionMonitor.globalVaultRecoveryBarrier()
         }
         await refreshSharedLockedGameIDs()
         guard let repository else { return }
@@ -1436,7 +1448,7 @@ final class AppState {
             return previewPlan
         }
         guard let savePathResolver else {
-            return ResolvedSavePlan(specs: [])
+            return ResolvedSavePlan(gameID: libraryGame.id, specs: [])
         }
         let inst = preferredInstallation(for: libraryGame)
         let profile = profileStore.mergedProfile(for: libraryGame.game)
@@ -1570,9 +1582,11 @@ final class AppState {
         guard let saveVaultManager else { return }
         let report = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
         if report.promotedPendingCount > 0 {
-            saveVaultStatusMessage = "Promoted \(report.promotedPendingCount) pending pre-restore snapshot(s) to Save Vault."
+            let plural = report.promotedPendingCount == 1 ? "snapshot" : "snapshots"
+            saveVaultStatusMessage = "Promoted \(report.promotedPendingCount) pending pre-restore \(plural) to Save Vault."
         }
         await refreshSaveVaultSummary()
+        saveVaultRefreshToken += 1
     }
 
     private func capturePostExitSnapshot(for session: PlaySessionRecord) async {
@@ -1590,6 +1604,7 @@ final class AppState {
             )
             await loadSaveSnapshots(for: libraryGame.id)
             await refreshSaveVaultSummary()
+            saveVaultRefreshToken += 1
         } catch {
             saveVaultStatusMessage = "Post-exit snapshot for \(libraryGame.game.title) failed: \(error.localizedDescription)"
         }

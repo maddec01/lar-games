@@ -72,9 +72,14 @@ struct SaveVaultView: View {
     }
 
     private func isGameLocked(_ gameID: String) -> Bool {
-        appState.activeSessionsByGameID[gameID] != nil
+        appState.globalVaultRecoveryBarrier != nil
+            || appState.activeSessionsByGameID[gameID] != nil
             || appState.pendingRecoveryLockedGameIDs.contains(gameID)
             || appState.sharedLockedGameIDs.contains(gameID)
+    }
+
+    private var activeLoadKey: String {
+        "\(selectedGame?.id ?? "none")|\(appState.saveVaultRefreshToken)"
     }
 
     var body: some View {
@@ -109,14 +114,16 @@ struct SaveVaultView: View {
                 selectedGameID = orderedGames.first?.id
             }
             await appState.refreshSaveVaultSummary()
-            if let game = selectedGame {
-                await loadSelectedGameState(game)
-            }
         }
-        .onChange(of: selectedGameID) { _, _ in
-            if let game = selectedGame {
-                Task { await loadSelectedGameState(game) }
-            }
+        .task(id: activeLoadKey) {
+            // Clear stale detail state immediately on game switch so a previous game's timeline rows
+            // can NEVER be paired with the newly selected game while loading!
+            pendingRestoreTarget = nil
+            resolvedPlan = nil
+            rootStatuses = []
+            snapshotRows = []
+            guard let game = selectedGame else { return }
+            await loadSelectedGameState(game)
         }
         .alert(
             pendingRestoreTarget?.trigger == .preRestore ? "Apply Pre-Restore Safety Undo?" : "Restore Save Snapshot?",
@@ -130,7 +137,10 @@ struct SaveVaultView: View {
                 pendingRestoreTarget = nil
             }
             Button(target.trigger == .preRestore ? "Apply Safe Undo" : "Restore Snapshot") {
-                guard let game = selectedGame else { return }
+                guard let game = selectedGame, target.gameID == game.id else {
+                    pendingRestoreTarget = nil
+                    return
+                }
                 let snap = target
                 pendingRestoreTarget = nil
                 Task {
@@ -145,7 +155,8 @@ struct SaveVaultView: View {
                 let sharedWarn = (resolvedPlan?.hasUnscopedSharedRoot == true)
                     ? " Warning: this game uses an un-scoped shared emulator save directory, so restoring it may affect other games stored in that directory (extra files will not be auto-pruned)."
                     : ""
-                Text("Lar Games will first capture an automatic local Pre-Restore safety snapshot with full F_FULLFSYNC durability, verify all blobs, and restore \(target.fileCount) file(s) from \(target.createdAt.formatted(date: .abbreviated, time: .shortened)).\(sharedWarn)")
+                let fileWord = target.fileCount == 1 ? "file" : "files"
+                Text("Lar Games will first capture an automatic local Pre-Restore safety snapshot with full F_FULLFSYNC durability, verify all blobs, and restore \(target.fileCount) \(fileWord) from \(target.createdAt.formatted(date: .abbreviated, time: .shortened)).\(sharedWarn)")
             }
         }
         .alert("Undo Last Restore?", isPresented: $confirmingUndo) {
@@ -193,6 +204,7 @@ struct SaveVaultView: View {
             }
         }.value
 
+        guard !Task.isCancelled, selectedGame?.id == game.id else { return }
         resolvedPlan = plan
         rootStatuses = statuses
         snapshotRows = rows
@@ -269,11 +281,31 @@ struct SaveVaultView: View {
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
             )
 
+            if appState.corruptedRecoveryJournalCount > 0 || appState.globalVaultRecoveryBarrier != nil {
+                let cCount = max(1, appState.corruptedRecoveryJournalCount)
+                let jWord = cCount == 1 ? "journal" : "journals"
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                    Text("\(cCount) unreadable restore recovery \(jWord) preserved in Application Support/Lar Games/RestoreRecovery. Launches and vault mutations are paused to protect saves.")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.10))
+                )
+            }
+
             if !appState.pendingLocalUndos.isEmpty {
+                let pCount = appState.pendingLocalUndos.count
+                let snapWord = pCount == 1 ? "snapshot" : "snapshots"
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                         .foregroundStyle(warningTint)
-                    Text("\(appState.pendingLocalUndos.count) committed pre-restore safety snapshot(s) waiting for vault promotion. Local one-click Undo remains available offline.")
+                    Text("\(pCount) committed pre-restore safety \(snapWord) waiting for vault promotion. Local one-click Undo remains available offline.")
                         .font(.caption.weight(.medium))
                     Spacer()
                     Button("Retry Promotion") {
@@ -419,8 +451,8 @@ struct SaveVaultView: View {
                         noticeCard(
                             icon: "externaldrive.badge.exclamationmark",
                             tint: warningTint,
-                            title: "Pending Volume Recovery",
-                            body: "An interrupted restore is waiting for its original save volume to reconnect. Launches and restores are paused automatically until the volume remounts."
+                            title: "Pending Save Recovery",
+                            body: "An interrupted restore left a preserved local backup for this title. Launches and restores are paused automatically until recovery completes (reconnect the original save volume, or click Retry Promotion / relaunch Lar Games)."
                         )
                     } else if appState.activeSessionsByGameID[game.id] != nil || appState.sharedLockedGameIDs.contains(game.id) {
                         noticeCard(
@@ -600,12 +632,16 @@ struct SaveVaultView: View {
 
             Spacer()
 
-            Button(snap.trigger == .preRestore ? "Apply Undo…" : "Restore…") {
-                pendingRestoreTarget = snap
+            if snap.trigger == .undo {
+                pill("Audit Record", tint: .secondary)
+            } else {
+                Button(snap.trigger == .preRestore ? "Apply Undo…" : "Restore…") {
+                    pendingRestoreTarget = snap
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isLocked || appState.isPerformingSaveVaultOp || row.isConsumedPreRestore)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isLocked || appState.isPerformingSaveVaultOp || row.isConsumedPreRestore)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
