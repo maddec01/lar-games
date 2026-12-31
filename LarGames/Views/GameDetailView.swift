@@ -49,8 +49,16 @@ struct GameDetailView: View {
         appState.launchingGameIDs.contains(libraryGame.id)
     }
 
-    private var installProgressText: String? {
-        appState.installProgressByGameID[libraryGame.id]
+    private var isInstalling: Bool {
+        appState.installingGameID == libraryGame.id
+    }
+
+    private var activeInstallProgressText: String? {
+        isInstalling ? appState.installProgressByGameID[libraryGame.id] : nil
+    }
+
+    private var installOutcomeBannerText: String? {
+        isInstalling ? nil : appState.installStatusBannerByGameID[libraryGame.id]
     }
 
     private var heroArtworkPath: String? {
@@ -86,10 +94,16 @@ struct GameDetailView: View {
                 VStack(alignment: .leading, spacing: 26) {
                     if let active = activeSession {
                         activeSessionBanner(active)
-                    } else if let progress = installProgressText {
-                        launchNoteBanner(progress)
+                    } else if let progress = activeInstallProgressText {
+                        launchNoteBanner(progress, onDismiss: nil)
+                    } else if let outcome = installOutcomeBannerText {
+                        launchNoteBanner(outcome) {
+                            appState.dismissInstallStatusBanner(for: libraryGame.id)
+                        }
                     } else if let launchNote {
-                        launchNoteBanner(launchNote)
+                        launchNoteBanner(launchNote) {
+                            self.launchNote = nil
+                        }
                     }
 
                     overviewStrip
@@ -188,7 +202,7 @@ struct GameDetailView: View {
     }
 
     private func triggerPrimaryAction() {
-        guard !isPreparingLaunch else { return }
+        guard !isPreparingLaunch, !isInstalling else { return }
         if let active = activeSession {
             if active.status == .launching {
                 if active.uiDismissedLaunchBanner {
@@ -503,7 +517,7 @@ struct GameDetailView: View {
                 }
                 return "Stop"
             }
-            if installProgressText != nil {
+            if isInstalling {
                 return "Installing…"
             }
             return libraryGame.isInstalled ? "Play" : "Install"
@@ -518,7 +532,7 @@ struct GameDetailView: View {
                 }
                 return "stop.fill"
             }
-            if installProgressText != nil {
+            if isInstalling {
                 return "arrow.down.circle"
             }
             return libraryGame.isInstalled ? "play.fill" : "arrow.down.circle"
@@ -543,7 +557,7 @@ struct GameDetailView: View {
                 .shadow(color: primaryButtonFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
         }
         .buttonStyle(.plain)
-        .disabled(installProgressText != nil || isPreparingLaunch)
+        .disabled(isInstalling || isPreparingLaunch)
 
         let favoriteButton = Button {
             Task { await appState.toggleFavorite(gameID: libraryGame.id) }
@@ -642,7 +656,7 @@ struct GameDetailView: View {
         .help("Remove from Library")
     }
 
-    private func launchNoteBanner(_ note: String) -> some View {
+    private func launchNoteBanner(_ note: String, onDismiss: (() -> Void)?) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle")
                 .foregroundStyle(accentColor)
@@ -652,6 +666,11 @@ struct GameDetailView: View {
                 .lineLimit(2)
                 .truncationMode(.middle)
             Spacer()
+            if let onDismiss {
+                Button("Dismiss", action: onDismiss)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -748,7 +767,7 @@ struct GameDetailView: View {
                                 .background(Capsule().fill(approxColor.opacity(colorScheme == .dark ? 0.18 : 0.12)))
                         }
                     }
-                    Text(libraryGame.override?.displayPolicy != nil ? "Per-game override" : "Global default")
+                    Text(appState.displayPolicySourceCaption(for: libraryGame))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

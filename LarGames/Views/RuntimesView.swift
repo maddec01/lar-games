@@ -345,7 +345,7 @@ struct RuntimesView: View {
         switch source {
         case .externalProtium: return "Protium · Team \(RuntimeManager.protiumExpectedTeamID)"
         case .managed: return "Managed · \(version)"
-        case .systemApplication: return "Installed · \(version)"
+        case .systemApplication: return "/Applications · \(version)"
         case .builtin: return version
         }
     }

@@ -80,6 +80,14 @@ extension PlatformSystem {
     }
 }
 
+enum InstallAttemptPhase: Equatable {
+    case idle
+    case running(UUID)
+    case succeeded(String)
+    case failed(String)
+    case cancelled
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -130,11 +138,15 @@ final class AppState {
     var activeSessionsByGameID: [String: ActiveSessionState] = [:]
     /// Games currently preparing a launch (disables double-click reentrancy).
     var launchingGameIDs: Set<String> = []
-    /// Live install status text keyed by `gameID`.
+    /// Live install status text keyed by `gameID` (STRICTLY while an install is actively running).
     var installProgressByGameID: [String: String] = [:]
+    /// Dismissible post-install outcome notice keyed by `gameID` (never disables Play/Install!).
+    var installStatusBannerByGameID: [String: String] = [:]
     /// Active interactive install sheet & streaming terminal/QR lines.
     var activeInstallSheet: InstallSheetContext?
     var installingGameID: String?
+    var activeInstallID: UUID?
+    var activeInstallPhase: InstallAttemptPhase = .idle
     var installTerminalLines: [String] = []
     private var activeInstallTask: Task<Void, Never>?
     /// Set when a launch finds multiple candidate executables so the user can choose once.
@@ -672,6 +684,34 @@ final class AppState {
         return globalDisplayPolicy
     }
 
+    func displayPolicySourceCaption(for game: LibraryGame) -> String {
+        if game.override?.displayPolicy != nil {
+            return "Per-game override"
+        }
+        if profileStore.mergedProfile(for: game.game)?.displayPolicy != nil {
+            return "Compatibility profile"
+        }
+        return "Global default"
+    }
+
+    /// Selects the active installation honoring per-game override, game preference, and compatibility profile `preferredBuild`.
+    func preferredInstallation(for libraryGame: LibraryGame) -> GameInstallation? {
+        guard libraryGame.installations.count > 1 else {
+            return libraryGame.primaryInstallation
+        }
+        if libraryGame.override?.preferredBuild != nil || libraryGame.game.preferredBuild != .auto {
+            return libraryGame.primaryInstallation
+        }
+        if let profilePref = profileStore.mergedProfile(for: libraryGame.game)?.preferredBuild,
+           profilePref != .auto {
+            let targetVariant: BuildVariant = (profilePref == .macOS) ? .macOS : .windows
+            if let match = libraryGame.installations.first(where: { $0.buildVariant == targetVariant }) {
+                return match
+            }
+        }
+        return libraryGame.primaryInstallation
+    }
+
     func resolvedDisplayPolicy(for game: LibraryGame) -> ResolvedDisplayPolicy {
         DisplayPolicyEngine.resolve(
             requested: effectiveDisplayPolicy(for: game),
@@ -715,10 +755,11 @@ final class AppState {
     /// Returns a human-readable error/status note if launch could not proceed, or `nil` on success.
     func launchGame(_ libraryGame: LibraryGame) async -> String? {
         guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
+        guard installingGameID != libraryGame.id else { return nil }
         guard let runnerRegistry, let sessionMonitor else {
             return "Launch engine is unavailable in preview mode."
         }
-        guard let installation = libraryGame.primaryInstallation else {
+        guard let installation = preferredInstallation(for: libraryGame) else {
             return await presentInstallSheet(for: libraryGame)
         }
 
@@ -824,6 +865,7 @@ final class AppState {
         }()
 
         installTerminalLines = []
+        activeInstallPhase = .idle
         activeInstallSheet = InstallSheetContext(
             game: libraryGame,
             availableBuilds: supportedBuilds,
@@ -833,46 +875,88 @@ final class AppState {
         return nil
     }
 
+    func dismissInstallStatusBanner(for gameID: String) {
+        installStatusBannerByGameID.removeValue(forKey: gameID)
+    }
+
     func startInstall(for libraryGame: LibraryGame, buildVariant: BuildVariant) {
         activeInstallTask?.cancel()
-        installTerminalLines = []
+        let attemptID = UUID()
+        activeInstallID = attemptID
         installingGameID = libraryGame.id
+        activeInstallPhase = .running(attemptID)
+        installTerminalLines = []
+        installStatusBannerByGameID.removeValue(forKey: libraryGame.id)
+        installProgressByGameID[libraryGame.id] = "Preparing installation…"
+
         activeInstallTask = Task { [weak self] in
             guard let self else { return }
-            let message = await self.installGame(libraryGame, preferredBuild: buildVariant)
-            if let message {
-                self.installProgressByGameID[libraryGame.id] = message
-            }
+            let result = await self.performInstall(libraryGame, preferredBuild: buildVariant, attemptID: attemptID)
+            guard self.activeInstallID == attemptID else { return }
+            self.installProgressByGameID.removeValue(forKey: libraryGame.id)
             self.installingGameID = nil
+            switch result {
+            case let .succeeded(msg):
+                self.activeInstallPhase = .succeeded(msg)
+                self.installStatusBannerByGameID[libraryGame.id] = msg
+            case let .failed(msg):
+                self.activeInstallPhase = .failed(msg)
+                self.installStatusBannerByGameID[libraryGame.id] = msg
+            case .cancelled:
+                self.activeInstallPhase = .cancelled
+                self.installStatusBannerByGameID[libraryGame.id] = "Installation cancelled."
+            }
         }
     }
 
     func cancelActiveInstall() {
         activeInstallTask?.cancel()
         activeInstallTask = nil
+        activeInstallID = nil
         if let id = installingGameID {
-            installProgressByGameID[id] = "Installation cancelled."
+            installProgressByGameID.removeValue(forKey: id)
+            installStatusBannerByGameID[id] = "Installation cancelled."
         }
         installingGameID = nil
+        activeInstallPhase = .cancelled
     }
 
-    func installGame(_ libraryGame: LibraryGame, preferredBuild: BuildVariant? = nil) async -> String? {
+    private enum InstallExecutionResult {
+        case succeeded(String)
+        case failed(String)
+        case cancelled
+    }
+
+    private func performInstall(
+        _ libraryGame: LibraryGame,
+        preferredBuild: BuildVariant?,
+        attemptID: UUID
+    ) async -> InstallExecutionResult {
         guard let runnerRegistry, let repository else {
-            return "Installation is unavailable in preview mode."
+            return .failed("Installation is unavailable in preview mode.")
         }
         guard let appID = libraryGame.game.steamAppID else {
-            return "Add local ROM or standalone macOS folders in Settings → Library."
+            return .failed("Add local ROM or standalone macOS folders in Settings → Library.")
         }
+        if Task.isCancelled { return .cancelled }
 
-        // Lazily check Valve Store platform availability if not already populated.
+        // Lazily check Valve Store platform availability if not already populated (never swallow cancellation!).
         var supportedBuilds = libraryGame.game.supportedBuilds
         if supportedBuilds.isEmpty {
-            if let support = try? await steamClient.fetchPlatformAvailability(appID: appID) {
-                supportedBuilds = support.buildVariants
-                try? await repository.updateSupportedBuilds(gameID: libraryGame.id, builds: supportedBuilds)
-                await reloadFromDatabase()
+            do {
+                if let support = try await steamClient.fetchPlatformAvailability(appID: appID) {
+                    if Task.isCancelled { return .cancelled }
+                    supportedBuilds = support.buildVariants
+                    try? await repository.updateSupportedBuilds(gameID: libraryGame.id, builds: supportedBuilds)
+                    await reloadFromDatabase()
+                }
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                if Task.isCancelled { return .cancelled }
             }
         }
+        if Task.isCancelled { return .cancelled }
 
         let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         let preferred = libraryGame.override?.preferredBuild
@@ -895,18 +979,18 @@ final class AppState {
 
         let runnerID: RunnerID = (targetVariant == .macOS) ? .nativeMacOS : .windowsProton
         guard let runner = runnerRegistry.runner(for: runnerID) else {
-            return "Runner \(runnerID.rawValue) is unavailable."
+            return .failed("Runner \(runnerID.rawValue) is unavailable.")
         }
 
         let gameID = libraryGame.id
-        installProgressByGameID[gameID] = "Preparing installation…"
 
         do {
+            try Task.checkCancellation()
             let outcome = try await runner.install(
                 request: InstallRequest(game: libraryGame.game, preferredBuild: targetVariant)
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeInstallID == attemptID else { return }
                     self.installProgressByGameID[gameID] = progress.message
                     if let line = progress.terminalLine {
                         self.installTerminalLines.append(line)
@@ -917,23 +1001,29 @@ final class AppState {
                 }
             }
 
+            if Task.isCancelled { return .cancelled }
+
             switch outcome {
             case let .installed(installation):
                 try await repository.upsertManagedInstallation(installation)
                 await reloadFromDatabase()
-                return "Installed \(libraryGame.game.title) ready to play."
+                return .succeeded("Installed \(libraryGame.game.title) ready to play.")
             case let .handedOffToSteam(handedAppID):
+                if Task.isCancelled { return .cancelled }
                 if let url = URL(string: "steam://install/\(handedAppID)") {
                     _ = await workspaceBridge.openURL(url)
                 }
-                return "Opened Steam to install \(libraryGame.game.title). Rescan Library once Steam finishes."
+                return .succeeded("Opened Steam to install \(libraryGame.game.title). Rescan Library once Steam finishes.")
             case .cancelled:
-                return "Installation cancelled."
+                return .cancelled
             }
+        } catch is CancellationError {
+            return .cancelled
         } catch {
+            if Task.isCancelled { return .cancelled }
             let msg = error.localizedDescription
             self.errorMessage = msg
-            return msg
+            return .failed(msg)
         }
     }
 

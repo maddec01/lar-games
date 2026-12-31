@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import LarGamesCore
 import SwiftUI
 
@@ -9,10 +11,51 @@ struct InstallSheetContext: Identifiable {
     let isOfflineOrUnknown: Bool
 }
 
+/// Renders a parsed `DepotQRParser.QRMatrix` into a crisp, pixel-perfect, dark-on-white `NSImage`
+/// with a 4-module white quiet zone so ANY QR version (21×21 through 37×37+) is 100% scannable
+/// by iPhone Camera and Apple Vision in both Light and Dark mode.
+enum QRMatrixImageRenderer {
+    static func render(matrix: DepotQRParser.QRMatrix, pixelsPerModule: Int = 8, quietZoneModules: Int = 4) -> NSImage? {
+        let totalW = (matrix.width + quietZoneModules * 2) * pixelsPerModule
+        let totalH = (matrix.height + quietZoneModules * 2) * pixelsPerModule
+        guard totalW > 0, totalH > 0 else { return nil }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: totalW,
+            height: totalH,
+            bitsPerComponent: 8,
+            bytesPerRow: totalW * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        // Pure white background & quiet zone (required for reliable scanning even in Dark mode!).
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: totalW, height: totalH))
+
+        // Pure black modules (`CGContext` origin is bottom-left, so flip Y).
+        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        for row in 0..<matrix.height {
+            let flippedRow = (matrix.height - 1 - row) + quietZoneModules
+            let y = flippedRow * pixelsPerModule
+            let line = matrix.modules[row]
+            for col in 0..<min(matrix.width, line.count) where line[col] {
+                let x = (col + quietZoneModules) * pixelsPerModule
+                ctx.fill(CGRect(x: x, y: y, width: pixelsPerModule, height: pixelsPerModule))
+            }
+        }
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: totalW, height: totalH))
+    }
+}
+
 /// Native macOS Steam installation sheet supporting:
 /// - Explicit macOS vs. Windows build selection (including when offline/unknown)
-/// - Full monospaced scrolling terminal / ASCII QR code view for interactive `DepotDownloader -qr` sign-in
-/// - Real task cancellation terminating any active `DepotDownloader` child process
+/// - Crisp rendered dark-on-white QR code image extracted from `DepotDownloader -qr` output (never clipped!)
+/// - Scrollable monospaced status log and real `Cancel Install` task cancellation
 struct InstallProgressSheet: View {
     @Bindable var appState: AppState
     let context: InstallSheetContext
@@ -40,8 +83,42 @@ struct InstallProgressSheet: View {
         appState.installingGameID == context.game.id
     }
 
+    private var didSucceed: Bool {
+        if case .succeeded = appState.activeInstallPhase { return true }
+        return false
+    }
+
     private var logLines: [String] {
         appState.installTerminalLines
+    }
+
+    private var statusMessage: String? {
+        if isInstalling {
+            return appState.installProgressByGameID[context.game.id]
+        }
+        switch appState.activeInstallPhase {
+        case let .succeeded(msg), let .failed(msg):
+            return msg
+        case .cancelled:
+            return "Installation cancelled."
+        case .idle, .running:
+            return nil
+        }
+    }
+
+    private var renderedQRImage: NSImage? {
+        guard let matrix = DepotQRParser.extractQRMatrix(from: logLines) else { return nil }
+        return QRMatrixImageRenderer.render(matrix: matrix)
+    }
+
+    private var nonQRLogLines: [String] {
+        let qrGlyphs: Set<Character> = ["█", "▀", "▄", " "]
+        return logLines.filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return false }
+            let isPureQRLine = line.count >= 15 && line.allSatisfy { qrGlyphs.contains($0) }
+            return !isPureQRLine
+        }
     }
 
     var body: some View {
@@ -59,7 +136,7 @@ struct InstallProgressSheet: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
-                if !isInstalling && logLines.isEmpty {
+                if !isInstalling && !didSucceed {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Build Variant")
                             .font(.subheadline.weight(.semibold))
@@ -75,7 +152,7 @@ struct InstallProgressSheet: View {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
                                     .padding(.top, 2)
-                                Text("DepotDownloader is not installed yet. Install it via Homebrew (`brew install depotdownloader`), then click Refresh Status in Runtimes & Updates to enable direct Windows Steam downloads.")
+                                Text("DepotDownloader is not installed yet. Run `brew tap steamre/tools && brew install depotdownloader`, then click Refresh Status in Runtimes & Updates to enable direct Windows Steam downloads.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -85,7 +162,7 @@ struct InstallProgressSheet: View {
                                     .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09))
                             )
                         } else if selectedBuild == .windows {
-                            Text("DepotDownloader uses QR / Steam Guard login inside an isolated 0700 session directory and never passes passwords in command arguments.")
+                            Text("DepotDownloader uses QR / Steam Guard sign-in inside an isolated 0700 session directory and never passes passwords in command arguments.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
@@ -96,49 +173,90 @@ struct InstallProgressSheet: View {
                     }
                 }
 
-                if let statusText = appState.installProgressByGameID[context.game.id] {
+                if let statusMessage {
                     HStack(spacing: 8) {
                         if isInstalling {
                             ProgressView()
                                 .controlSize(.small)
+                        } else if didSucceed {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
                         } else {
                             Image(systemName: "info.circle.fill")
                                 .foregroundStyle(accent)
                         }
-                        Text(statusText)
+                        Text(statusMessage)
                             .font(.callout.weight(.medium))
                             .lineLimit(2)
                         Spacer()
                     }
                 }
 
-                if !logLines.isEmpty {
+                if let qrImage = renderedQRImage {
+                    HStack(alignment: .center, spacing: 18) {
+                        Image(nsImage: qrImage)
+                            .interpolation(.none)
+                            .resizable()
+                            .aspectRatio(1, contentMode: .fit)
+                            .frame(width: 220, height: 220)
+                            .background(Color.white)
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+                            )
+                            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Sign In with Steam Mobile App")
+                                .font(.headline)
+                            Text("Open the Steam app on your phone, tap the Steam Guard QR scanner, and scan this code to authorize the Windows depot download.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("Session credentials stay isolated in a 0700 app-private directory.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+                }
+
+                if !nonQRLogLines.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Installer Output & QR Sign-In")
+                        Text("Installer Log")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
 
                         ScrollViewReader { proxy in
-                            ScrollView([.vertical, .horizontal]) {
-                                Text(logLines.joined(separator: "\n"))
-                                    .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                                    .lineSpacing(0)
-                                    .foregroundStyle(.primary)
+                            ScrollView {
+                                Text(nonQRLogLines.joined(separator: "\n"))
+                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
+                                    .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
+                                    .padding(10)
                                     .id("bottom")
                             }
-                            .frame(minHeight: 260, maxHeight: 340)
+                            .frame(minHeight: renderedQRImage == nil ? 160 : 88, maxHeight: renderedQRImage == nil ? 220 : 112)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color(nsColor: .textBackgroundColor))
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
                             )
-                            .onChange(of: logLines.count) { _, _ in
+                            .onChange(of: nonQRLogLines.count) { _, _ in
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
                         }
@@ -151,23 +269,28 @@ struct InstallProgressSheet: View {
             Divider()
 
             HStack {
+                Spacer()
                 if isInstalling {
+                    // Explicit single destructive cancel action while installing (no ambiguous "Close" that silently cancels!).
                     Button("Cancel Install", role: .destructive) {
                         appState.cancelActiveInstall()
                     }
                     .buttonStyle(.bordered)
-                }
-                Spacer()
-                Button(isInstalling ? "Close" : "Cancel") {
-                    if isInstalling {
-                        appState.cancelActiveInstall()
+                    .keyboardShortcut(.cancelAction)
+                } else if didSucceed {
+                    Button("Done") {
+                        onDismiss()
                     }
-                    onDismiss()
-                }
-                .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.borderedProminent)
+                    .tint(LarTheme.brandFill)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("Close") {
+                        onDismiss()
+                    }
+                    .keyboardShortcut(.cancelAction)
 
-                if !isInstalling {
-                    Button(selectedBuild == .macOS ? "Install via Steam" : "Start Download") {
+                    Button(selectedBuild == .macOS ? "Install via Steam" : (logLines.isEmpty ? "Start Download" : "Retry Download")) {
                         appState.startInstall(for: context.game, buildVariant: selectedBuild)
                     }
                     .buttonStyle(.borderedProminent)
@@ -179,7 +302,13 @@ struct InstallProgressSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .frame(width: 620, height: logLines.isEmpty ? 340 : 540)
+        .frame(width: 620, height: sheetHeight)
+    }
+
+    private var sheetHeight: CGFloat {
+        if renderedQRImage != nil { return 568 }
+        if !nonQRLogLines.isEmpty { return 460 }
+        return 340
     }
 
     private var headerSubtitle: String {

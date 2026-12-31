@@ -685,6 +685,7 @@ private struct CouchModeOverlayView: View {
     @State private var backdropImage: NSImage?
     @State private var probedAspects: [String: Double] = [:]
     @State private var couchLaunchNote: String?
+    @State private var pendingReleaseConfirmGameID: String?
 
     private let darkAccent = LarTheme.accent(for: .dark)
 
@@ -815,6 +816,7 @@ private struct CouchModeOverlayView: View {
         .environment(\.colorScheme, .dark)
         .onChange(of: couchDetailGameID) { _, _ in
             couchLaunchNote = nil
+            pendingReleaseConfirmGameID = nil
         }
         .onChange(of: confirmTrigger) { _, newValue in
             guard newValue > 0, let detailGame else { return }
@@ -858,11 +860,23 @@ private struct CouchModeOverlayView: View {
     }
 
     private func triggerCouchPlay(for game: LibraryGame) {
+        guard appState.installingGameID != game.id else { return }
         if let active = appState.activeSession(for: game.id) {
             Task {
                 if active.status == .launching {
-                    await appState.cancelLaunch(game.id, confirmAbort: false)
-                    couchLaunchNote = "Dismissed launch banner (save locks stay active until game exits)."
+                    if active.uiDismissedLaunchBanner {
+                        if pendingReleaseConfirmGameID == game.id {
+                            pendingReleaseConfirmGameID = nil
+                            await appState.cancelLaunch(game.id, confirmAbort: true)
+                            couchLaunchNote = "Save lock released."
+                        } else {
+                            pendingReleaseConfirmGameID = game.id
+                            couchLaunchNote = "Press again to confirm Steam aborted and release the save lock."
+                        }
+                    } else {
+                        await appState.cancelLaunch(game.id, confirmAbort: false)
+                        couchLaunchNote = "Dismissed launch banner (save locks stay active until game exits)."
+                    }
                 } else {
                     await appState.stopGame(game.id)
                     couchLaunchNote = "Stopping \(game.game.title)…"
@@ -1049,15 +1063,23 @@ private struct CouchModeOverlayView: View {
                     ) {
                         if let activeSession {
                             if activeSession.status == .launching {
-                                Label(
-                                    activeSession.uiDismissedLaunchBanner ? "Save Lock Active" : "Launching…",
-                                    systemImage: activeSession.uiDismissedLaunchBanner ? "lock.fill" : "hourglass"
-                                )
-                                .font(.headline)
+                                if activeSession.uiDismissedLaunchBanner {
+                                    Label(
+                                        pendingReleaseConfirmGameID == game.id ? "Confirm Release Lock" : "Release Save Lock",
+                                        systemImage: "lock.open"
+                                    )
+                                    .font(.headline)
+                                } else {
+                                    Label("Launching…", systemImage: "hourglass")
+                                        .font(.headline)
+                                }
                             } else {
                                 Label("Stop", systemImage: "stop.fill")
                                     .font(.headline)
                             }
+                        } else if appState.installingGameID == game.id {
+                            Label("Installing…", systemImage: "arrow.down.circle")
+                                .font(.headline)
                         } else {
                             Label(
                                 game.isInstalled ? "Play" : "Install",
