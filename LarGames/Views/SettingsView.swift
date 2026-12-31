@@ -478,7 +478,7 @@ struct SettingsView: View {
                             Text(providerID.displayName)
                                 .font(.subheadline.weight(.medium))
                             if providerID == .retroAchievements {
-                                Text(hasCreds ? "Connected" : "Coming Soon")
+                                Text(hasCreds ? "Connected" : "Connect in Achievements")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(hasCreds ? savedTextColor : .secondary)
                                     .padding(.horizontal, 7)

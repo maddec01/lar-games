@@ -95,6 +95,22 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
         }
     }
 
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async {
+        await MainActor.run {
+            let center = NSWorkspace.shared.notificationCenter
+            let mountToken = center.addObserver(
+                forName: NSWorkspace.didMountNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                onVolumeMounted()
+            }
+            lock.withLock {
+                tokens.append(mountToken)
+            }
+        }
+    }
+
     /// Reads the current main screen dimensions and exact menu bar height (never subtracting the Dock).
     @MainActor
     static func currentMainScreenMetrics() -> DisplayScreenMetrics {

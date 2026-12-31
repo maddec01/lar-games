@@ -28,7 +28,7 @@ struct AchievementsView: View {
     private var goldTint: Color {
         colorScheme == .dark
             ? Color(red: 0.98, green: 0.78, blue: 0.28)
-            : Color(red: 0.72, green: 0.48, blue: 0.02)
+            : Color(red: 0.60, green: 0.37, blue: 0.0)
     }
 
     private var successTint: Color {
@@ -57,18 +57,10 @@ struct AchievementsView: View {
         return items
     }
 
-    private var totalUnlocked: Int {
-        appState.achievementFeed.filter { $0.achievement.isUnlocked }.count
-    }
-
-    private var totalHardcore: Int {
-        appState.achievementFeed.filter { $0.achievement.isHardcoreUnlocked }.count
-    }
-
-    private var earnedPoints: Int {
-        appState.achievementFeed
-            .filter { $0.achievement.isUnlocked }
-            .reduce(0) { $0 + $1.achievement.points }
+    private var canSyncAnyService: Bool {
+        let steamReady = appState.hasSteamWebAPIKey && !appState.steamID64.isEmpty
+        let raReady = appState.raSession?.hasWebAPIKey == true
+        return steamReady || raReady
     }
 
     private var connectedCount: Int {
@@ -143,31 +135,32 @@ struct AchievementsView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(LarTheme.brandFill)
-            .disabled(appState.isSyncingAchievements || connectedCount == 0)
+            .disabled(appState.isSyncingAchievements || !canSyncAnyService)
         }
     }
 
     private var summaryStrip: some View {
-        HStack(spacing: 14) {
+        let kpis = appState.achievementKPIs
+        return HStack(spacing: 14) {
             kpiCard(
                 label: "UNLOCKED",
-                value: "\(totalUnlocked)",
-                caption: appState.achievementFeed.isEmpty
+                value: "\(kpis.unlockedCount)",
+                caption: kpis.totalTracked == 0
                     ? "No synced achievements"
-                    : "of \(appState.achievementFeed.count) tracked",
+                    : "of \(kpis.totalTracked) tracked",
                 icon: "trophy.fill",
                 tint: accent
             )
             kpiCard(
                 label: "HARDCORE",
-                value: "\(totalHardcore)",
-                caption: "RetroAchievements mastery",
+                value: "\(kpis.hardcoreCount)",
+                caption: "Hardcore unlocks",
                 icon: "flame.fill",
                 tint: goldTint
             )
             kpiCard(
                 label: "RETRO POINTS",
-                value: "\(earnedPoints)",
+                value: "\(kpis.earnedPoints)",
                 caption: "Earned across ROMs",
                 icon: "star.fill",
                 tint: successTint
@@ -440,10 +433,10 @@ struct AchievementsView: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                     Text("·")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                     Text(ach.provider.displayName)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -546,6 +539,13 @@ struct RetroAchievementsSignInSheet: View {
             Divider()
 
             HStack {
+                if appState.raSession != nil {
+                    Button("Save API Key Only") {
+                        saveAPIKeyOnly()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(isSubmitting || webAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
                 Spacer()
                 Button("Cancel") {
                     password = ""
@@ -564,10 +564,25 @@ struct RetroAchievementsSignInSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .frame(width: 480, height: 390)
+        .frame(width: 510, height: 400)
         .onAppear {
             if let existing = appState.raSession?.username {
                 username = existing
+            }
+        }
+    }
+
+    private func saveAPIKeyOnly() {
+        isSubmitting = true
+        errorMessage = nil
+        let key = webAPIKey
+        Task {
+            let err = await appState.saveRetroAchievementsWebAPIKey(key)
+            isSubmitting = false
+            if let err {
+                errorMessage = err
+            } else {
+                onDismiss()
             }
         }
     }

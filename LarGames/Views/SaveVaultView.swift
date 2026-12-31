@@ -2,15 +2,35 @@ import AppKit
 import LarGamesCore
 import SwiftUI
 
-/// Native macOS Unified Save Vault view with vault location controls, declared save root inspector,
-/// explicit Windows Registry unsupported notices, snapshot timeline, safe journaled restore, and
-/// one-click inverse-write-set Undo Restore (including offline recovery copies).
+struct SaveRootStatusViewModel: Identifiable, Sendable, Equatable {
+    let id: String
+    let rootID: String
+    let path: String
+    let isolation: SaveIsolationMode
+    let isUnscopedShared: Bool
+    let isMounted: Bool
+    let existsOnDisk: Bool
+    let note: String?
+}
+
+struct SnapshotRowViewModel: Identifiable, Equatable {
+    var id: String { snapshot.id }
+    let snapshot: SaveSnapshotRecord
+    let hasUnavailableRoot: Bool
+    let isConsumedPreRestore: Bool
+}
+
+/// Native macOS Unified Save Vault view with vault location controls, off-main-actor declared save root
+/// inspector, explicit Windows Registry & unscoped shared-directory warnings, snapshot timeline, safe
+/// journaled restore, and one-click inverse-write-set Undo Restore (including offline recovery copies).
 struct SaveVaultView: View {
     @Bindable var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedGameID: String?
     @State private var resolvedPlan: ResolvedSavePlan?
+    @State private var rootStatuses: [SaveRootStatusViewModel] = []
+    @State private var snapshotRows: [SnapshotRowViewModel] = []
     @State private var pendingRestoreTarget: SaveSnapshotRecord?
     @State private var confirmingUndo = false
 
@@ -47,21 +67,14 @@ struct SaveVaultView: View {
         return orderedGames.first
     }
 
-    private var selectedSnapshots: [SaveSnapshotRecord] {
-        guard let game = selectedGame else { return [] }
-        return appState.saveSnapshotsByGameID[game.id] ?? []
-    }
-
     private func canUndo(for gameID: String) -> Bool {
-        if appState.pendingLocalUndos.contains(where: { $0.gameID == gameID }) {
-            return true
-        }
-        return (appState.saveSnapshotsByGameID[gameID] ?? []).contains { $0.trigger == .preRestore }
+        appState.undoAvailableByGameID[gameID] == true
     }
 
     private func isGameLocked(_ gameID: String) -> Bool {
         appState.activeSessionsByGameID[gameID] != nil
             || appState.pendingRecoveryLockedGameIDs.contains(gameID)
+            || appState.sharedLockedGameIDs.contains(gameID)
     }
 
     var body: some View {
@@ -106,7 +119,7 @@ struct SaveVaultView: View {
             }
         }
         .alert(
-            "Restore Save Snapshot?",
+            pendingRestoreTarget?.trigger == .preRestore ? "Apply Pre-Restore Safety Undo?" : "Restore Save Snapshot?",
             isPresented: Binding(
                 get: { pendingRestoreTarget != nil },
                 set: { if !$0 { pendingRestoreTarget = nil } }
@@ -116,7 +129,7 @@ struct SaveVaultView: View {
             Button("Cancel", role: .cancel) {
                 pendingRestoreTarget = nil
             }
-            Button("Restore Snapshot") {
+            Button(target.trigger == .preRestore ? "Apply Safe Undo" : "Restore Snapshot") {
                 guard let game = selectedGame else { return }
                 let snap = target
                 pendingRestoreTarget = nil
@@ -126,7 +139,14 @@ struct SaveVaultView: View {
                 }
             }
         } message: { target in
-            Text("Lar Games will first capture an automatic local Pre-Restore safety snapshot with full F_FULLFSYNC durability, verify all blobs, and restore \(target.fileCount) file(s) from \(target.createdAt.formatted(date: .abbreviated, time: .shortened)). You can reverse it with one-click Undo Last Restore.")
+            if target.trigger == .preRestore {
+                Text("Applies the recorded inverse write-set from \(target.createdAt.formatted(date: .abbreviated, time: .shortened)): restores only the files overwritten or pruned by that restore and preserves any files modified since.")
+            } else {
+                let sharedWarn = (resolvedPlan?.hasUnscopedSharedRoot == true)
+                    ? " Warning: this game uses an un-scoped shared emulator save directory, so restoring it may affect other games stored in that directory (extra files will not be auto-pruned)."
+                    : ""
+                Text("Lar Games will first capture an automatic local Pre-Restore safety snapshot with full F_FULLFSYNC durability, verify all blobs, and restore \(target.fileCount) file(s) from \(target.createdAt.formatted(date: .abbreviated, time: .shortened)).\(sharedWarn)")
+            }
         }
         .alert("Undo Last Restore?", isPresented: $confirmingUndo) {
             Button("Cancel", role: .cancel) {}
@@ -138,13 +158,44 @@ struct SaveVaultView: View {
                 }
             }
         } message: {
-            Text("Restores only the files overwritten or pruned by the last restore, and removes newly created files only if their content hash still matches (preserving any files modified since).")
+            Text("Restores only the files overwritten or pruned by the last restore, removes newly created files only if their hash still matches, preserves any files modified since, and records a backup snapshot of the current state.")
         }
     }
 
+    /// Loads snapshots, resolves save roots, checks filesystem availability, and decodes manifests OFF the main actor
+    /// so `SaveVaultView.body` performs zero synchronous disk I/O or JSON decoding.
     private func loadSelectedGameState(_ game: LibraryGame) async {
         await appState.loadSaveSnapshots(for: game.id)
-        resolvedPlan = await appState.resolveSavePlan(for: game)
+        let plan = await appState.resolveSavePlan(for: game)
+        let statuses = await appState.inspectSaveRootsOffMain(for: plan)
+        let rawSnaps = appState.saveSnapshotsByGameID[game.id] ?? []
+        let rows = await Task.detached(priority: .userInitiated) {
+            var consumedIDs: Set<String> = []
+            var decodedByID: [String: SaveSnapshotManifest] = [:]
+            for snap in rawSnaps {
+                if let manifest = snap.decodedManifest {
+                    decodedByID[snap.id] = manifest
+                    if snap.trigger == .undo, let uid = manifest.undidRestoreID {
+                        consumedIDs.insert(uid)
+                    }
+                }
+            }
+            return rawSnaps.map { snap in
+                let manifest = decodedByID[snap.id]
+                let hasUnavailable = manifest?.roots.contains(where: { $0.status == .unavailable }) ?? false
+                let isConsumed = snap.trigger == .preRestore
+                    && (manifest?.undoWriteSet.map { consumedIDs.contains($0.sourceRestoreID) } ?? false)
+                return SnapshotRowViewModel(
+                    snapshot: snap,
+                    hasUnavailableRoot: hasUnavailable,
+                    isConsumedPreRestore: isConsumed
+                )
+            }
+        }.value
+
+        resolvedPlan = plan
+        rootStatuses = statuses
+        snapshotRows = rows
     }
 
     // MARK: - Top Vault Location & Status Header
@@ -167,12 +218,14 @@ struct SaveVaultView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(appState.isPerformingSaveVaultOp)
 
                     Button("Use iCloud Drive") {
                         Task { await appState.useICloudSaveVault() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(appState.isPerformingSaveVaultOp)
 
                     if appState.customSaveVaultPath != nil {
                         Button("Local Default") {
@@ -180,6 +233,7 @@ struct SaveVaultView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(appState.isPerformingSaveVaultOp)
                     }
                 }
             }
@@ -192,7 +246,7 @@ struct SaveVaultView: View {
                     Text(appState.saveVaultStats.isAvailable ? "Vault Online" : "Vault Offline")
                         .font(.caption.weight(.semibold))
                     Text("·")
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                     Text(appState.saveVaultStats.vaultPath)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -357,23 +411,32 @@ struct SaveVaultView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LarTheme.brandFill)
-                        .disabled(locked || appState.isPerformingSaveVaultOp || (resolvedPlan?.specs.isEmpty ?? true))
+                        .disabled(locked || appState.isPerformingSaveVaultOp || rootStatuses.isEmpty)
                     }
 
-                    // Notices (Locked / Registry Unsupported / Steam Cloud / Unscoped Shared Dir)
+                    // Notices (Locked / Registry Unsupported / Unscoped Shared Dir / Steam Cloud)
                     if appState.pendingRecoveryLockedGameIDs.contains(game.id) {
                         noticeCard(
                             icon: "externaldrive.badge.exclamationmark",
                             tint: warningTint,
                             title: "Pending Volume Recovery",
-                            body: "An interrupted restore is waiting for its original save volume to reconnect. Launches and restores are paused for this game until the volume returns."
+                            body: "An interrupted restore is waiting for its original save volume to reconnect. Launches and restores are paused automatically until the volume remounts."
                         )
-                    } else if appState.activeSessionsByGameID[game.id] != nil {
+                    } else if appState.activeSessionsByGameID[game.id] != nil || appState.sharedLockedGameIDs.contains(game.id) {
                         noticeCard(
                             icon: "lock.shield.fill",
                             tint: warningTint,
                             title: "Save Container Locked While Running",
-                            body: "Snapshots and restores are disabled while this game (or a title sharing its save directory) is running."
+                            body: "Snapshots and restores are disabled while this game (or another title sharing its save directory) is running."
+                        )
+                    }
+
+                    if let plan = resolvedPlan, plan.hasUnscopedSharedRoot {
+                        noticeCard(
+                            icon: "folder.badge.questionmark",
+                            tint: warningTint,
+                            title: "Un-Scoped Shared Save Directory",
+                            body: "This title uses a shared emulator save folder whose files cannot be narrowed to a single game ID. Restoring a snapshot may overwrite saves for other titles in that folder, and extra files are never auto-pruned."
                         )
                     }
 
@@ -390,39 +453,39 @@ struct SaveVaultView: View {
                         noticeCard(
                             icon: "icloud",
                             tint: accent,
-                            title: "Steam Cloud Active",
-                            body: "Save Vault keeps local timestamped safety snapshots independently of Steam Cloud. After restoring an older snapshot, Steam may prompt to choose Local vs. Cloud files."
+                            title: "Steam Cloud Supported",
+                            body: "Save Vault keeps local timestamped safety snapshots independently of Steam Cloud. If Steam Cloud is enabled for this title, Steam may prompt to choose Local vs. Cloud files after a restore."
                         )
                     }
 
-                    // Declared Save Roots
+                    // Declared Save Roots (rendered strictly from off-main-actor `rootStatuses`)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Declared Save Locations")
                             .font(.headline)
 
-                        if let plan = resolvedPlan, !plan.specs.isEmpty {
+                        if !rootStatuses.isEmpty {
                             VStack(spacing: 0) {
-                                ForEach(Array(plan.specs.enumerated()), id: \.element.id) { idx, spec in
-                                    let mounted = DurableFileIO.isTargetVolumeMounted(forPath: spec.path)
-                                    let exists = mounted && FileManager.default.fileExists(atPath: spec.path)
+                                ForEach(Array(rootStatuses.enumerated()), id: \.element.id) { idx, root in
                                     HStack(spacing: 12) {
-                                        Image(systemName: spec.isolation == .sharedDirectory ? "folder.badge.person.crop" : "folder.fill")
+                                        Image(systemName: root.isolation == .sharedDirectory ? "folder.badge.person.crop" : "folder.fill")
                                             .foregroundStyle(.secondary)
                                         VStack(alignment: .leading, spacing: 2) {
                                             HStack(spacing: 8) {
-                                                Text(spec.rootID)
+                                                Text(root.rootID)
                                                     .font(.subheadline.weight(.semibold))
                                                 pill(
-                                                    spec.isolation == .sharedDirectory ? "Shared Container" : "Game-Scoped",
-                                                    tint: spec.isolation == .sharedDirectory ? warningTint : accent
+                                                    root.isolation == .sharedDirectory
+                                                        ? (root.isUnscopedShared ? "Unscoped Shared" : "Shared Container")
+                                                        : "Game-Scoped",
+                                                    tint: root.isolation == .sharedDirectory ? warningTint : accent
                                                 )
-                                                if !mounted {
+                                                if !root.isMounted {
                                                     pill("Volume Offline", tint: warningTint)
-                                                } else if !exists {
+                                                } else if !root.existsOnDisk {
                                                     pill("Not Created Yet", tint: .secondary)
                                                 }
                                             }
-                                            Text(spec.path)
+                                            Text(root.path)
                                                 .font(.caption.monospaced())
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
@@ -433,7 +496,7 @@ struct SaveVaultView: View {
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
 
-                                    if idx < plan.specs.count - 1 {
+                                    if idx < rootStatuses.count - 1 {
                                         Divider().padding(.leading, 40)
                                     }
                                 }
@@ -447,18 +510,18 @@ struct SaveVaultView: View {
                         }
                     }
 
-                    // Snapshot Timeline
+                    // Snapshot Timeline (rendered strictly from pre-decoded `snapshotRows`)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text("Snapshot Timeline")
                                 .font(.headline)
                             Spacer()
-                            Text("\(selectedSnapshots.count) total")
+                            Text("\(snapshotRows.count) total")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
 
-                        if selectedSnapshots.isEmpty {
+                        if snapshotRows.isEmpty {
                             VStack(spacing: 8) {
                                 Image(systemName: "clock.arrow.circlepath")
                                     .font(.title2)
@@ -476,9 +539,9 @@ struct SaveVaultView: View {
                             .overlay(cardBorder)
                         } else {
                             VStack(spacing: 0) {
-                                ForEach(Array(selectedSnapshots.enumerated()), id: \.element.id) { idx, snap in
-                                    snapshotRow(snap, isLocked: locked)
-                                    if idx < selectedSnapshots.count - 1 {
+                                ForEach(Array(snapshotRows.enumerated()), id: \.element.id) { idx, row in
+                                    snapshotRow(row, isLocked: locked)
+                                    if idx < snapshotRows.count - 1 {
                                         Divider().padding(.leading, 16)
                                     }
                                 }
@@ -493,7 +556,8 @@ struct SaveVaultView: View {
         }
     }
 
-    private func snapshotRow(_ snap: SaveSnapshotRecord, isLocked: Bool) -> some View {
+    private func snapshotRow(_ row: SnapshotRowViewModel, isLocked: Bool) -> some View {
+        let snap = row.snapshot
         let triggerTint: Color = {
             switch snap.trigger {
             case .postExit: return accent
@@ -503,17 +567,17 @@ struct SaveVaultView: View {
             }
         }()
 
-        let manifest = snap.decodedManifest
-        let hasUnavailableRoot = manifest?.roots.contains(where: { $0.status == .unavailable }) ?? false
-
         return HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     pill(snap.trigger.displayName, tint: triggerTint)
                     Text(snap.createdAt.formatted(date: .abbreviated, time: .shortened))
                         .font(.subheadline.weight(.semibold).monospacedDigit())
-                    if hasUnavailableRoot {
+                    if row.hasUnavailableRoot {
                         pill("Partial (Volume Offline)", tint: warningTint)
+                    }
+                    if row.isConsumedPreRestore {
+                        pill("Undone", tint: .secondary)
                     }
                 }
 
@@ -536,12 +600,12 @@ struct SaveVaultView: View {
 
             Spacer()
 
-            Button("Restore…") {
+            Button(snap.trigger == .preRestore ? "Apply Undo…" : "Restore…") {
                 pendingRestoreTarget = snap
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isLocked || appState.isPerformingSaveVaultOp)
+            .disabled(isLocked || appState.isPerformingSaveVaultOp || row.isConsumedPreRestore)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
