@@ -208,12 +208,12 @@ final class AppState {
     func removeFolder(id: String) async {
         guard let repository else { return }
         // Preserve installations still covered by auto-detected Steam libraries even if a user
-        // manually added and then removed an overlapping Steam path.
-        let autoSteamCommons = SteamLibraryScanner().discoverLibraryRoots().map {
-            $0.appendingPathComponent("steamapps/common", isDirectory: true)
-                .resolvingSymlinksInPath()
-                .standardizedFileURL.path
-        }
+        // manually added and then removed an overlapping Steam path (computed off the main actor).
+        let autoSteamCommons = await Task.detached(priority: .utility) {
+            SteamLibraryScanner().discoverLibraryRoots().flatMap {
+                SteamLibraryScanner.normalizedSteamCommonPaths(for: $0.path)
+            }
+        }.value
         do {
             try await repository.removeLibraryFolder(id: id, protectedRoots: autoSteamCommons)
             await reloadFromDatabase()

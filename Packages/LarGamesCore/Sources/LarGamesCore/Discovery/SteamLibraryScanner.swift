@@ -105,6 +105,31 @@ public struct SteamLibraryScanner: Sendable {
         return roots
     }
 
+    /// Returns the standardized and symlink-resolved `steamapps/common` paths for a configured Steam
+    /// library root OR direct `steamapps` directory, matching `discoverLibraryRootsWithFolderIDs` normalization.
+    public static func normalizedSteamCommonPaths(for folderPath: String) -> [String] {
+        let rawURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+        let candidateRoots: [URL] = [
+            rawURL.standardizedFileURL,
+            rawURL.resolvingSymlinksInPath().standardizedFileURL,
+        ]
+        var paths: [String] = []
+        var seen: Set<String> = []
+        func appendPath(_ p: String) {
+            if seen.insert(p).inserted { paths.append(p) }
+        }
+        for root in candidateRoots {
+            let normalizedRoot = root.lastPathComponent.lowercased() == "steamapps"
+                ? root.deletingLastPathComponent()
+                : root
+            appendPath(normalizedRoot.path)
+            let common = normalizedRoot.appendingPathComponent("steamapps/common", isDirectory: true)
+            appendPath(common.standardizedFileURL.path)
+            appendPath(common.resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+        return paths
+    }
+
     public func scan(extraRoots: [URL] = []) -> [DiscoveredGameItem] {
         scanWithRoots(extraRoots: extraRoots).items
     }
@@ -118,7 +143,8 @@ public struct SteamLibraryScanner: Sendable {
         let fm = FileManager.default
         var results: [DiscoveredGameItem] = []
         var scopes: [ScannedRootScope] = []
-        var seenAppIDs: Set<Int> = []
+        var discoveredByAppID: [Int: (index: Int, isResolved: Bool)] = [:]
+        var resolvedAppIDs: Set<Int> = []
 
         for entry in roots {
             let root = entry.url
@@ -141,12 +167,21 @@ public struct SteamLibraryScanner: Sendable {
                 switch parseManifestOutcome(fileURL: fileURL, commonDir: commonDir, libraryFolderID: entry.folderID, fileManager: fm) {
                 case let .parsed(item):
                     if let appID = item.steamAppID {
-                        if !seenAppIDs.insert(appID).inserted {
+                        if let existing = discoveredByAppID[appID] {
+                            // Prefer a resolved candidate over an earlier unresolved manifest in another library.
+                            if !existing.isResolved && item.isBuildResolved {
+                                results[existing.index] = item
+                                discoveredByAppID[appID] = (existing.index, true)
+                                resolvedAppIDs.insert(appID)
+                                unparsedAppIDs.remove(appID)
+                            }
                             continue
                         }
-                        // If build detection was unresolved (e.g. Steam mid-update or transiently unreadable folder),
-                        // protect any existing installation for this AppID from pruning.
-                        if !item.isBuildResolved {
+                        discoveredByAppID[appID] = (results.count, item.isBuildResolved)
+                        if item.isBuildResolved {
+                            resolvedAppIDs.insert(appID)
+                        } else {
+                            // Protect any existing installation for this AppID from pruning while unresolved.
                             unparsedAppIDs.insert(appID)
                         }
                     }
@@ -173,6 +208,23 @@ public struct SteamLibraryScanner: Sendable {
                     excludedSubtrees: [],
                     excludedSteamAppIDs: unparsedAppIDs
                 ))
+            }
+        }
+
+        // If a later library supplied a resolved candidate for an AppID that was unresolved in an earlier
+        // library, remove that AppID from earlier scopes' exclusions so stale unresolved rows can reconcile.
+        if !resolvedAppIDs.isEmpty {
+            scopes = scopes.map { scope in
+                let remaining = scope.excludedSteamAppIDs.subtracting(resolvedAppIDs)
+                if remaining == scope.excludedSteamAppIDs { return scope }
+                return ScannedRootScope(
+                    source: scope.source,
+                    installOwner: scope.installOwner,
+                    rootPath: scope.rootPath,
+                    libraryFolderID: scope.libraryFolderID,
+                    excludedSubtrees: scope.excludedSubtrees,
+                    excludedSteamAppIDs: remaining
+                )
             }
         }
 

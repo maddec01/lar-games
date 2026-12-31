@@ -314,21 +314,75 @@ struct SQLiteMigrationAndRepositoryTests {
         #expect(afterChildRemove.primaryInstallation?.id == instID)
         #expect(afterChildRemove.primaryInstallation?.customExecutablePath == "/custom/emulator")
 
-        // Removing a manually-added Steam folder that overlaps an auto-detected Steam root MUST NOT delete its install.
-        let steamCommon = dir.appendingPathComponent("Steam/steamapps/common", isDirectory: true)
-        try fm.createDirectory(at: steamCommon.appendingPathComponent("Hades", isDirectory: true), withIntermediateDirectories: true)
-        let steamFolder = LibraryFolder(path: dir.appendingPathComponent("Steam").path, kind: .steam)
-        try await repo.addLibraryFolder(steamFolder)
+        // Removing a manually-added Steam root when its `steamapps` subfolder (with symlinked `common`) is also
+        // configured MUST NOT delete the installation or its custom executable path!
+        let realSteamCommon = dir.appendingPathComponent("RealCommon", isDirectory: true)
+        try fm.createDirectory(at: realSteamCommon.appendingPathComponent("Hades", isDirectory: true), withIntermediateDirectories: true)
+        let steamRoot = dir.appendingPathComponent("Steam", isDirectory: true)
+        let steamapps = steamRoot.appendingPathComponent("steamapps", isDirectory: true)
+        try fm.createDirectory(at: steamapps, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: steamapps.appendingPathComponent("common"), withDestinationURL: realSteamCommon)
+
+        let steamRootFolder = LibraryFolder(path: steamRoot.path, kind: .steam)
+        let steamappsFolder = LibraryFolder(path: steamapps.path, kind: .steam)
+        try await repo.addLibraryFolder(steamRootFolder)
+        try await repo.addLibraryFolder(steamappsFolder)
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(
                 canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
                 steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
-                installPath: steamCommon.appendingPathComponent("Hades").path
+                installPath: realSteamCommon.appendingPathComponent("Hades").path
             ),
         ])
-        try await repo.removeLibraryFolder(id: steamFolder.id, protectedRoots: [steamCommon.path])
-        let hades = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 })
-        #expect(hades.isInstalled == true)
+        let hadesBefore = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 })
+        let hadesInstID = try #require(hadesBefore.primaryInstallation?.id)
+        try await repo.updateLocalInstallationPaths(installationID: hadesInstID, customExecutablePath: "/custom/hades", winePrefixPath: nil)
+
+        try await repo.removeLibraryFolder(id: steamRootFolder.id)
+        let hadesAfter = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 })
+        #expect(hadesAfter.isInstalled == true)
+        #expect(hadesAfter.primaryInstallation?.id == hadesInstID)
+        #expect(hadesAfter.primaryInstallation?.customExecutablePath == "/custom/hades")
+
+        // Replacing artwork at the same path refreshes persisted dimensions; changing to an unreadable path clears stale dimensions!
+        let coverPath = dir.appendingPathComponent("cover.png").path
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: realSteamCommon.appendingPathComponent("Hades").path,
+                localArtworkHints: [.cover: coverPath],
+                artworkDimensions: [.cover: (width: 460, height: 215)]
+            ),
+        ])
+        let art1 = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
+        #expect(art1.width == 460 && art1.height == 215)
+
+        // Same path, new dimensions (e.g. user replaced 460x215 header with 600x900 poster)
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: realSteamCommon.appendingPathComponent("Hades").path,
+                localArtworkHints: [.cover: coverPath],
+                artworkDimensions: [.cover: (width: 600, height: 900)]
+            ),
+        ])
+        let art2 = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
+        #expect(art2.width == 600 && art2.height == 900)
+
+        // New path whose dimensions cannot be read clears stale dimensions instead of keeping 600x900
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: realSteamCommon.appendingPathComponent("Hades").path,
+                localArtworkHints: [.cover: dir.appendingPathComponent("unreadable.png").path],
+                artworkDimensions: [:]
+            ),
+        ])
+        let art3 = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
+        #expect(art3.width == nil && art3.height == nil)
     }
 
     @Test("Promoting and merging provisional ROMs preserves favorites, user artwork, live overrides, session links, and never duplicates on rescan")

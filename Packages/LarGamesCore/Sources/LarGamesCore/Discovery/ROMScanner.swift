@@ -251,8 +251,10 @@ public struct ROMScanner: Sendable {
 
     private static func readDescriptorText(at url: URL) -> String? {
         if let utf8 = try? String(contentsOf: url, encoding: .utf8) { return utf8 }
-        if let latin1 = try? String(contentsOf: url, encoding: .isoLatin1) { return latin1 }
+        // Try Windows-1252 BEFORE ISO-Latin-1 so 0x80...0x9F characters (e.g. € or smart quotes)
+        // decode properly instead of mapping to Latin-1 C1 control characters.
         if let cp1252 = try? String(contentsOf: url, encoding: .windowsCP1252) { return cp1252 }
+        if let latin1 = try? String(contentsOf: url, encoding: .isoLatin1) { return latin1 }
         return nil
     }
 
