@@ -128,6 +128,16 @@ function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, ver
 
     if (ciRun.conclusion !== 'success') throw new Error(`CI failed on ${short}; fix main before a Nightly.`);
 
+    const maxExistingRun = nightlies.reduce((max, tag) => {
+        const run = Number(NIGHTLY_TAG.exec(tag.name).groups.run);
+        return Math.max(max, run);
+    }, 0);
+    if (runNumber <= maxExistingRun) {
+        throw new Error(
+            `Run number ${runNumber} is not newer than existing Nightly build ${maxExistingRun}; start a fresh workflow run instead of rerunning an older one.`,
+        );
+    }
+
     const version = releaseVersion(sha, { isOnMain, versionAt });
     const nightlyVersion = `${version}-nightly.${date}.${runNumber}`;
 

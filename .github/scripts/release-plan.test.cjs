@@ -158,6 +158,13 @@ test('retrying an older Nightly never rolls back nightly-feed', () => {
     assert.equal(plan.refreshFeed, false);
 });
 
+test('a Nightly refuses to publish with a run number not newer than existing Nightlies', () => {
+    assert.throws(
+        () => nightly(ciRun(), [{ name: 'v0.1.0-nightly.20261022.57', sha: 'b'.repeat(40) }]),
+        /Run number 57 is not newer than existing Nightly build 57/,
+    );
+});
+
 test('rejects starter or zero-byte assets as incomplete releases', () => {
     const starterZip = {
         draft: false,
