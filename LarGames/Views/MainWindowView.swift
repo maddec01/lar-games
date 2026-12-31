@@ -287,6 +287,15 @@ struct MainWindowView: View {
                 }
             )
         }
+        .sheet(item: $appState.activeInstallSheet) { context in
+            InstallProgressSheet(
+                appState: appState,
+                context: context,
+                onDismiss: {
+                    appState.activeInstallSheet = nil
+                }
+            )
+        }
         .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .task {
             gamepad.onCommand = { command in
@@ -1039,11 +1048,16 @@ private struct CouchModeOverlayView: View {
                         }
                     ) {
                         if let activeSession {
-                            Label(
-                                activeSession.status == .launching ? "Launching…" : "Stop",
-                                systemImage: activeSession.status == .launching ? "hourglass" : "stop.fill"
-                            )
-                            .font(.headline)
+                            if activeSession.status == .launching {
+                                Label(
+                                    activeSession.uiDismissedLaunchBanner ? "Save Lock Active" : "Launching…",
+                                    systemImage: activeSession.uiDismissedLaunchBanner ? "lock.fill" : "hourglass"
+                                )
+                                .font(.headline)
+                            } else {
+                                Label("Stop", systemImage: "stop.fill")
+                                    .font(.headline)
+                            }
                         } else {
                             Label(
                                 game.isInstalled ? "Play" : "Install",

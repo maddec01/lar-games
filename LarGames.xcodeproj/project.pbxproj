@@ -25,6 +25,7 @@
 		B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */; };
 		B10000140000000000000001 /* RuntimesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000140000000000000001 /* RuntimesView.swift */; };
 		B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000150000000000000001 /* ExecutablePickerSheet.swift */; };
+		B10000160000000000000001 /* InstallProgressSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000160000000000000001 /* InstallProgressSheet.swift */; };
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
@@ -49,6 +50,7 @@
 		B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSessionBridgeImpl.swift; sourceTree = "<group>"; };
 		B20000140000000000000001 /* RuntimesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimesView.swift; sourceTree = "<group>"; };
 		B20000150000000000000001 /* ExecutablePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutablePickerSheet.swift; sourceTree = "<group>"; };
+		B20000160000000000000001 /* InstallProgressSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallProgressSheet.swift; sourceTree = "<group>"; };
 		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
@@ -140,6 +142,7 @@
 				B200000F0000000000000001 /* ChangeArtworkSheet.swift */,
 				B20000140000000000000001 /* RuntimesView.swift */,
 				B20000150000000000000001 /* ExecutablePickerSheet.swift */,
+				B20000160000000000000001 /* InstallProgressSheet.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -242,6 +245,7 @@
 				B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */,
 				B10000140000000000000001 /* RuntimesView.swift in Sources */,
 				B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */,
+				B10000160000000000000001 /* InstallProgressSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -165,6 +165,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .frame(minHeight: 110, maxHeight: 210)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -185,9 +186,9 @@ struct SettingsView: View {
             }
 
             Divider()
-                .padding(.vertical, 4)
+                .padding(.vertical, 6)
 
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Text("Steam Account (Optional Owned Games Sync)")
                         .font(.headline)
@@ -218,9 +219,20 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    TextField("SteamID64 (e.g. 76561198…)", text: $appState.steamID64)
+                    Text("SteamID64")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 96, alignment: .leading)
+                    TextField("e.g. 76561198012345678", text: $appState.steamID64)
                         .textFieldStyle(.roundedBorder)
-                    SecureField(appState.hasSteamWebAPIKey ? "Update Steam Web API Key" : "Steam Web API Key", text: $steamAPIKeyInput)
+                }
+
+                HStack(spacing: 10) {
+                    Text("Web API Key")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 96, alignment: .leading)
+                    SecureField(appState.hasSteamWebAPIKey ? "Enter new key to replace saved Keychain item" : "Steam Web API Key", text: $steamAPIKeyInput)
                         .textFieldStyle(.roundedBorder)
                     Button("Save Key") {
                         if let err = appState.saveSecret(steamAPIKeyInput, forAccount: KeychainAccount.steamWebAPIKey) {
@@ -248,6 +260,7 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            Spacer(minLength: 0)
         }
         .padding(24)
     }

@@ -47,8 +47,8 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
     func installObservers(
         onAppLaunched: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
         onAppTerminated: @escaping @Sendable (_ bundleID: String?, _ pid: Int32) -> Void,
-        onSystemWillSleep: @escaping @Sendable () -> Void,
-        onSystemDidWake: @escaping @Sendable () -> Void
+        onSystemWillSleep: @escaping @Sendable (_ at: Date) -> Void,
+        onSystemDidWake: @escaping @Sendable (_ at: Date) -> Void
     ) async {
         await MainActor.run {
             let center = NSWorkspace.shared.notificationCenter
@@ -75,7 +75,7 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
                 object: nil,
                 queue: nil
             ) { _ in
-                onSystemWillSleep()
+                onSystemWillSleep(Date())
             }
 
             let wakeToken = center.addObserver(
@@ -83,7 +83,7 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
                 object: nil,
                 queue: nil
             ) { _ in
-                onSystemDidWake()
+                onSystemDidWake(Date())
             }
 
             lock.withLock {

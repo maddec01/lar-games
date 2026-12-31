@@ -116,18 +116,14 @@ struct RuntimesView: View {
 
     private var headerRow: some View {
         HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Runtimes & Updates")
-                    .font(.system(size: 26, weight: .bold))
-                Text("Signed binaries are verified directly via codesign without ever re-signing or mutating upstream apps.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
+            Text("Signed ARM64 Windows runtimes are verified directly via codesign without ever re-signing or mutating upstream apps.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
             Spacer()
             Button {
                 Task {
                     await appState.refreshRuntimes()
-                    feedbackMessage = "Runtime verification refreshed."
+                    feedbackMessage = "Runtime status refreshed."
                 }
             } label: {
                 Label(appState.isRefreshingRuntimes ? "Checking…" : "Refresh Status", systemImage: "arrow.clockwise")
@@ -194,7 +190,7 @@ struct RuntimesView: View {
 
                     statusBadge(for: summary.status)
 
-                    if case let .ready(version, _, source) = summary.status {
+                    if case let .ready(version, _, source, _) = summary.status {
                         statusPill(text: sourceLabel(source, version: version), tone: .neutral)
                     }
                 }
@@ -206,8 +202,8 @@ struct RuntimesView: View {
 
                 if let path = summary.status.resolvedPath, summary.runnerID != .nativeMacOS {
                     Text(path)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -257,8 +253,8 @@ struct RuntimesView: View {
                     .foregroundStyle(.secondary)
                 if let path = status.resolvedPath {
                     Text(path)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -300,8 +296,16 @@ struct RuntimesView: View {
 
     private func statusBadge(for status: RuntimeStatus) -> some View {
         switch status {
-        case .ready:
-            return statusPill(text: "Verified", tone: .ready)
+        case let .ready(_, _, source, isCodeSignVerified):
+            if isCodeSignVerified {
+                return statusPill(text: "Verified", tone: .ready)
+            }
+            switch source {
+            case .builtin:
+                return statusPill(text: "Built-in", tone: .ready)
+            case .managed, .systemApplication, .externalProtium:
+                return statusPill(text: "Installed", tone: .ready)
+            }
         case .missing:
             return statusPill(text: "Not Installed", tone: .warning)
         case .invalidSignature:

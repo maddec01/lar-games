@@ -11,6 +11,11 @@ struct LarGamesApp: App {
         Window("Lar Games", id: "main") {
             MainWindowView(appState: appState, gamepad: gamepad)
                 .frame(minWidth: 880, minHeight: 560)
+                .onAppear {
+                    appDelegate.onBeforeTerminate = { [appState] in
+                        await appState.flushSessionTimestampsForTermination()
+                    }
+                }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified)

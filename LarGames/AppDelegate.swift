@@ -4,6 +4,7 @@ import Sparkle
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var updaterController: SPUStandardUpdaterController?
+    var onBeforeTerminate: (() async -> Void)?
 
     var hasConfiguredUpdaterKey: Bool {
         guard let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String else {
@@ -27,6 +28,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         configureUpdater()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let onBeforeTerminate else { return .terminateNow }
+        Task { @MainActor in
+            await onBeforeTerminate()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     private func configureUpdater() {

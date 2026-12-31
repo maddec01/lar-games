@@ -18,6 +18,7 @@ struct GameDetailView: View {
     @State private var logoImage: NSImage?
     @State private var showingOverrides = false
     @State private var showingArtworkPicker = false
+    @State private var confirmingReleaseLock = false
     @State private var launchNote: String?
 
     private var accentColor: Color {
@@ -29,7 +30,7 @@ struct GameDetailView: View {
     }
 
     private var effectiveDisplayPolicy: DisplayPolicy {
-        libraryGame.override?.displayPolicy ?? appState.globalDisplayPolicy
+        appState.effectiveDisplayPolicy(for: libraryGame)
     }
 
     private var resolvedDisplay: ResolvedDisplayPolicy {
@@ -38,6 +39,14 @@ struct GameDetailView: View {
 
     private var activeSession: ActiveSessionState? {
         appState.activeSession(for: libraryGame.id)
+    }
+
+    private var isLaunchingDismissedPending: Bool {
+        activeSession?.status == .launching && activeSession?.uiDismissedLaunchBanner == true
+    }
+
+    private var isPreparingLaunch: Bool {
+        appState.launchingGameIDs.contains(libraryGame.id)
     }
 
     private var installProgressText: String? {
@@ -117,6 +126,21 @@ struct GameDetailView: View {
                 }
             )
         }
+        .confirmationDialog(
+            "Release Save Lock?",
+            isPresented: $confirmingReleaseLock,
+            titleVisibility: .visible
+        ) {
+            Button("Confirm Steam Aborted — Release Lock", role: .destructive) {
+                Task {
+                    await appState.cancelLaunch(libraryGame.id, confirmAbort: true)
+                    launchNote = nil
+                }
+            }
+            Button("Keep Save Lock", role: .cancel) {}
+        } message: {
+            Text("Only confirm this if Steam cancelled or failed to start \(libraryGame.game.title). Releasing the lock while the game is still running could allow conflicting save restores.")
+        }
         .onChange(of: libraryGame.id) { _, _ in
             launchNote = nil
         }
@@ -164,12 +188,18 @@ struct GameDetailView: View {
     }
 
     private func triggerPrimaryAction() {
+        guard !isPreparingLaunch else { return }
         if let active = activeSession {
-            Task {
-                if active.status == .launching {
-                    await appState.cancelLaunch(libraryGame.id, confirmAbort: false)
-                    launchNote = "Launch banner dismissed. Save Vault locks remain active until Steam starts and exits the game."
+            if active.status == .launching {
+                if active.uiDismissedLaunchBanner {
+                    confirmingReleaseLock = true
                 } else {
+                    Task {
+                        await appState.cancelLaunch(libraryGame.id, confirmAbort: false)
+                    }
+                }
+            } else {
+                Task {
                     await appState.stopGame(libraryGame.id)
                     launchNote = "Stopping \(libraryGame.game.title)…"
                 }
@@ -454,12 +484,24 @@ struct GameDetailView: View {
         let secondaryStroke: Color = isOverDarkHero ? .white.opacity(0.22) : Color.primary.opacity(0.12)
         let secondaryText: Color = isOverDarkHero ? .white : .primary
 
-        let primaryButtonFill: Color = (activeSession?.status == .running)
-            ? Color(red: 0.84, green: 0.22, blue: 0.22)
-            : LarTheme.brandFill
+        let primaryButtonFill: Color = {
+            if activeSession?.status == .running {
+                return Color(red: 0.72, green: 0.14, blue: 0.16)
+            }
+            if isLaunchingDismissedPending {
+                return Color.secondary.opacity(0.45)
+            }
+            return LarTheme.brandFill
+        }()
         let primaryTitle: String = {
+            if isPreparingLaunch {
+                return "Starting…"
+            }
             if let active = activeSession {
-                return active.status == .launching ? "Launching…" : "Stop"
+                if active.status == .launching {
+                    return active.uiDismissedLaunchBanner ? "Save Lock Active" : "Launching…"
+                }
+                return "Stop"
             }
             if installProgressText != nil {
                 return "Installing…"
@@ -467,8 +509,14 @@ struct GameDetailView: View {
             return libraryGame.isInstalled ? "Play" : "Install"
         }()
         let primaryIcon: String = {
+            if isPreparingLaunch {
+                return "hourglass"
+            }
             if let active = activeSession {
-                return active.status == .launching ? "hourglass" : "stop.fill"
+                if active.status == .launching {
+                    return active.uiDismissedLaunchBanner ? "lock.fill" : "hourglass"
+                }
+                return "stop.fill"
             }
             if installProgressText != nil {
                 return "arrow.down.circle"
@@ -495,7 +543,7 @@ struct GameDetailView: View {
                 .shadow(color: primaryButtonFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
         }
         .buttonStyle(.plain)
-        .disabled(installProgressText != nil)
+        .disabled(installProgressText != nil || isPreparingLaunch)
 
         let favoriteButton = Button {
             Task { await appState.toggleFavorite(gameID: libraryGame.id) }
@@ -615,34 +663,43 @@ struct GameDetailView: View {
 
     private func activeSessionBanner(_ session: ActiveSessionState) -> some View {
         let isRunning = session.status == .running
+        let isDismissedLaunch = session.status == .launching && session.uiDismissedLaunchBanner
         let tint: Color = isRunning
             ? (colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
             : (colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
 
         return HStack(spacing: 10) {
-            Circle()
-                .fill(tint)
-                .frame(width: 8, height: 8)
-            Text(
-                isRunning
-                    ? "Running via \(runnerDisplayName(session.runnerID)) · Save container protected"
-                    : "Launching via \(runnerDisplayName(session.runnerID))…"
-            )
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.primary)
-            Spacer()
-            if session.status == .launching {
-                Button("Cancel Launch") {
-                    Task { await appState.cancelLaunch(libraryGame.id, confirmAbort: true) }
+            if isDismissedLaunch {
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(tint)
+                Text("Steam handoff pending · Save locks stay active until the game exits")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Button("Release Lock…") {
+                    confirmingReleaseLock = true
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             } else {
-                Button("Stop Game") {
-                    Task { await appState.stopGame(libraryGame.id) }
+                Circle()
+                    .fill(tint)
+                    .frame(width: 8, height: 8)
+                Text(
+                    isRunning
+                        ? "Running via \(runnerDisplayName(session.runnerID)) · Save container protected"
+                        : "Launching via \(runnerDisplayName(session.runnerID))…"
+                )
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.primary)
+                Spacer()
+                if session.status == .launching {
+                    Button("Cancel Launch") {
+                        Task { await appState.cancelLaunch(libraryGame.id, confirmAbort: false) }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
         .padding(.horizontal, 14)

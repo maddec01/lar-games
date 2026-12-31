@@ -128,8 +128,15 @@ final class AppState {
     var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Install managed arm64 DepotDownloader to download Windows Steam depots directly.")
     /// Live active/launching sessions keyed by `gameID`.
     var activeSessionsByGameID: [String: ActiveSessionState] = [:]
+    /// Games currently preparing a launch (disables double-click reentrancy).
+    var launchingGameIDs: Set<String> = []
     /// Live install status text keyed by `gameID`.
     var installProgressByGameID: [String: String] = [:]
+    /// Active interactive install sheet & streaming terminal/QR lines.
+    var activeInstallSheet: InstallSheetContext?
+    var installingGameID: String?
+    var installTerminalLines: [String] = []
+    private var activeInstallTask: Task<Void, Never>?
     /// Set when a launch finds multiple candidate executables so the user can choose once.
     var ambiguousExecutablePrompt: AmbiguousExecutablePrompt?
     /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
@@ -642,6 +649,9 @@ final class AppState {
             case .rom: break
             }
         }
+        if let profileRunner = profileStore.mergedProfile(for: game.game)?.runnerID {
+            return profileRunner
+        }
         switch game.game.platformSystem {
         case .macOS: return .nativeMacOS
         case .windows: return .windowsProton
@@ -652,15 +662,34 @@ final class AppState {
         }
     }
 
+    func effectiveDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
+        if let overridePolicy = game.override?.displayPolicy {
+            return overridePolicy
+        }
+        if let profilePolicy = profileStore.mergedProfile(for: game.game)?.displayPolicy {
+            return profilePolicy
+        }
+        return globalDisplayPolicy
+    }
+
     func resolvedDisplayPolicy(for game: LibraryGame) -> ResolvedDisplayPolicy {
-        let requested = game.override?.displayPolicy ?? globalDisplayPolicy
-        return DisplayPolicyEngine.resolve(requested: requested, runnerID: resolvedRunnerID(for: game))
+        DisplayPolicyEngine.resolve(
+            requested: effectiveDisplayPolicy(for: game),
+            runnerID: resolvedRunnerID(for: game)
+        )
     }
 
     func refreshActiveSessions() async {
         guard let sessionMonitor else { return }
         let live = await sessionMonitor.currentActiveSessions()
-        activeSessionsByGameID = Dictionary(uniqueKeysWithValues: live.map { ($0.gameID, $0) })
+        activeSessionsByGameID = Dictionary(
+            live.map { ($0.gameID, $0) },
+            uniquingKeysWith: { existing, _ in existing }
+        )
+    }
+
+    func flushSessionTimestampsForTermination() async {
+        await sessionMonitor?.flushActiveSessionTimestamps()
     }
 
     func refreshRuntimes() async {
@@ -685,29 +714,35 @@ final class AppState {
     /// Launches a game through its resolved `GameRunner` and `ProcessSessionMonitor`.
     /// Returns a human-readable error/status note if launch could not proceed, or `nil` on success.
     func launchGame(_ libraryGame: LibraryGame) async -> String? {
+        guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
         guard let runnerRegistry, let sessionMonitor else {
             return "Launch engine is unavailable in preview mode."
         }
         guard let installation = libraryGame.primaryInstallation else {
-            return await installGame(libraryGame)
+            return await presentInstallSheet(for: libraryGame)
         }
+
+        launchingGameIDs.insert(libraryGame.id)
+        defer { launchingGameIDs.remove(libraryGame.id) }
+
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         guard let runner = runnerRegistry.resolveRunner(
             for: libraryGame.game,
             installation: installation,
-            override: libraryGame.override
+            override: libraryGame.override,
+            profile: mergedProfile
         ) else {
             return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
         }
 
-        let requestedPolicy = libraryGame.override?.displayPolicy ?? globalDisplayPolicy
-        let profiles = profileStore.resolveProfiles(for: libraryGame.game)
+        let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
 
         do {
             let plan = try await runner.prepareLaunch(
                 game: libraryGame.game,
                 installation: installation,
                 displayPolicy: requestedPolicy,
-                profile: profiles.bundled,
+                profile: mergedProfile,
                 override: libraryGame.override,
                 credentialHandoff: nil
             )
@@ -752,6 +787,75 @@ final class AppState {
         await refreshActiveSessions()
     }
 
+    func presentInstallSheet(for libraryGame: LibraryGame) async -> String? {
+        guard let appID = libraryGame.game.steamAppID else {
+            return "Add local ROM or standalone macOS folders in Settings → Library."
+        }
+
+        var supportedBuilds = libraryGame.game.supportedBuilds
+        var isOfflineOrUnknown = false
+        if supportedBuilds.isEmpty {
+            if let support = try? await steamClient.fetchPlatformAvailability(appID: appID),
+               !support.buildVariants.isEmpty {
+                supportedBuilds = support.buildVariants
+                try? await repository?.updateSupportedBuilds(gameID: libraryGame.id, builds: supportedBuilds)
+                await reloadFromDatabase()
+            } else {
+                isOfflineOrUnknown = true
+            }
+        }
+
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferred = libraryGame.override?.preferredBuild
+            ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
+            ?? mergedProfile?.preferredBuild
+            ?? .auto
+
+        let defaultBuild: BuildVariant = {
+            switch preferred {
+            case .windows:
+                return .windows
+            case .macOS:
+                return .macOS
+            case .auto:
+                if supportedBuilds.contains(.macOS) { return .macOS }
+                return .windows
+            }
+        }()
+
+        installTerminalLines = []
+        activeInstallSheet = InstallSheetContext(
+            game: libraryGame,
+            availableBuilds: supportedBuilds,
+            defaultBuild: defaultBuild,
+            isOfflineOrUnknown: isOfflineOrUnknown
+        )
+        return nil
+    }
+
+    func startInstall(for libraryGame: LibraryGame, buildVariant: BuildVariant) {
+        activeInstallTask?.cancel()
+        installTerminalLines = []
+        installingGameID = libraryGame.id
+        activeInstallTask = Task { [weak self] in
+            guard let self else { return }
+            let message = await self.installGame(libraryGame, preferredBuild: buildVariant)
+            if let message {
+                self.installProgressByGameID[libraryGame.id] = message
+            }
+            self.installingGameID = nil
+        }
+    }
+
+    func cancelActiveInstall() {
+        activeInstallTask?.cancel()
+        activeInstallTask = nil
+        if let id = installingGameID {
+            installProgressByGameID[id] = "Installation cancelled."
+        }
+        installingGameID = nil
+    }
+
     func installGame(_ libraryGame: LibraryGame, preferredBuild: BuildVariant? = nil) async -> String? {
         guard let runnerRegistry, let repository else {
             return "Installation is unavailable in preview mode."
@@ -770,9 +874,19 @@ final class AppState {
             }
         }
 
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferred = libraryGame.override?.preferredBuild
+            ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
+            ?? mergedProfile?.preferredBuild
+            ?? .auto
+
         let targetVariant: BuildVariant
         if let preferredBuild {
             targetVariant = preferredBuild
+        } else if preferred == .windows {
+            targetVariant = .windows
+        } else if preferred == .macOS {
+            targetVariant = .macOS
         } else if supportedBuilds.contains(.macOS) {
             targetVariant = .macOS
         } else {
@@ -786,14 +900,20 @@ final class AppState {
 
         let gameID = libraryGame.id
         installProgressByGameID[gameID] = "Preparing installation…"
-        defer { installProgressByGameID.removeValue(forKey: gameID) }
 
         do {
             let outcome = try await runner.install(
                 request: InstallRequest(game: libraryGame.game, preferredBuild: targetVariant)
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
-                    self?.installProgressByGameID[gameID] = progress.message
+                    guard let self else { return }
+                    self.installProgressByGameID[gameID] = progress.message
+                    if let line = progress.terminalLine {
+                        self.installTerminalLines.append(line)
+                        if self.installTerminalLines.count > 400 {
+                            self.installTerminalLines.removeFirst(self.installTerminalLines.count - 400)
+                        }
+                    }
                 }
             }
 
