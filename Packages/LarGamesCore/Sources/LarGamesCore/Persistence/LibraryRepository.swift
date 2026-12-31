@@ -889,13 +889,13 @@ public actor LibraryRepository {
         )
     }
 
-    public func upsertArtwork(_ record: GameArtworkRecord) async throws {
+    public func upsertArtwork(_ record: GameArtworkRecord, sourceFingerprint: String? = nil) async throws {
         try await database.execute(
             """
             INSERT INTO game_artwork (
                 id, game_id, slot, provider_id, source_url, local_cache_path,
-                is_user_override, width, height, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_user_override, width, height, source_fingerprint, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(game_id, slot) DO UPDATE SET
                 provider_id = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.provider_id ELSE game_artwork.provider_id END,
                 source_url = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.source_url ELSE game_artwork.source_url END,
@@ -903,6 +903,7 @@ public actor LibraryRepository {
                 is_user_override = CASE WHEN excluded.is_user_override = 1 THEN 1 ELSE game_artwork.is_user_override END,
                 width = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.width ELSE game_artwork.width END,
                 height = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.height ELSE game_artwork.height END,
+                source_fingerprint = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.source_fingerprint ELSE game_artwork.source_fingerprint END,
                 updated_at = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.updated_at ELSE game_artwork.updated_at END;
             """,
             parameters: [
@@ -915,8 +916,35 @@ public actor LibraryRepository {
                 .integer(record.isUserOverride ? 1 : 0),
                 record.width.map { .integer(Int64($0)) } ?? .null,
                 record.height.map { .integer(Int64($0)) } ?? .null,
+                sourceFingerprint.map(SQLiteValue.text) ?? .null,
                 .real(record.updatedAt.timeIntervalSince1970),
             ]
+        )
+    }
+
+    public func deleteArtwork(gameID: String, slot: ArtworkSlot) async throws {
+        try await database.execute(
+            "DELETE FROM game_artwork WHERE game_id = ? AND slot = ?;",
+            parameters: [.text(gameID), .text(slot.rawValue)]
+        )
+    }
+
+    public func fetchReferencedArtworkCachePaths() async throws -> Set<String> {
+        let rows = try await database.query(
+            "SELECT local_cache_path FROM game_artwork WHERE local_cache_path IS NOT NULL AND local_cache_path != '';"
+        )
+        return Set(rows.compactMap { $0.string("local_cache_path") })
+    }
+
+    public func clearNonOverrideArtworkCachePaths() async throws {
+        let ts = Date().timeIntervalSince1970
+        try await database.execute(
+            """
+            UPDATE game_artwork
+            SET local_cache_path = NULL, updated_at = ?
+            WHERE is_user_override = 0 AND local_cache_path IS NOT NULL;
+            """,
+            parameters: [.real(ts)]
         )
     }
 
