@@ -42,7 +42,7 @@ function isUploadedAsset(asset) {
     if (typeof asset === 'string') return asset.length > 0;
     if (!asset || typeof asset.name !== 'string' || asset.name.length === 0) return false;
     if (asset.state !== undefined && asset.state !== 'uploaded') return false;
-    if (asset.size !== undefined && Number(asset.size) <= 0) return false;
+    if (asset.size !== undefined && !(Number(asset.size) > 0)) return false;
     return true;
 }
 

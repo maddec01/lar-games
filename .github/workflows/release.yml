@@ -73,6 +73,7 @@ jobs:
                   GH_TOKEN: ${{ github.token }}
                   CHANNEL: ${{ inputs.channel }}
               run: |
+                  set -euo pipefail
                   head_sha=$(git rev-parse origin/main)
                   echo "HEAD_SHA=$head_sha" >> "$GITHUB_ENV"
 
@@ -84,7 +85,7 @@ jobs:
 
                   releases_file="$RUNNER_TEMP/releases.json"
                   gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                    | jq -cs 'add | map({(.tag_name): {draft: .draft, assets: [.assets[] | {name, state, size}]}}) | add // {}' \
+                    | jq -cs 'add | map(select(.tag_name? and .tag_name != "") | {(.tag_name): {draft: .draft, assets: [.assets[] | {name, state, size}]}}) | add // {}' \
                     > "$releases_file"
                   echo "RELEASES_JSON_PATH=$releases_file" >> "$GITHUB_ENV"
 
@@ -124,8 +125,9 @@ jobs:
                   TAG: ${{ needs.plan.outputs.tag }}
                   RELEASE_SHA: ${{ needs.plan.outputs.sha }}
               run: |
+                  set -euo pipefail
                   latest_nightly=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                    | jq -rs 'add | map(select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+$")) and ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | (any(endswith(".dmg")) and any(endswith(".zip")) and any(. == "appcast.xml") and any(. == "SHA256SUMS"))))) | sort_by(.tag_name | capture("nightly\\.(?<d>[0-9]{8})\\.(?<r>[0-9]+)$") | [(.d | tonumber), (.r | tonumber)]) | last | .tag_name // ""')
+                    | jq -rs 'add | map(select(.draft == false and (.tag_name? // "" | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+$")) and ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | (any(endswith(".dmg")) and any(endswith(".zip")) and any(. == "appcast.xml") and any(. == "SHA256SUMS"))))) | sort_by(.tag_name | capture("nightly\\.(?<d>[0-9]{8})\\.(?<r>[0-9]+)$") | [(.d | tonumber), (.r | tonumber)]) | last | .tag_name // ""')
                   if [ "$latest_nightly" != "$TAG" ]; then
                     echo "::notice::Skipping nightly-feed refresh: $TAG is no longer the newest complete Nightly (newest is ${latest_nightly:-none})."
                     exit 0
@@ -236,8 +238,17 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
                   GH_REPO: ${{ github.repository }}
+                  TAG: ${{ needs.plan.outputs.tag }}
                   RELEASE_SHA: ${{ needs.plan.outputs.sha }}
               run: |
+                  set -euo pipefail
+                  latest_nightly=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                    | jq -rs 'add | map(select(.draft == false and (.tag_name? // "" | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+$")) and ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | (any(endswith(".dmg")) and any(endswith(".zip")) and any(. == "appcast.xml") and any(. == "SHA256SUMS"))))) | sort_by(.tag_name | capture("nightly\\.(?<d>[0-9]{8})\\.(?<r>[0-9]+)$") | [(.d | tonumber), (.r | tonumber)]) | last | .tag_name // ""')
+                  if [ "$latest_nightly" != "$TAG" ]; then
+                    echo "::notice::Skipping nightly-feed update: $TAG is no longer the newest complete Nightly (newest is ${latest_nightly:-none})."
+                    exit 0
+                  fi
+
                   if gh release view nightly-feed >/dev/null 2>&1; then
                     gh release upload nightly-feed release-assets/appcast.xml --clobber
                   else
