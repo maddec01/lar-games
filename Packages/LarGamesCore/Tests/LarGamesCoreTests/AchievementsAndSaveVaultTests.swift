@@ -1095,10 +1095,51 @@ struct AchievementsAndSaveVaultTests {
         }
         #expect(try String(contentsOf: unrelatedDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "unrelated-keep")
 
+        // Replace `ActualSpelling` symlink with a DIFFERENT real directory on the same volume (different inode!) ->
+        // nil-plan Undo MUST reject with `.directoryIdentityChanged` and leave the replacement folder untouched!
+        try FileManager.default.removeItem(at: actualCaseDir)
+        try FileManager.default.createDirectory(at: actualCaseDir, withIntermediateDirectories: true)
+        try Data("replaced-dir-keep".utf8).write(to: actualCaseDir.appendingPathComponent("slot.sav"))
+        do {
+            _ = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: nil)
+            Issue.record("Expected directoryIdentityChanged for same-volume replacement directory")
+        } catch DurableIOError.directoryIdentityChanged {
+            // Expected
+        }
+        #expect(try String(contentsOf: actualCaseDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "replaced-dir-keep")
+
+        // Nil-plan Undo when a PARENT folder of the save root is swapped for a symlink -> MUST reject with `.symlinkRejected`!
+        let parentSwapHost = root.appendingPathComponent("ParentSwapHost", isDirectory: true)
+        let parentSwapChild = parentSwapHost.appendingPathComponent("Saves", isDirectory: true)
+        let parentSwapOther = root.appendingPathComponent("ParentSwapOther", isDirectory: true)
+        let parentSwapOtherChild = parentSwapOther.appendingPathComponent("Saves", isDirectory: true)
+        try FileManager.default.createDirectory(at: parentSwapChild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: parentSwapOtherChild, withIntermediateDirectories: true)
+        try Data("parent-v1".utf8).write(to: parentSwapChild.appendingPathComponent("p.sav"))
+        try Data("other-parent-keep".utf8).write(to: parentSwapOtherChild.appendingPathComponent("p.sav"))
+        let parentSwapPlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [parentSwapChild.path]))
+        guard case let .created(parentSwapSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: parentSwapPlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Parent swap snap failed")
+            return
+        }
+        try Data("parent-v2".utf8).write(to: parentSwapChild.appendingPathComponent("p.sav"))
+        _ = try await vault.restoreSnapshot(parentSwapSnap, approvedSavePlan: parentSwapPlan)
+        try FileManager.default.removeItem(at: parentSwapHost)
+        try FileManager.default.createSymbolicLink(atPath: parentSwapHost.path, withDestinationPath: parentSwapOther.path)
+        do {
+            _ = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: nil)
+            Issue.record("Expected symlinkRejected when parent directory was swapped for a symlink")
+        } catch DurableIOError.symlinkRejected {
+            // Expected
+        }
+        #expect(try String(contentsOf: parentSwapOtherChild.appendingPathComponent("p.sav"), encoding: .utf8) == "other-parent-keep")
+
         // Dangling symlink pointing OUTSIDE `/Volumes` resolved through `SavePathResolver.resolve`:
         // 1. Resolved while offline -> snapshot records `.unavailable` (NOT `.empty`), restoring offline snapshot
         //    after target returns throws `.noSaveRootsConfigured` and leaves live saves intact!
-        // 2. Resolved while ONLINE, then target disappears before `createSnapshot` -> STILL records `.unavailable`!
+        // 2. Resolved while ONLINE with BOTH direct path + symlink alias deduplicated -> target disappears before
+        //    `createSnapshot` -> STILL records `.unavailable` (preserving alias availability check!) and restoring
+        //    after target returns NEVER prunes live saves!
         let nasMountTarget = root.appendingPathComponent("mnt/nas/Saves", isDirectory: true)
         let nasLink = root.appendingPathComponent("NASLink")
         try FileManager.default.createSymbolicLink(atPath: nasLink.path, withDestinationPath: nasMountTarget.path)
@@ -1110,21 +1151,183 @@ struct AchievementsAndSaveVaultTests {
         #expect(nasOfflineSnap.decodedManifest?.roots.first?.status == .unavailable)
         try FileManager.default.createDirectory(at: nasMountTarget, withIntermediateDirectories: true)
         try Data("nas-precious".utf8).write(to: nasMountTarget.appendingPathComponent("save.dat"))
-        let nasOnlinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasLink.path]))
+        // Configure DIRECT path FIRST and ONLINE symlink alias SECOND so deduplication retains the direct path
+        // while preserving `nasLink` in `availabilityCheckPaths`!
+        let nasOnlineDualPlan = await resolver.resolve(
+            for: gameB.game,
+            installation: nil,
+            override: GameOverride(gameID: gameB.id, customSavePaths: [nasMountTarget.path, nasLink.path])
+        )
+        #expect(nasOnlineDualPlan.specs.count == 1)
         do {
-            _ = try await vault.restoreSnapshot(nasOfflineSnap, approvedSavePlan: nasOnlinePlan)
+            _ = try await vault.restoreSnapshot(nasOfflineSnap, approvedSavePlan: nasOnlineDualPlan)
             Issue.record("Expected noSaveRootsConfigured restoring all-unavailable snapshot")
         } catch SaveVaultError.noSaveRootsConfigured {
             // Expected
         }
         #expect(try String(contentsOf: nasMountTarget.appendingPathComponent("save.dat"), encoding: .utf8) == "nas-precious")
-        // Target disappears AFTER online resolution -> snapshotting with `nasOnlinePlan` STILL records `.unavailable`!
+        // Target disappears AFTER online dual-path resolution -> snapshotting STILL records `.unavailable`!
         try FileManager.default.removeItem(at: nasMountTarget)
-        guard case let .created(nasWentOfflineSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: nasOnlinePlan, trigger: .manual, settleMilliseconds: 0) else {
+        guard case let .created(nasWentOfflineSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: nasOnlineDualPlan, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("NAS went-offline snap failed")
             return
         }
         #expect(nasWentOfflineSnap.decodedManifest?.roots.first?.status == .unavailable)
+        // Recreate target with a new save -> restoring `nasWentOfflineSnap` MUST NOT prune it!
+        try FileManager.default.createDirectory(at: nasMountTarget, withIntermediateDirectories: true)
+        try Data("nas-after-return".utf8).write(to: nasMountTarget.appendingPathComponent("save.dat"))
+        do {
+            _ = try await vault.restoreSnapshot(nasWentOfflineSnap, approvedSavePlan: nasOnlineDualPlan)
+            Issue.record("Expected noSaveRootsConfigured restoring offline dual-alias snapshot")
+        } catch SaveVaultError.noSaveRootsConfigured {
+            // Expected
+        }
+        #expect(try String(contentsOf: nasMountTarget.appendingPathComponent("save.dat"), encoding: .utf8) == "nas-after-return")
+
+        // Retargeted LUDUSAVI symlink (non-`custom-` rootID!): resolving a Ludusavi plan while symlink points
+        // to A, then retargeting the symlink to B MUST fail closed with `.unapprovedSaveRoot` on createSnapshot,
+        // Restore, AND Undo without modifying or pruning B!
+        let ludusaviHome = root.appendingPathComponent("FakeHome", isDirectory: true)
+        let ludusaviParent = ludusaviHome.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let ludusaviDirA = root.appendingPathComponent("LudusaviDirA", isDirectory: true)
+        let ludusaviDirB = root.appendingPathComponent("LudusaviDirB", isDirectory: true)
+        try FileManager.default.createDirectory(at: ludusaviParent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ludusaviDirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: ludusaviDirB, withIntermediateDirectories: true)
+        try Data("ludu-A-v1".utf8).write(to: ludusaviDirA.appendingPathComponent("save.json"))
+        try Data("ludu-B-precious".utf8).write(to: ludusaviDirB.appendingPathComponent("save.json"))
+        let ludusaviLink = ludusaviParent.appendingPathComponent("FakeLuduGame")
+        try FileManager.default.createSymbolicLink(atPath: ludusaviLink.path, withDestinationPath: ludusaviDirA.path)
+        let ludusaviStore = LudusaviManifestStore(entries: [
+            LudusaviManifestEntry(
+                steamAppID: 999_001,
+                title: "Fake Ludusavi Game",
+                macOSPaths: ["<home>/Library/Application Support/FakeLuduGame"]
+            )
+        ])
+        let ludusaviResolver = SavePathResolver(
+            runnerRegistry: RunnerRegistry(runtimeManager: rtManager, paths: paths, hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true)),
+            manifestStore: ludusaviStore,
+            paths: paths,
+            homeDirectory: ludusaviHome
+        )
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:999001",
+                title: "Fake Ludusavi Game",
+                source: .steam,
+                platformSystem: .macOS,
+                steamAppID: 999_001,
+                buildVariant: .macOS,
+                installOwner: .steam,
+                installPath: root.path
+            )
+        ], scannedScopes: [])
+        let luduEntry = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 999_001 })
+        let luduGame = luduEntry.game
+        let luduInstall = try #require(luduEntry.installations.first)
+        let luduPlan = await ludusaviResolver.resolve(for: luduGame, installation: luduInstall, override: nil)
+        #expect(luduPlan.specs.count == 1)
+        #expect(luduPlan.specs[0].rootID.hasPrefix("ludusavi-"))
+        guard case let .created(luduSnap) = try await vault.createSnapshot(gameID: luduGame.id, savePlan: luduPlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Ludusavi snap failed")
+            return
+        }
+        try Data("ludu-A-v2".utf8).write(to: ludusaviDirA.appendingPathComponent("save.json"))
+        _ = try await vault.restoreSnapshot(luduSnap, approvedSavePlan: luduPlan)
+        // Retarget the Ludusavi symlink from A -> B!
+        try FileManager.default.removeItem(at: ludusaviLink)
+        try FileManager.default.createSymbolicLink(atPath: ludusaviLink.path, withDestinationPath: ludusaviDirB.path)
+        do {
+            _ = try await vault.createSnapshot(gameID: luduGame.id, savePlan: luduPlan, trigger: .manual, settleMilliseconds: 0)
+            Issue.record("Expected unapprovedSaveRoot on retargeted Ludusavi createSnapshot")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == luduPlan.specs[0].rootID)
+        }
+        do {
+            _ = try await vault.restoreSnapshot(luduSnap, approvedSavePlan: luduPlan)
+            Issue.record("Expected unapprovedSaveRoot on retargeted Ludusavi restoreSnapshot")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == luduPlan.specs[0].rootID)
+        }
+        do {
+            _ = try await vault.undoLastRestore(for: luduGame.id, gameTitle: "Fake Ludusavi Game", approvedSavePlan: luduPlan)
+            Issue.record("Expected unapprovedSaveRoot on retargeted Ludusavi undoLastRestore")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == luduPlan.specs[0].rootID)
+        }
+        #expect(try String(contentsOf: ludusaviDirB.appendingPathComponent("save.json"), encoding: .utf8) == "ludu-B-precious")
+
+        // ProcessSessionMonitor lock symmetry: when a symlinked save root goes offline OR is retargeted
+        // mid-game, exiting the child process MUST release the exact acquired lock key (zero leaked locks)!
+        let lockDirA = root.appendingPathComponent("LockSymDirA", isDirectory: true)
+        let lockDirB = root.appendingPathComponent("LockSymDirB", isDirectory: true)
+        try FileManager.default.createDirectory(at: lockDirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: lockDirB, withIntermediateDirectories: true)
+        try Data("lock-a".utf8).write(to: lockDirA.appendingPathComponent("s.sav"))
+        let lockSym = root.appendingPathComponent("LockSymLink")
+        try FileManager.default.createSymbolicLink(atPath: lockSym.path, withDestinationPath: lockDirA.path)
+        let instBID = try #require(gameB.installations.first?.id)
+
+        // Case (a): Target disappears mid-session, then returns after exit.
+        let gateFileA = root.appendingPathComponent("gate-a")
+        let lockLaunchPlanA = LaunchPlan(
+            gameID: gameB.id,
+            installationID: instBID,
+            runnerID: .nativeMacOS,
+            action: .spawnProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "while [ ! -f \"\(gateFileA.path)\" ]; do sleep 0.02; done"],
+                workingDirectory: root,
+                environment: EnvironmentAllowlist.sanitizedHostEnvironment()
+            ),
+            completionStrategy: .childProcess,
+            requestedDisplayPolicy: .desktopWindow,
+            effectiveDisplayPolicy: .desktopWindow,
+            displayPolicySupport: .supported,
+            protectedSaveRoots: [lockSym.path]
+        )
+        _ = try await monitor.launch(plan: lockLaunchPlanA)
+        try FileManager.default.removeItem(at: lockDirA)
+        try Data("go".utf8).write(to: gateFileA)
+        for _ in 0..<100 where await monitor.isGameLocked(gameB.id) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try FileManager.default.createDirectory(at: lockDirA, withIntermediateDirectories: true)
+        try Data("lock-a-back".utf8).write(to: lockDirA.appendingPathComponent("s.sav"))
+        #expect(await monitor.isSaveContainerLocked(lockDirA.path) == false)
+        #expect(await monitor.isSaveContainerLocked(lockSym.path) == false)
+        let afterOfflinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [lockSym.path]))
+        _ = try await vault.createSnapshot(gameID: gameB.id, savePlan: afterOfflinePlan, trigger: .manual, settleMilliseconds: 0)
+
+        // Case (b): Symlink is retargeted A -> B mid-session, then process exits.
+        let gateFileB = root.appendingPathComponent("gate-b")
+        let lockLaunchPlanB = LaunchPlan(
+            gameID: gameB.id,
+            installationID: instBID,
+            runnerID: .nativeMacOS,
+            action: .spawnProcess(
+                executableURL: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", "while [ ! -f \"\(gateFileB.path)\" ]; do sleep 0.02; done"],
+                workingDirectory: root,
+                environment: EnvironmentAllowlist.sanitizedHostEnvironment()
+            ),
+            completionStrategy: .childProcess,
+            requestedDisplayPolicy: .desktopWindow,
+            effectiveDisplayPolicy: .desktopWindow,
+            displayPolicySupport: .supported,
+            protectedSaveRoots: [lockSym.path]
+        )
+        _ = try await monitor.launch(plan: lockLaunchPlanB)
+        try FileManager.default.removeItem(at: lockSym)
+        try FileManager.default.createSymbolicLink(atPath: lockSym.path, withDestinationPath: lockDirB.path)
+        try Data("go".utf8).write(to: gateFileB)
+        for _ in 0..<100 where await monitor.isGameLocked(gameB.id) {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(await monitor.isSaveContainerLocked(lockDirA.path) == false)
+        #expect(await monitor.isSaveContainerLocked(lockDirB.path) == false)
+        #expect(await monitor.isSaveContainerLocked(lockSym.path) == false)
 
         // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
         // with `.unapprovedSaveRoot` for createSnapshot, Restore, AND Undo before touching B!

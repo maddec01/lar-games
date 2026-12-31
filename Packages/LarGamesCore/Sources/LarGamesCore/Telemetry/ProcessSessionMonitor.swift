@@ -173,6 +173,7 @@ public actor ProcessSessionMonitor {
         var exitSource: (any DispatchSourceProcess)?
         var ephemeralDir: URL?
         var wineserverPath: String?
+        var lockedCanonicalRoots: [String] = []
         var uiDismissedLaunchBanner: Bool = false
         var sleepStartedAt: Date?
     }
@@ -293,15 +294,16 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
+                    let lockedRoots = acquireLocks(for: updated)
                     let tracked = TrackedSession(
                         record: updated,
                         process: nil,
                         exitSource: nil,
                         ephemeralDir: ephemeralDirIfExists(sessionID: session.id),
-                        wineserverPath: resolvedWS
+                        wineserverPath: resolvedWS,
+                        lockedCanonicalRoots: lockedRoots
                     )
                     activeSessions[session.id] = tracked
-                    acquireLocks(for: updated)
                     if let pinned = updated.pinnedRuntimePath {
                         await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
                     }
@@ -351,14 +353,15 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
+                    let lockedRoots = acquireLocks(for: updated)
                     let tracked = TrackedSession(
                         record: updated,
                         process: nil,
                         exitSource: nil,
-                        ephemeralDir: ephemeralDirIfExists(sessionID: session.id)
+                        ephemeralDir: ephemeralDirIfExists(sessionID: session.id),
+                        lockedCanonicalRoots: lockedRoots
                     )
                     activeSessions[session.id] = tracked
-                    acquireLocks(for: updated)
                     if let pinned = updated.pinnedRuntimePath {
                         await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
                     }
@@ -382,14 +385,18 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
-                    activeSessions[updated.id] = TrackedSession(record: updated)
-                    acquireLocks(for: updated)
+                    let lockedRoots = acquireLocks(for: updated)
+                    activeSessions[updated.id] = TrackedSession(record: updated, lockedCanonicalRoots: lockedRoots)
                 } else if session.launchStrategy == .steamHandoff && session.status == .launching {
                     // Ambiguous steam:// handoff after restart (cold Steam start may still launch game):
                     // keep save-protection locks until app launches+exits OR user explicitly confirms cancel!
                     aliveSessionIDs.insert(session.id)
-                    activeSessions[session.id] = TrackedSession(record: session, uiDismissedLaunchBanner: true)
-                    acquireLocks(for: session)
+                    let lockedRoots = acquireLocks(for: session)
+                    activeSessions[session.id] = TrackedSession(
+                        record: session,
+                        lockedCanonicalRoots: lockedRoots,
+                        uiDismissedLaunchBanner: true
+                    )
                 } else {
                     await finalizeDeadSessionOnStartup(session)
                 }
@@ -592,19 +599,20 @@ public actor ProcessSessionMonitor {
         }
 
         // Reserve locks & activeSessions SYNCHRONOUSLY before the first `await`!
+        let lockedRoots = acquireLocks(for: record)
         activeSessions[plan.sessionID] = TrackedSession(
             record: record,
             ephemeralDir: plan.ephemeralSessionDirectory,
-            wineserverPath: wineserverPath
+            wineserverPath: wineserverPath,
+            lockedCanonicalRoots: lockedRoots
         )
-        acquireLocks(for: record)
 
         // 1. Persist pre-dispatch intent (`status = launching`) BEFORE spawning any process or URL!
         do {
             try await repository.insertPlaySession(record)
         } catch {
             activeSessions.removeValue(forKey: plan.sessionID)
-            releaseLocks(for: record)
+            releaseLocks(for: record, lockedCanonicalRoots: lockedRoots)
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
             throw error
         }
@@ -980,7 +988,7 @@ public actor ProcessSessionMonitor {
     private func finishSession(sessionID: String, exitCode: Int?, status: PlaySessionStatus) async {
         guard let tracked = activeSessions.removeValue(forKey: sessionID) else { return }
         tracked.exitSource?.cancel()
-        releaseLocks(for: tracked.record)
+        releaseLocks(for: tracked.record, lockedCanonicalRoots: tracked.lockedCanonicalRoots)
 
         if let pinned = tracked.record.pinnedRuntimePath {
             await runtimeManager.unpinRuntimePath(pinned, sessionID: sessionID)
@@ -1042,20 +1050,23 @@ public actor ProcessSessionMonitor {
         )
     }
 
-    private func acquireLocks(for record: PlaySessionRecord) {
+    @discardableResult
+    private func acquireLocks(for record: PlaySessionRecord) -> [String] {
         gameLocks[record.gameID] = record.id
+        var acquired: [String] = []
         for root in record.protectedSaveRoots {
             let norm = Self.canonicalLockPath(root)
             saveContainerLocks[norm, default: []].insert(record.id)
+            acquired.append(norm)
         }
+        return acquired
     }
 
-    private func releaseLocks(for record: PlaySessionRecord) {
+    private func releaseLocks(for record: PlaySessionRecord, lockedCanonicalRoots: [String]) {
         if gameLocks[record.gameID] == record.id {
             gameLocks.removeValue(forKey: record.gameID)
         }
-        for root in record.protectedSaveRoots {
-            let norm = Self.canonicalLockPath(root)
+        for norm in lockedCanonicalRoots {
             saveContainerLocks[norm]?.remove(record.id)
             if saveContainerLocks[norm]?.isEmpty == true {
                 saveContainerLocks.removeValue(forKey: norm)

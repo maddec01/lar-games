@@ -14,19 +14,45 @@ public struct SavePathSpec: Codable, Sendable, Equatable, Identifiable {
     public let isolation: SaveIsolationMode
     public let globPatterns: [String]
     public let note: String?
+    /// Symlink-resolved target bound when `SavePathResolver` created this plan.
+    /// Verified pre-flight on snapshot, restore, and undo so retargeting ANY symlink (Ludusavi,
+    /// Wine, Emulator, or Custom) after plan resolution is rejected before opening or writing.
+    public let expectedResolvedPath: String?
+    /// Deduplicated alias paths (such as symlink aliases pointing to the same target) whose
+    /// mount/dangling-link availability must also hold so offline targets record `.unavailable`.
+    public let availabilityCheckPaths: [String]
 
     public init(
         rootID: String,
         path: String,
         isolation: SaveIsolationMode,
         globPatterns: [String] = [],
-        note: String? = nil
+        note: String? = nil,
+        expectedResolvedPath: String? = nil,
+        availabilityCheckPaths: [String] = []
     ) {
         self.rootID = rootID
         self.path = path
         self.isolation = isolation
         self.globPatterns = globPatterns
         self.note = note
+        self.expectedResolvedPath = expectedResolvedPath
+        self.availabilityCheckPaths = availabilityCheckPaths
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case rootID, path, isolation, globPatterns, note, expectedResolvedPath, availabilityCheckPaths
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.rootID = try c.decode(String.self, forKey: .rootID)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.isolation = try c.decode(SaveIsolationMode.self, forKey: .isolation)
+        self.globPatterns = try c.decodeIfPresent([String].self, forKey: .globPatterns) ?? []
+        self.note = try c.decodeIfPresent(String.self, forKey: .note)
+        self.expectedResolvedPath = try c.decodeIfPresent(String.self, forKey: .expectedResolvedPath)
+        self.availabilityCheckPaths = try c.decodeIfPresent([String].self, forKey: .availabilityCheckPaths) ?? []
     }
 }
 

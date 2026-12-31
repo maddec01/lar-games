@@ -292,28 +292,61 @@ public struct SavePathResolver: Sendable {
             guard !norm.isEmpty else { return }
 
             // If a duplicate alias matches an already-retained spec:
-            // When the incoming alias is a dangling/unmounted symlink while the earlier entry was its
-            // missing direct target, upgrade the retained spec's `path` to the dangling symlink so
-            // `createSnapshot` records `.unavailable` instead of `.empty`!
+            // Preserve the alias's availability check path even when both direct path and symlink alias
+            // are online at resolution time so a later offline transition still records `.unavailable`
+            // (never `.empty`). If the incoming alias is already dangling/unmounted while the existing
+            // entry looked mounted, also upgrade the primary `path` to the dangling alias.
             if seenPaths.contains(norm)
                 || seenPaths.contains(canonical)
                 || seenPaths.contains(symlinkResolved)
                 || seenRootIDs.contains(spec.rootID)
                 || (dirIdentity.map({ seenIdentities.contains($0) }) ?? false) {
-                if !isNormMounted,
-                   let existingIdx = specs.firstIndex(where: {
-                       $0.rootID == spec.rootID
-                           || DurableFileIO.resolveSymlinkComponentsOnly($0.path) == symlinkResolved
-                   }),
-                   DurableFileIO.isTargetVolumeMounted(forPath: specs[existingIdx].path) {
+                if let existingIdx = specs.firstIndex(where: { existing in
+                    if existing.rootID == spec.rootID { return true }
+                    let existingSymlinkResolved = existing.expectedResolvedPath
+                        ?? DurableFileIO.resolveSymlinkComponentsOnly(existing.path)
+                    if existingSymlinkResolved == symlinkResolved { return true }
+                    let existingCanonical = DurableFileIO.resolveDeepestExistingPath(existing.path)
+                    if existingCanonical == canonical { return true }
+                    if let dirIdentity {
+                        var est = stat()
+                        if Darwin.lstat(existingCanonical, &est) == 0,
+                           FileSystemIdentity(dev: est.st_dev, ino: est.st_ino) == dirIdentity {
+                            return true
+                        }
+                    }
+                    return false
+                }) {
                     let prev = specs[existingIdx]
-                    specs[existingIdx] = SavePathSpec(
-                        rootID: prev.rootID,
-                        path: norm,
-                        isolation: prev.isolation,
-                        globPatterns: prev.globPatterns,
-                        note: prev.note
-                    )
+                    var aliases = prev.availabilityCheckPaths
+                    let shouldUpgradePrimary = !isNormMounted
+                        && DurableFileIO.isTargetVolumeMounted(forPath: prev.path)
+                    if shouldUpgradePrimary {
+                        if prev.path != norm && !aliases.contains(prev.path) {
+                            aliases.append(prev.path)
+                        }
+                        aliases.removeAll { $0 == norm }
+                        specs[existingIdx] = SavePathSpec(
+                            rootID: prev.rootID,
+                            path: norm,
+                            isolation: prev.isolation,
+                            globPatterns: prev.globPatterns,
+                            note: prev.note,
+                            expectedResolvedPath: prev.expectedResolvedPath ?? symlinkResolved,
+                            availabilityCheckPaths: aliases
+                        )
+                    } else if norm != prev.path && !aliases.contains(norm) {
+                        aliases.append(norm)
+                        specs[existingIdx] = SavePathSpec(
+                            rootID: prev.rootID,
+                            path: prev.path,
+                            isolation: prev.isolation,
+                            globPatterns: prev.globPatterns,
+                            note: prev.note,
+                            expectedResolvedPath: prev.expectedResolvedPath ?? symlinkResolved,
+                            availabilityCheckPaths: aliases
+                        )
+                    }
                 }
                 return
             }
@@ -335,15 +368,17 @@ public struct SavePathResolver: Sendable {
             seenPaths.insert(symlinkResolved)
             seenRootIDs.insert(spec.rootID)
             if let dirIdentity { seenIdentities.insert(dirIdentity) }
-            // Keep `norm` on `SavePathSpec.path`: if a symlink target goes offline after resolution,
-            // `isTargetVolumeMounted(forPath: norm)` still detects the dangling link as `.unavailable`
-            // (never `.empty`), while `SaveVaultManager` re-verifies `customRootID` pre-flight on every op!
+            // Keep `norm` on `SavePathSpec.path` for offline/dangling-link detection, and bind
+            // `expectedResolvedPath` so `SaveVaultManager` verifies symlink targets for EVERY root
+            // (Ludusavi, Wine, Emulator, Custom) and opens the symlink-free target directly!
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
                 path: norm,
                 isolation: spec.isolation,
                 globPatterns: spec.globPatterns,
-                note: spec.note
+                note: spec.note,
+                expectedResolvedPath: symlinkResolved,
+                availabilityCheckPaths: []
             ))
         }
 

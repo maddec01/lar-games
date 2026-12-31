@@ -486,14 +486,31 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
     public init(
         directoryPath: String,
         expectedVolumeUUID requiredUUID: String? = nil,
-        expectedInode requiredInode: ino_t? = nil
+        expectedInode requiredInode: ino_t? = nil,
+        rejectSymlinks: Bool = false
     ) throws {
         guard DurableFileIO.isTargetVolumeMounted(forPath: directoryPath) else {
             throw DurableIOError.volumeUnmounted(path: directoryPath)
         }
-        let resolved = URL(fileURLWithPath: directoryPath).resolvingSymlinksInPath().standardizedFileURL.path
-        let openedFD = Darwin.open(resolved, O_RDONLY | O_DIRECTORY)
+        if rejectSymlinks {
+            var leafStat = stat()
+            if Darwin.lstat(directoryPath, &leafStat) == 0,
+               (leafStat.st_mode & S_IFMT) == S_IFLNK {
+                throw DurableIOError.symlinkRejected(path: directoryPath)
+            }
+            if DurableFileIO.resolveSymlinkComponentsOnly(directoryPath) != directoryPath {
+                throw DurableIOError.symlinkRejected(path: directoryPath)
+            }
+        }
+        let resolved = rejectSymlinks
+            ? directoryPath
+            : URL(fileURLWithPath: directoryPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let openFlags: Int32 = rejectSymlinks ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW) : (O_RDONLY | O_DIRECTORY)
+        let openedFD = Darwin.open(resolved, openFlags)
         guard openedFD >= 0 else {
+            if rejectSymlinks && errno == ELOOP {
+                throw DurableIOError.symlinkRejected(path: resolved)
+            }
             throw DurableIOError.openFailed(path: resolved, errno: errno)
         }
 

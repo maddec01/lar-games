@@ -525,8 +525,9 @@ public actor SaveVaultManager {
         var fileEntries: [SaveManifestFileEntry] = []
 
         for spec in savePlan.specs {
-            // Symlink-resolved mount & dangling-symlink check: unmounted external drive OR dangling symlink -> `.unavailable`!
-            if !DurableFileIO.isTargetVolumeMounted(forPath: spec.path) {
+            // Symlink-resolved mount & dangling-symlink check across primary path AND any deduplicated
+            // alias paths: an unmounted external drive OR dangling symlink -> `.unavailable` (never `.empty`)!
+            if !Self.isRootTargetMounted(path: spec.path, availabilityCheckPaths: spec.availabilityCheckPaths) {
                 rootEntries.append(SaveManifestRootEntry(
                     rootID: spec.rootID,
                     canonicalPath: spec.path,
@@ -538,16 +539,33 @@ public actor SaveVaultManager {
                 ))
                 continue
             }
+            let resolvedTarget = DurableFileIO.resolveSymlinkComponentsOnly(spec.path)
+            if !DurableFileIO.isTargetVolumeMounted(forPath: resolvedTarget) {
+                rootEntries.append(SaveManifestRootEntry(
+                    rootID: spec.rootID,
+                    canonicalPath: resolvedTarget,
+                    isolation: spec.isolation,
+                    status: .unavailable,
+                    fileCount: 0,
+                    totalBytes: 0,
+                    globPatterns: spec.globPatterns
+                ))
+                continue
+            }
+            if let expectedResolvedPath = spec.expectedResolvedPath,
+               resolvedTarget != expectedResolvedPath {
+                throw SaveVaultError.unapprovedSaveRoot(rootID: spec.rootID)
+            }
             if spec.rootID.hasPrefix("custom-"),
-               SaveRootIDGenerator.customRootID(expandedPath: spec.path) != spec.rootID {
+               SaveRootIDGenerator.customRootID(expandedPath: resolvedTarget) != spec.rootID {
                 throw SaveVaultError.unapprovedSaveRoot(rootID: spec.rootID)
             }
 
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: spec.path, isDirectory: &isDir), isDir.boolValue else {
+            guard fm.fileExists(atPath: resolvedTarget, isDirectory: &isDir), isDir.boolValue else {
                 rootEntries.append(SaveManifestRootEntry(
                     rootID: spec.rootID,
-                    canonicalPath: spec.path,
+                    canonicalPath: resolvedTarget,
                     isolation: spec.isolation,
                     status: .empty,
                     fileCount: 0,
@@ -557,7 +575,7 @@ public actor SaveVaultManager {
                 continue
             }
 
-            let canonicalRoot = URL(fileURLWithPath: spec.path).resolvingSymlinksInPath().standardizedFileURL.path
+            let canonicalRoot = URL(fileURLWithPath: resolvedTarget).resolvingSymlinksInPath().standardizedFileURL.path
             // Also verify resolved canonical path is mounted!
             if !DurableFileIO.isTargetVolumeMounted(forPath: canonicalRoot) {
                 rootEntries.append(SaveManifestRootEntry(
@@ -665,11 +683,50 @@ public actor SaveVaultManager {
         return .created(record)
     }
 
+    private static func isRootTargetMounted(path: String, availabilityCheckPaths: [String]) -> Bool {
+        guard DurableFileIO.isTargetVolumeMounted(forPath: path) else { return false }
+        for alias in availabilityCheckPaths {
+            if !DurableFileIO.isTargetVolumeMounted(forPath: alias) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// Resolves symlinks ONCE in pre-flight, verifies mount/dangling-alias safety, checks
+    /// `expectedResolvedPath` (for ALL root types: Ludusavi, Wine, Emulator, Custom) and
+    /// `customRootID` (for `custom-` roots), and returns the symlink-free resolved target path
+    /// so subsequent directory opens NEVER follow a live symlink again.
+    private static func resolveAndVerifyApprovedTarget(
+        path: String,
+        rootID: String,
+        expectedResolvedPath: String?,
+        availabilityCheckPaths: [String]
+    ) throws -> String {
+        guard isRootTargetMounted(path: path, availabilityCheckPaths: availabilityCheckPaths) else {
+            throw DurableIOError.volumeUnmounted(path: path)
+        }
+        let resolvedTarget = DurableFileIO.resolveSymlinkComponentsOnly(path)
+        guard DurableFileIO.isTargetVolumeMounted(forPath: resolvedTarget) else {
+            throw DurableIOError.volumeUnmounted(path: resolvedTarget)
+        }
+        if let expectedResolvedPath, resolvedTarget != expectedResolvedPath {
+            throw SaveVaultError.unapprovedSaveRoot(rootID: rootID)
+        }
+        if rootID.hasPrefix("custom-"),
+           SaveRootIDGenerator.customRootID(expandedPath: resolvedTarget) != rootID {
+            throw SaveVaultError.unapprovedSaveRoot(rootID: rootID)
+        }
+        return resolvedTarget
+    }
+
     // MARK: - Journaled Multi-Root Restore (Approved-Root Bound, Descriptor-Bound, 10-Step Protocol)
 
     private struct ApprovedRestoreRoot {
         let rootID: String
         let approvedPath: String
+        let expectedResolvedPath: String?
+        let availabilityCheckPaths: [String]
         let isolation: SaveIsolationMode
         let globPatterns: [String]
         let snapshotStatus: SaveRootStatus
@@ -756,6 +813,8 @@ public actor SaveVaultManager {
             approvedRoots.append(ApprovedRestoreRoot(
                 rootID: spec.rootID,
                 approvedPath: spec.path,
+                expectedResolvedPath: spec.expectedResolvedPath,
+                availabilityCheckPaths: spec.availabilityCheckPaths,
                 isolation: spec.isolation,
                 globPatterns: spec.globPatterns,
                 snapshotStatus: root.status
@@ -831,25 +890,24 @@ public actor SaveVaultManager {
         let targetFiles = manifest.files.filter { eligibleRootIDs.contains($0.rootID) }
         var verifiedTargetBlobs: [String: Data] = [:]
 
+        var resolvedTargetByRootID: [String: String] = [:]
         for root in approvedRoots {
-            guard DurableFileIO.isTargetVolumeMounted(forPath: root.approvedPath) else {
-                throw DurableIOError.volumeUnmounted(path: root.approvedPath)
-            }
-            // Re-verify custom `rootID` against current symlink resolution so a pre-resolved plan whose
-            // symlink was retargeted to another folder can NEVER write into the wrong directory!
-            if root.rootID.hasPrefix("custom-"),
-               SaveRootIDGenerator.customRootID(expandedPath: root.approvedPath) != root.rootID {
-                throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
-            }
+            resolvedTargetByRootID[root.rootID] = try Self.resolveAndVerifyApprovedTarget(
+                path: root.approvedPath,
+                rootID: root.rootID,
+                expectedResolvedPath: root.expectedResolvedPath,
+                availabilityCheckPaths: root.availabilityCheckPaths
+            )
         }
         let rootByID = Dictionary(uniqueKeysWithValues: approvedRoots.map { ($0.rootID, $0) })
         for file in targetFiles {
             _ = try DurableFileIO.validatedRelativeComponents(file.relativePath)
-            if let root = rootByID[file.rootID] {
+            if let root = rootByID[file.rootID],
+               let resolvedTarget = resolvedTargetByRootID[file.rootID] {
                 if !root.globPatterns.isEmpty {
-                    let checkPath = fm.fileExists(atPath: root.approvedPath)
-                        ? root.approvedPath
-                        : URL(fileURLWithPath: root.approvedPath).deletingLastPathComponent().path
+                    let checkPath = fm.fileExists(atPath: resolvedTarget)
+                        ? resolvedTarget
+                        : URL(fileURLWithPath: resolvedTarget).deletingLastPathComponent().path
                     let caseInsensitive = !DurableFileIO.isVolumeCaseSensitive(forPath: checkPath)
                     let allowed = root.globPatterns.contains {
                         Self.matchesGlob(file.relativePath, pattern: $0, caseInsensitive: caseInsensitive)
@@ -858,8 +916,8 @@ public actor SaveVaultManager {
                         throw SaveVaultError.unapprovedSaveFile(rootID: file.rootID, relativePath: file.relativePath)
                     }
                 }
-                if fm.fileExists(atPath: root.approvedPath) {
-                    let resolved = URL(fileURLWithPath: root.approvedPath).resolvingSymlinksInPath().standardizedFileURL.path
+                if fm.fileExists(atPath: resolvedTarget) {
+                    let resolved = URL(fileURLWithPath: resolvedTarget).resolvingSymlinksInPath().standardizedFileURL.path
                     _ = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: resolved)
                 }
             }
@@ -869,16 +927,18 @@ public actor SaveVaultManager {
         }
 
         // Step 2b: Now durably create any missing live root directories (`F_FULLFSYNC`ing their parents!)
-        // and open & hold `O_RDONLY | O_DIRECTORY` descriptors pinned to non-nil `volumeUUID`s!
+        // and open & hold `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` descriptors on the ALREADY-RESOLVED
+        // symlink-free target paths (never re-following live symlinks after pre-flight!).
         var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
         defer {
             for desc in heldDescriptors.values { desc.close() }
         }
         for root in approvedRoots {
-            if !fm.fileExists(atPath: root.approvedPath) {
-                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: root.approvedPath, isDirectory: true), mode: 0o755)
+            guard let resolvedTarget = resolvedTargetByRootID[root.rootID] else { continue }
+            if !fm.fileExists(atPath: resolvedTarget) {
+                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: resolvedTarget, isDirectory: true), mode: 0o755)
             }
-            let desc = try HeldDirectoryDescriptor(directoryPath: root.approvedPath)
+            let desc = try HeldDirectoryDescriptor(directoryPath: resolvedTarget, rejectSymlinks: true)
             heldDescriptors[root.rootID] = desc
         }
 
@@ -1349,14 +1409,20 @@ public actor SaveVaultManager {
                 throw SaveVaultError.duplicateSaveRootID(rootID: root.rootID)
             }
         }
-        let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])] = try undoSet.roots.map { root in
+        let resolvedRoots: [(
+            root: SaveUndoRootInfo,
+            targetPath: String,
+            expectedResolvedPath: String?,
+            availabilityCheckPaths: [String],
+            globPatterns: [String]
+        )] = try undoSet.roots.map { root in
             if approvedSavePlan != nil {
                 guard let spec = approvedByID[root.rootID] else {
                     throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
                 }
-                return (root, spec.path, spec.globPatterns)
+                return (root, spec.path, spec.expectedResolvedPath, spec.availabilityCheckPaths, spec.globPatterns)
             }
-            return (root, root.canonicalPath, [])
+            return (root, root.canonicalPath, nil, [], [])
         }
 
         try await sessionMonitor.acquireExternalLock(
@@ -1409,7 +1475,13 @@ public actor SaveVaultManager {
         undoID: String,
         gameID: String,
         undoSet: SaveUndoWriteSet,
-        resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])],
+        resolvedRoots: [(
+            root: SaveUndoRootInfo,
+            targetPath: String,
+            expectedResolvedPath: String?,
+            availabilityCheckPaths: [String],
+            globPatterns: [String]
+        )],
         hasApprovedSavePlan: Bool,
         blobSourceRoot: URL,
         usedLocalRecoveryCopy: Bool,
@@ -1420,20 +1492,21 @@ public actor SaveVaultManager {
         let filesToRestore = undoSet.overwrittenPaths + undoSet.prunedPaths
         let rootInfoByID = Dictionary(uniqueKeysWithValues: resolvedRoots.map { ($0.root.rootID, $0) })
 
-        // Pre-flight BEFORE creating directories: validate volumes, symlink targets, paths, approved globs, and ALL blobs!
+        // Pre-flight BEFORE creating directories: resolve symlinks ONCE, validate volumes/aliases/targets,
+        // paths, approved globs, and ALL blobs! Use the symlink-free resolved target for every later step.
+        var effectiveTargetByRootID: [String: String] = [:]
         for item in resolvedRoots {
-            guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
-                throw DurableIOError.volumeUnmounted(path: item.targetPath)
-            }
-            // Re-verify custom `rootID` when bound to an `approvedSavePlan` (catching retargeted symlinks).
-            // When `approvedSavePlan == nil`, `item.targetPath` is `F_GETPATH`-resolved `root.canonicalPath`
-            // (which has zero symlinks), so reject any symlink placed at `item.targetPath` AND enforce `rootInode`!
             if hasApprovedSavePlan {
-                if item.root.rootID.hasPrefix("custom-"),
-                   SaveRootIDGenerator.customRootID(expandedPath: item.targetPath) != item.root.rootID {
-                    throw SaveVaultError.unapprovedSaveRoot(rootID: item.root.rootID)
-                }
+                effectiveTargetByRootID[item.root.rootID] = try Self.resolveAndVerifyApprovedTarget(
+                    path: item.targetPath,
+                    rootID: item.root.rootID,
+                    expectedResolvedPath: item.expectedResolvedPath,
+                    availabilityCheckPaths: item.availabilityCheckPaths
+                )
             } else {
+                guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
+                    throw DurableIOError.volumeUnmounted(path: item.targetPath)
+                }
                 var targetStat = stat()
                 if Darwin.lstat(item.targetPath, &targetStat) == 0,
                    (targetStat.st_mode & S_IFMT) == S_IFLNK {
@@ -1442,13 +1515,16 @@ public actor SaveVaultManager {
                 if DurableFileIO.resolveSymlinkComponentsOnly(item.targetPath) != item.targetPath {
                     throw DurableIOError.symlinkRejected(path: item.targetPath)
                 }
+                effectiveTargetByRootID[item.root.rootID] = item.targetPath
             }
         }
         func verifyAllowedByCurrentGlob(rootID: String, relativePath: String) throws {
-            guard let item = rootInfoByID[rootID], !item.globPatterns.isEmpty else { return }
-            let checkPath = fm.fileExists(atPath: item.targetPath)
-                ? item.targetPath
-                : URL(fileURLWithPath: item.targetPath).deletingLastPathComponent().path
+            guard let item = rootInfoByID[rootID],
+                  !item.globPatterns.isEmpty,
+                  let effectiveTarget = effectiveTargetByRootID[rootID] else { return }
+            let checkPath = fm.fileExists(atPath: effectiveTarget)
+                ? effectiveTarget
+                : URL(fileURLWithPath: effectiveTarget).deletingLastPathComponent().path
             let caseInsensitive = !DurableFileIO.isVolumeCaseSensitive(forPath: checkPath)
             let allowed = item.globPatterns.contains {
                 Self.matchesGlob(relativePath, pattern: $0, caseInsensitive: caseInsensitive)
@@ -1475,19 +1551,22 @@ public actor SaveVaultManager {
             for desc in heldDescriptors.values { desc.close() }
         }
         for item in resolvedRoots {
-            let existedBeforeUndo = fm.fileExists(atPath: item.targetPath)
+            guard let effectiveTarget = effectiveTargetByRootID[item.root.rootID] else { continue }
+            let existedBeforeUndo = fm.fileExists(atPath: effectiveTarget)
             if !existedBeforeUndo {
-                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: item.targetPath, isDirectory: true), mode: 0o755)
+                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: effectiveTarget, isDirectory: true), mode: 0o755)
             }
-            // Enforce original `volumeUUID`, plus `rootInode` when nil-plan Undo opens an existing directory
-            // (so replacing the folder with another directory or symlink on the same volume is ALWAYS rejected!).
+            // Enforce original `volumeUUID`, reject any symlink via `O_NOFOLLOW`, plus enforce `rootInode`
+            // when nil-plan Undo opens an existing directory (so replacing the folder with another directory
+            // or symlink on the same volume is ALWAYS rejected!).
             let expectedInode: ino_t? = (!hasApprovedSavePlan && existedBeforeUndo)
                 ? item.root.rootInode.map { ino_t($0) }
                 : nil
             heldDescriptors[item.root.rootID] = try HeldDirectoryDescriptor(
-                directoryPath: item.targetPath,
+                directoryPath: effectiveTarget,
                 expectedVolumeUUID: item.root.volumeUUID,
-                expectedInode: expectedInode
+                expectedInode: expectedInode,
+                rejectSymlinks: true
             )
         }
 
