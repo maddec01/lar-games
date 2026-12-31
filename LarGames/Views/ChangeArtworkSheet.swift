@@ -71,6 +71,10 @@ struct ChangeArtworkSheet: View {
         candidates.filter { $0.slot == selectedSlot }
     }
 
+    private var isBusyMutating: Bool {
+        isApplying || appState.isScrapingArtwork
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -210,7 +214,7 @@ struct ChangeArtworkSheet: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isApplying)
+                        .disabled(isBusyMutating)
                     }
                 }
                 Spacer(minLength: 0)
@@ -242,7 +246,7 @@ struct ChangeArtworkSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(isApplying)
+                .disabled(isBusyMutating)
             }
             .frame(width: 244, height: 126)
             .background(
@@ -261,6 +265,7 @@ struct ChangeArtworkSheet: View {
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                guard !isBusyMutating else { return false }
                 let targetSlot = selectedSlot
                 return handleDrop(providers: providers, for: targetSlot)
             }
@@ -364,7 +369,7 @@ struct ChangeArtworkSheet: View {
                                     candidate: candidate,
                                     slot: candidate.slot,
                                     isCurrent: isCandidateCurrentlyApplied(candidate),
-                                    isApplying: isApplying
+                                    isApplying: isBusyMutating
                                 ) {
                                     Task { await performApplyCandidate(candidate) }
                                 }
@@ -427,12 +432,17 @@ struct ChangeArtworkSheet: View {
     }
 
     private func loadCurrentSlotPreview() async {
-        guard let path = currentLocalPath else {
+        guard let record = currentRecord else {
             currentSlotImage = nil
             return
         }
-        let token = "\(path)|\(currentRecord?.updatedAt.timeIntervalSince1970 ?? 0)"
-        let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 520, versionToken: token)
+        let token = "\(currentLocalPath ?? "none")|\(record.updatedAt.timeIntervalSince1970)"
+        let img = await LocalImageCache.shared.loadArtworkThumbnail(
+            for: record,
+            cacheRoot: appState.paths.artworkCacheDirectory,
+            maxPixelSize: 520,
+            versionToken: token
+        )
         guard !Task.isCancelled else { return }
         currentSlotImage = img
     }
@@ -574,6 +584,10 @@ private struct CandidateThumbnailCard: View {
         case .logo: return 94
         case .icon: return 118
         }
+    }
+
+    private var isBusyMutating: Bool {
+        isApplying || appState.isScrapingArtwork
     }
 
     var body: some View {

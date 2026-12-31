@@ -478,8 +478,8 @@ final class AppState {
         return map
     }
 
-    /// Validates ALL fields upfront before writing any item to Keychain so a missing field
-    /// never leaves an orphaned partial credential.
+    /// Validates ALL fields upfront before writing any item to Keychain, and rolls back prior items
+    /// if a Keychain write fails partway through so partial credentials are never left behind.
     func saveSecrets(_ entries: [(account: String, value: String)]) -> String? {
         var cleaned: [(account: String, value: String)] = []
         cleaned.reserveCapacity(entries.count)
@@ -490,14 +490,29 @@ final class AppState {
             }
             cleaned.append((entry.account, trimmed))
         }
+        var previousValues: [(account: String, value: String?)] = []
+        var writtenAccounts: [String] = []
         do {
             for item in cleaned {
+                let prior = try? secretStore.secret(forAccount: item.account)
+                previousValues.append((item.account, prior))
                 try secretStore.setSecret(item.value, forAccount: item.account)
+                writtenAccounts.append(item.account)
             }
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             credentialsRevision += 1
             return nil
         } catch {
+            // Roll back any already-written items in this batch to preserve all-or-nothing semantics.
+            for (account, prior) in previousValues where writtenAccounts.contains(account) {
+                if let prior {
+                    try? secretStore.setSecret(prior, forAccount: account)
+                } else {
+                    try? secretStore.deleteSecret(forAccount: account)
+                }
+            }
+            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+            credentialsRevision += 1
             return error.localizedDescription
         }
     }

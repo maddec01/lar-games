@@ -794,12 +794,13 @@ private struct CouchModeOverlayView: View {
             triggerCouchPlay(for: detailGame)
         }
         .task(id: focusedHeroTaskID) {
-            guard let path = focusedHeroPath else {
+            guard let heroRecord = focusedHeroRecord else {
                 backdropImage = nil
                 return
             }
-            let img = await LocalImageCache.shared.loadThumbnail(
-                atPath: path,
+            let img = await LocalImageCache.shared.loadArtworkThumbnail(
+                for: heroRecord,
+                cacheRoot: appState.paths.artworkCacheDirectory,
                 maxPixelSize: 1600,
                 versionToken: focusedHeroTaskID
             )

@@ -17,8 +17,9 @@ final class LocalImageCache: @unchecked Sendable {
 
     private let aspectCache = NSCache<NSString, NSNumber>()
 
-    /// Resolves an artwork record to a local file path, enforcing strict symlink-aware confinement
-    /// inside `cacheRoot` for cached entries while allowing scanner-discovered absolute local source paths.
+    /// Pure lexical, zero-disk-I/O path resolver safe for SwiftUI `body` layout & task-ID keys.
+    /// Rejects absolute or traversal `localCachePath` strings; full symlink-resolved confinement and
+    /// disk-existence fallback run off the main thread inside `resolveVerifiedPathOffMainThread`.
     static func resolveLocalPath(
         for record: GameArtworkRecord?,
         cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
@@ -30,17 +31,87 @@ final class LocalImageCache: @unchecked Sendable {
             guard !components.isEmpty,
                   components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
             else { return nil }
-            let canonicalRoot = cacheRoot.resolvingSymlinksInPath().standardizedFileURL
-            let prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
-            let candidate = canonicalRoot.appendingPathComponent(rel).standardizedFileURL
-            let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
-            guard candidate.path.hasPrefix(prefix), resolved.path.hasPrefix(prefix) else { return nil }
-            return resolved.path
+            let normalizedRoot = cacheRoot.standardizedFileURL
+            let prefix = normalizedRoot.path.hasSuffix("/") ? normalizedRoot.path : normalizedRoot.path + "/"
+            let candidate = normalizedRoot.appendingPathComponent(rel).standardizedFileURL
+            guard candidate.path.hasPrefix(prefix) else { return nil }
+            return candidate.path
         }
         if let source = record.sourceURL, source.hasPrefix("/") {
             return source
         }
         return nil
+    }
+
+    /// Off-main-thread resolver enforcing symlink-resolved confinement inside `cacheRoot` AND verifying
+    /// file existence, falling back seamlessly to a local `record.sourceURL` if the cache file was deleted.
+    private nonisolated static func resolveVerifiedPathOffMainThread(
+        for record: GameArtworkRecord?,
+        cacheRoot: URL
+    ) -> String? {
+        guard let record else { return nil }
+        let fm = FileManager.default
+        if let rel = record.localCachePath, !rel.isEmpty, !rel.hasPrefix("/") {
+            let components = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if !components.isEmpty && components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) {
+                let canonicalRoot = cacheRoot.resolvingSymlinksInPath().standardizedFileURL
+                let prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+                var current = canonicalRoot
+                var safe = true
+                for comp in components {
+                    current = current.appendingPathComponent(comp)
+                    if let attrs = try? fm.attributesOfItem(atPath: current.path) {
+                        if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                            safe = false
+                            break
+                        }
+                        let resolved = current.resolvingSymlinksInPath().standardizedFileURL
+                        if !resolved.path.hasPrefix(prefix) {
+                            safe = false
+                            break
+                        }
+                        current = resolved
+                    } else {
+                        safe = false
+                        break
+                    }
+                }
+                if safe && fm.fileExists(atPath: current.path) {
+                    return current.path
+                }
+            }
+        }
+        if let source = record.sourceURL, source.hasPrefix("/"), fm.fileExists(atPath: source) {
+            return source
+        }
+        return nil
+    }
+
+    /// Off-main-thread artwork thumbnail loader supporting symlink-confined cache resolution with automatic
+    /// fallback to local source files (and optional `.app` bundle icon) when a cached file is absent.
+    func loadArtworkThumbnail(
+        for record: GameArtworkRecord?,
+        secondaryRecord: GameArtworkRecord? = nil,
+        cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory,
+        fallbackPath: String? = nil,
+        maxPixelSize: Int = 600,
+        versionToken: String = ""
+    ) async -> NSImage? {
+        let resolvedPath = await Task.detached(priority: .utility) { () -> String? in
+            if Task.isCancelled { return nil }
+            if let primary = Self.resolveVerifiedPathOffMainThread(for: record, cacheRoot: cacheRoot) {
+                return primary
+            }
+            if let secondary = Self.resolveVerifiedPathOffMainThread(for: secondaryRecord, cacheRoot: cacheRoot) {
+                return secondary
+            }
+            if let fallbackPath, FileManager.default.fileExists(atPath: fallbackPath) {
+                return fallbackPath
+            }
+            return nil
+        }.value
+        guard let resolvedPath, !Task.isCancelled else { return nil }
+        return await loadThumbnail(atPath: resolvedPath, maxPixelSize: maxPixelSize, versionToken: versionToken)
     }
 
     func cachedImage(forKey key: String) -> NSImage? {
@@ -135,13 +206,26 @@ final class LocalImageCache: @unchecked Sendable {
                 return icon
             }
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let frameCount = CGImageSourceGetCount(source)
+            guard frameCount > 0 else { return nil }
+            var bestIndex = 0
+            var bestArea = 0
+            for idx in 0..<frameCount {
+                if let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
+                   let w = props[kCGImagePropertyPixelWidth] as? Int,
+                   let h = props[kCGImagePropertyPixelHeight] as? Int,
+                   w * h > bestArea {
+                    bestIndex = idx
+                    bestArea = w * h
+                }
+            }
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, bestIndex, options as CFDictionary) else {
                 return nil
             }
             let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -385,13 +469,20 @@ struct GameCoverArtworkView: View {
             .animation(.easeOut(duration: 0.15), value: isHovered)
             .onHover { isHovered = $0 }
             .task(id: artworkTaskID) {
-                guard let path = artworkSourcePath else {
-                    loadedImage = nil
-                    return
-                }
+                let fallbackAppPath: String? = {
+                    guard let primary = libraryGame.primaryInstallation,
+                          primary.buildVariant == .macOS,
+                          let exe = primary.executablePath,
+                          exe.hasSuffix(".app")
+                    else { return nil }
+                    return exe
+                }()
                 let maxPx = Int(max(width, height) * 2.2)
-                let img = await LocalImageCache.shared.loadThumbnail(
-                    atPath: path,
+                let img = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.cover],
+                    secondaryRecord: libraryGame.artwork[.icon],
+                    cacheRoot: cacheRoot,
+                    fallbackPath: fallbackAppPath,
                     maxPixelSize: max(420, min(maxPx, 760)),
                     versionToken: artworkTaskID
                 )

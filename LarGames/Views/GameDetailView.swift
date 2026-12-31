@@ -112,18 +112,35 @@ struct GameDetailView: View {
             heroImage = nil
             coverImage = nil
             logoImage = nil
-            if let heroPath = heroArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1600, versionToken: artworkTaskID)
+            let cacheRoot = appState.paths.artworkCacheDirectory
+            if libraryGame.artwork[.hero] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.hero],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 1600,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 heroImage = loaded
             }
-            if let coverPath = coverArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: coverPath, maxPixelSize: 720, versionToken: artworkTaskID)
+            if libraryGame.artwork[.cover] != nil || libraryGame.artwork[.icon] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.cover],
+                    secondaryRecord: libraryGame.artwork[.icon],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 720,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 coverImage = loaded
             }
-            if let logoPath = logoArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 640, versionToken: artworkTaskID)
+            if libraryGame.artwork[.logo] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.logo],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 640,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 logoImage = loaded
             }
