@@ -629,8 +629,9 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         override: GameOverride?
     ) async throws -> [SavePathSpec] {
         var specs: [SavePathSpec] = []
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }
@@ -856,8 +857,9 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
                 isolation: .gameScoped
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }
@@ -1046,27 +1048,59 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 globPatterns: ["\(escapedStem).state*"]
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }
 
-    /// Strips `--config`, `-c`, and `--appendconfig` from user/profile extra arguments so they can never
-    /// override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg` (`cheevos_*` / `rgui_config_directory`).
+    /// Strips `-c`, attached `-c<path>`, `--config`, `--appendconfig`, and their GNU `getopt_long`
+    /// unique long-option prefixes (e.g. `--conf=...`, `--append=...`) from user/profile extra arguments
+    /// so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
     private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
         var result: [String] = []
         var i = 0
+        var endOfOptions = false
         while i < args.count {
             let arg = args[i]
-            let lower = arg.lowercased()
-            if lower == "--config" || lower == "-c" || lower == "--appendconfig" {
+            if endOfOptions {
+                result.append(arg)
+                i += 1
+                continue
+            }
+            if arg == "--" {
+                endOfOptions = true
+                result.append(arg)
+                i += 1
+                continue
+            }
+            // Case-sensitive short option `-c` (separate OR attached `-c/path/to.cfg`, preserving `-C`)
+            if arg == "-c" {
                 i += 2
                 continue
             }
-            if lower.hasPrefix("--config=") || lower.hasPrefix("--appendconfig=") {
+            if arg.hasPrefix("-c") && arg.count > 2 {
                 i += 1
                 continue
+            }
+            // Long options `--config` / `--appendconfig` (and unambiguous GNU `getopt_long` prefixes)
+            if arg.hasPrefix("--") {
+                let optPart: String
+                let hasEquals: Bool
+                if let eqIdx = arg.firstIndex(of: "=") {
+                    optPart = String(arg[..<eqIdx])
+                    hasEquals = true
+                } else {
+                    optPart = arg
+                    hasEquals = false
+                }
+                let isConfigOpt = optPart.count >= 6 && "--config".hasPrefix(optPart)
+                let isAppendConfigOpt = optPart.count >= 8 && "--appendconfig".hasPrefix(optPart)
+                if isConfigOpt || isAppendConfigOpt {
+                    i += hasEquals ? 1 : 2
+                    continue
+                }
             }
             result.append(arg)
             i += 1
@@ -1203,8 +1237,9 @@ public struct PPSSPPRunner: GameRunner, Sendable {
                 note: note
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }
@@ -1328,8 +1363,9 @@ public struct DolphinRunner: GameRunner, Sendable {
                 note: "Shared Dolphin \(game.platformSystem.displayName) save container."
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }
@@ -1428,8 +1464,9 @@ public struct SwitchRunner: GameRunner, Sendable {
 
     public func savePathSpecs(for game: GameRecord, installation: GameInstallation, override: GameOverride?) async throws -> [SavePathSpec] {
         var specs: [SavePathSpec] = []
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
         }
         return specs
     }

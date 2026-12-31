@@ -1976,7 +1976,8 @@ public actor LibraryRepository {
         let hasSteam = (trimmedSteam?.isEmpty == false)
         let hasRA = (trimmedRA?.isEmpty == false)
         guard hasSteam || hasRA else {
-            return ("", [])
+            // Fail closed: when no provider account is active/connected, never expose historical accounts' data.
+            return (" AND 1 = 0", [])
         }
         var parts: [String] = []
         var params: [SQLiteValue] = []

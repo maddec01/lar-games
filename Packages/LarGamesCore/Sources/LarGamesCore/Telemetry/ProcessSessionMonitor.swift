@@ -188,6 +188,7 @@ public actor ProcessSessionMonitor {
     private var gameLocks: [String: String] = [:] // gameID -> sessionID
     private var saveContainerLocks: [String: Set<String>] = [:] // canonicalSaveRoot -> set of sessionIDs
     private var externalLocks: [String: ExternalLockRecord] = [:] // ownerID -> external Save Vault / recovery lock
+    private var globalVaultRecoveryBarrierReason: String?
     private var observersInstalled = false
     private var lastWakeTimestamp: Date?
     private var startupReconcileState: ReconcileState = .notStarted
@@ -467,6 +468,9 @@ public actor ProcessSessionMonitor {
         if externalLocks[ownerID] != nil {
             return
         }
+        if !isPendingRecovery, let barrier = globalVaultRecoveryBarrierReason {
+            throw RunnerError.saveContainerLocked(path: barrier)
+        }
         if isGameLocked(gameID) {
             throw RunnerError.gameAlreadyRunning(gameID: gameID)
         }
@@ -517,6 +521,19 @@ public actor ProcessSessionMonitor {
         Set(externalLocks.values.filter(\.isPendingRecovery).map(\.gameID))
     }
 
+    /// Sets or clears a global vault-recovery barrier (e.g. when a corrupted `.applying` journal
+    /// cannot even identify its target `gameID`, pausing all launches and vault mutations safely).
+    public func setGlobalVaultRecoveryBarrier(_ reason: String?) {
+        if globalVaultRecoveryBarrierReason != reason {
+            globalVaultRecoveryBarrierReason = reason
+            onSessionChange?()
+        }
+    }
+
+    public func globalVaultRecoveryBarrier() -> String? {
+        globalVaultRecoveryBarrierReason
+    }
+
     /// Executes a `LaunchPlan` with startup-reconcile gating, synchronous lock reservation before any `await`,
     /// pre-dispatch SQLite persistence, reference-counted runtime pinning, and zero-polling exit monitoring.
     @discardableResult
@@ -530,6 +547,10 @@ public actor ProcessSessionMonitor {
         }
 
         // Check locks synchronously BEFORE the first `await` (prevents actor reentrancy race!).
+        if let barrier = globalVaultRecoveryBarrierReason {
+            cleanupEphemeralDir(plan.ephemeralSessionDirectory)
+            throw RunnerError.saveContainerLocked(path: barrier)
+        }
         if isGameLocked(plan.gameID) {
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
             throw RunnerError.gameAlreadyRunning(gameID: plan.gameID)

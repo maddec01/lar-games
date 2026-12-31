@@ -53,6 +53,22 @@ public enum SaveGlobEscaper: Sendable {
     }
 }
 
+/// Generates stable, order-independent, build-variant-scoped logical `rootID`s (`docs/ARCHITECTURE.md` §7)
+/// so reordering custom paths or switching Windows ↔ macOS builds can NEVER cross-bind save directories.
+public enum SaveRootIDGenerator: Sendable {
+    public static func ludusaviRootID(variant: BuildVariant, template: String) -> String {
+        let normalized = template.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hash = DurableFileIO.sha256Data(Data("\(variant.rawValue)|\(normalized)".utf8)).prefix(12)
+        return "ludusavi-\(variant.rawValue)-\(hash)"
+    }
+
+    public static func customRootID(expandedPath: String) -> String {
+        let normalized = URL(fileURLWithPath: expandedPath).standardizedFileURL.path
+        let hash = DurableFileIO.sha256Data(Data(normalized.utf8)).prefix(12)
+        return "custom-\(hash)"
+    }
+}
+
 /// Low-level POSIX durability, descriptor-bound mutation (`openat`/`mkdirat`/`renameat`/`unlinkat`),
 /// volume-identity binding, symlink-resolved mount checks, iCloud completeness, and path confinement helpers
 /// implementing `docs/ARCHITECTURE.md` §7.
@@ -284,6 +300,12 @@ public enum DurableFileIO: Sendable {
         return true
     }
 
+    /// Queries whether the volume backing `path` uses case-sensitive filenames (defaults to `false` on macOS APFS).
+    public static func isVolumeCaseSensitive(forPath path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        return (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? false
+    }
+
     /// Queries the non-nil `volumeUUIDString` for an existing path. Refuses `nil` / empty UUIDs.
     public static func nonNilVolumeUUID(forExistingPath path: String) throws -> String {
         guard isTargetVolumeMounted(forPath: path) else {
@@ -381,7 +403,11 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
     private var isClosed = false
     private let lock = NSLock()
 
-    public init(directoryPath: String, expectedVolumeUUID requiredUUID: String? = nil) throws {
+    public init(
+        directoryPath: String,
+        expectedVolumeUUID requiredUUID: String? = nil,
+        expectedIdentity requiredIdentity: FileSystemIdentity? = nil
+    ) throws {
         guard DurableFileIO.isTargetVolumeMounted(forPath: directoryPath) else {
             throw DurableIOError.volumeUnmounted(path: directoryPath)
         }
@@ -404,6 +430,12 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             let code = errno
             Darwin.close(openedFD)
             throw DurableIOError.openFailed(path: actualPath, errno: code)
+        }
+
+        if let requiredIdentity,
+           st.st_dev != requiredIdentity.dev || st.st_ino != requiredIdentity.ino {
+            Darwin.close(openedFD)
+            throw DurableIOError.directoryIdentityChanged(path: actualPath)
         }
 
         do {

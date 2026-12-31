@@ -28,16 +28,19 @@ public struct LudusaviManifestEntry: Codable, Sendable, Equatable {
 }
 
 public struct ResolvedSavePlan: Sendable, Equatable {
+    public let gameID: String
     public let specs: [SavePathSpec]
     public let unsupportedRegistryPaths: [String]
     public let usesSteamCloud: Bool
     public let hasUnscopedSharedRoot: Bool
 
     public init(
+        gameID: String,
         specs: [SavePathSpec],
         unsupportedRegistryPaths: [String] = [],
         usesSteamCloud: Bool = false
     ) {
+        self.gameID = gameID
         self.specs = specs
         self.unsupportedRegistryPaths = unsupportedRegistryPaths
         self.usesSteamCloud = usesSteamCloud
@@ -128,7 +131,7 @@ public struct LudusaviManifestStore: Sendable {
         let xdgConfig = homeDirectory.appendingPathComponent(".config").path
 
         var specs: [SavePathSpec] = []
-        for (idx, rawTemplate) in templates.enumerated() {
+        for rawTemplate in templates {
             var expanded = rawTemplate
                 .replacingOccurrences(of: "<winAppData>", with: appData)
                 .replacingOccurrences(of: "<winLocalAppData>", with: localAppData)
@@ -138,7 +141,7 @@ public struct LudusaviManifestStore: Sendable {
                 .replacingOccurrences(of: "<xdgConfig>", with: xdgConfig)
             expanded = URL(fileURLWithPath: expanded).standardizedFileURL.path
             specs.append(SavePathSpec(
-                rootID: "ludusavi-\(idx)",
+                rootID: SaveRootIDGenerator.ludusaviRootID(variant: installation.buildVariant, template: rawTemplate),
                 path: expanded,
                 isolation: .gameScoped
             ))
@@ -321,11 +324,12 @@ public struct SavePathResolver: Sendable {
             }
         } else {
             // Even without a local installation, include any explicit custom save paths & registry notices.
-            for (idx, custom) in (override?.customSavePaths ?? []).enumerated()
+            for custom in (override?.customSavePaths ?? [])
                 where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let expanded = CustomSavePathExpander.expand(custom)
                 appendUnique(SavePathSpec(
-                    rootID: "custom-\(idx)",
-                    path: CustomSavePathExpander.expand(custom),
+                    rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded),
+                    path: expanded,
                     isolation: .gameScoped
                 ))
             }
@@ -336,6 +340,7 @@ public struct SavePathResolver: Sendable {
         }
 
         return ResolvedSavePlan(
+            gameID: game.id,
             specs: specs,
             unsupportedRegistryPaths: unsupportedRegistry,
             usesSteamCloud: usesSteamCloud
