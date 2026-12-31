@@ -118,6 +118,13 @@ jobs:
         permissions:
             contents: write
         steps:
+            - name: Check out release helper script
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+              with:
+                  ref: ${{ needs.plan.outputs.sha }}
+                  sparse-checkout: .github/scripts
+                  persist-credentials: false
+
             - name: Revalidate newest Nightly and refresh nightly-feed
               env:
                   GH_TOKEN: ${{ github.token }}
@@ -126,27 +133,25 @@ jobs:
                   RELEASE_SHA: ${{ needs.plan.outputs.sha }}
               run: |
                   set -euo pipefail
-                  # Guard against rolling back nightly-feed: $TAG must be complete, must be the newest
-                  # non-draft Nightly tag (even if a newer Nightly is mid-upload), and must not have a
-                  # lower sparkle:version build number than the currently published nightly-feed appcast.
-                  all_nightlies=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                    | jq -cs 'add | map(select(.draft == false and (.tag_name? // "" | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+$"))))')
-                  newest_any=$(jq -r 'sort_by(.tag_name | capture("nightly\\.(?<d>[0-9]{8})\\.(?<r>[0-9]+)$") | [(.d | tonumber), (.r | tonumber)]) | last | .tag_name // ""' <<<"$all_nightlies")
-                  tag_complete=$(jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag and ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | (any(endswith(".dmg")) and any(endswith(".zip")) and any(. == "appcast.xml") and any(. == "SHA256SUMS"))))) | length' <<<"$all_nightlies")
-                  if [ "$newest_any" != "$TAG" ] || [ "$tag_complete" -eq 0 ]; then
-                    echo "::notice::Skipping nightly-feed refresh: $TAG is not the newest complete Nightly (newest tag is ${newest_any:-none}, complete=$tag_complete)."
-                    exit 0
+                  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cs 'add // []' > "$RUNNER_TEMP/all-releases.json"
+                  gh release download "$TAG" --pattern appcast.xml --dir "$RUNNER_TEMP" --clobber
+
+                  current_feed_arg="NONE"
+                  has_feed_asset=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
+                  if [ "$has_feed_asset" -gt 0 ]; then
+                    mkdir -p "$RUNNER_TEMP/current-feed"
+                    gh release download nightly-feed --pattern appcast.xml --dir "$RUNNER_TEMP/current-feed" --clobber
+                    current_feed_arg="$RUNNER_TEMP/current-feed/appcast.xml"
                   fi
 
-                  gh release download "$TAG" --pattern appcast.xml --dir "$RUNNER_TEMP" --clobber
-                  new_build=$(sed -nE 's/.*sparkle:version="([0-9]+)".*/\1/p' "$RUNNER_TEMP/appcast.xml" | head -n 1 || true)
-                  if curl --fail --silent --location "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-feed/appcast.xml" -o "$RUNNER_TEMP/current-feed.xml"; then
-                    cur_build=$(sed -nE 's/.*sparkle:version="([0-9]+)".*/\1/p' "$RUNNER_TEMP/current-feed.xml" | head -n 1 || true)
-                    if [ -n "$new_build" ] && [ -n "$cur_build" ] && [ "$new_build" -lt "$cur_build" ]; then
-                      echo "::notice::Skipping nightly-feed refresh: $TAG build $new_build is older than published feed build $cur_build."
-                      exit 0
-                    fi
+                  status=0
+                  node .github/scripts/release-plan.cjs --check-feed "$TAG" "$RUNNER_TEMP/all-releases.json" "$RUNNER_TEMP/appcast.xml" "$current_feed_arg" || status=$?
+                  if [ "$status" -eq 2 ]; then
+                    exit 0
+                  elif [ "$status" -ne 0 ]; then
+                    exit "$status"
                   fi
+
                   if gh release view nightly-feed >/dev/null 2>&1; then
                     gh release upload nightly-feed "$RUNNER_TEMP/appcast.xml" --clobber
                   else
@@ -255,22 +260,22 @@ jobs:
                   RELEASE_SHA: ${{ needs.plan.outputs.sha }}
               run: |
                   set -euo pipefail
-                  all_nightlies=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                    | jq -cs 'add | map(select(.draft == false and (.tag_name? // "" | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]{8}\\.[0-9]+$"))))')
-                  newest_any=$(jq -r 'sort_by(.tag_name | capture("nightly\\.(?<d>[0-9]{8})\\.(?<r>[0-9]+)$") | [(.d | tonumber), (.r | tonumber)]) | last | .tag_name // ""' <<<"$all_nightlies")
-                  tag_complete=$(jq -r --arg tag "$TAG" 'map(select(.tag_name == $tag and ([.assets[] | select(.state == "uploaded" and .size > 0) | .name] | (any(endswith(".dmg")) and any(endswith(".zip")) and any(. == "appcast.xml") and any(. == "SHA256SUMS"))))) | length' <<<"$all_nightlies")
-                  if [ "$newest_any" != "$TAG" ] || [ "$tag_complete" -eq 0 ]; then
-                    echo "::notice::Skipping nightly-feed update: $TAG is not the newest complete Nightly (newest tag is ${newest_any:-none}, complete=$tag_complete)."
-                    exit 0
+                  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cs 'add // []' > "$RUNNER_TEMP/all-releases.json"
+
+                  current_feed_arg="NONE"
+                  has_feed_asset=$(jq -r 'map(select(.tag_name == "nightly-feed")) | first | [.assets[]? | select(.name == "appcast.xml" and .state == "uploaded" and .size > 0)] | length' "$RUNNER_TEMP/all-releases.json")
+                  if [ "$has_feed_asset" -gt 0 ]; then
+                    mkdir -p "$RUNNER_TEMP/current-feed"
+                    gh release download nightly-feed --pattern appcast.xml --dir "$RUNNER_TEMP/current-feed" --clobber
+                    current_feed_arg="$RUNNER_TEMP/current-feed/appcast.xml"
                   fi
 
-                  new_build=$(sed -nE 's/.*sparkle:version="([0-9]+)".*/\1/p' release-assets/appcast.xml | head -n 1 || true)
-                  if curl --fail --silent --location "https://github.com/$GITHUB_REPOSITORY/releases/download/nightly-feed/appcast.xml" -o "$RUNNER_TEMP/current-feed.xml"; then
-                    cur_build=$(sed -nE 's/.*sparkle:version="([0-9]+)".*/\1/p' "$RUNNER_TEMP/current-feed.xml" | head -n 1 || true)
-                    if [ -n "$new_build" ] && [ -n "$cur_build" ] && [ "$new_build" -lt "$cur_build" ]; then
-                      echo "::notice::Skipping nightly-feed update: $TAG build $new_build is older than published feed build $cur_build."
-                      exit 0
-                    fi
+                  status=0
+                  node .github/scripts/release-plan.cjs --check-feed "$TAG" "$RUNNER_TEMP/all-releases.json" release-assets/appcast.xml "$current_feed_arg" || status=$?
+                  if [ "$status" -eq 2 ]; then
+                    exit 0
+                  elif [ "$status" -ne 0 ]; then
+                    exit "$status"
                   fi
 
                   if gh release view nightly-feed >/dev/null 2>&1; then

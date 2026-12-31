@@ -6,8 +6,10 @@ const { test } = require('node:test');
 const {
     nightlyDate,
     parseInfoPlistVersion,
+    parseAppcastBuildVersion,
     parseRemoteTags,
     hasCompleteReleaseAssets,
+    evaluateNightlyFeedUpdate,
     loadReleasesMap,
     planRelease,
     outputLines,
@@ -162,6 +164,79 @@ test('a Nightly refuses to publish with a run number not newer than existing Nig
     assert.throws(
         () => nightly(ciRun(), [{ name: 'v0.1.0-nightly.20261022.57', sha: 'b'.repeat(40) }]),
         /Run number 57 is not newer than existing Nightly build 57/,
+    );
+    assert.throws(
+        () =>
+            planRelease({
+                channel: 'nightly',
+                headSha: HEAD,
+                ciRun: ciRun(),
+                runNumber: Number.NaN,
+                date: '20261023',
+                tags: [],
+                ...git(),
+            }),
+        /Run number NaN is not newer/,
+    );
+});
+
+test('parses Sparkle 2 element and legacy attribute build numbers from appcast XML', () => {
+    const sparkle2Xml = `<rss><channel><item><sparkle:version>58</sparkle:version><enclosure url="x" length="1"/></item></channel></rss>`;
+    const legacyXml = `<rss><channel><item><enclosure sparkle:version="42"/></item></channel></rss>`;
+    assert.equal(parseAppcastBuildVersion(sparkle2Xml), 58);
+    assert.equal(parseAppcastBuildVersion(legacyXml), 42);
+    assert.throws(() => parseAppcastBuildVersion('<rss><channel></channel></rss>'), /sparkle:version/);
+});
+
+test('evaluateNightlyFeedUpdate blocks rollback across deleted or incomplete newer Nightlies', () => {
+    const makeAppcast = (build) =>
+        `<rss><channel><item><sparkle:version>${build}</sparkle:version></item></channel></rss>`;
+    const r57 = { tag_name: 'v0.1.0-nightly.20261023.57', ...COMPLETE_RELEASE };
+    const r58Incomplete = {
+        tag_name: 'v0.1.0-nightly.20261024.58',
+        draft: false,
+        assets: [{ name: 'appcast.xml', state: 'uploaded', size: 100 }],
+    };
+
+    // Blocked when newer release is mid-upload/incomplete
+    assert.equal(
+        evaluateNightlyFeedUpdate({
+            tag: r57.tag_name,
+            releases: [r57, r58Incomplete],
+            newAppcastXml: makeAppcast(57),
+            currentFeedXml: null,
+        }).allow,
+        false,
+    );
+
+    // Blocked when newer release was deleted/drafted but published feed already serves build 58
+    const blockedByFeed = evaluateNightlyFeedUpdate({
+        tag: r57.tag_name,
+        releases: [r57],
+        newAppcastXml: makeAppcast(57),
+        currentFeedXml: makeAppcast(58),
+    });
+    assert.equal(blockedByFeed.allow, false);
+    assert.match(blockedByFeed.reason, /build 57 is older than published nightly-feed build 58/);
+
+    // Allowed when newest complete Nightly and >= current feed build (or feed absent)
+    assert.equal(
+        evaluateNightlyFeedUpdate({
+            tag: r57.tag_name,
+            releases: [r57],
+            newAppcastXml: makeAppcast(57),
+            currentFeedXml: makeAppcast(56),
+        }).allow,
+        true,
+    );
+    assert.equal(
+        evaluateNightlyFeedUpdate({
+            tag: r57.tag_name,
+            releases: [r57],
+            newAppcastXml: makeAppcast(57),
+            currentFeedXml: null,
+        }).allow,
+        true,
     );
 });
 

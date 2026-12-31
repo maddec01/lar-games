@@ -21,6 +21,18 @@ function parseInfoPlistVersion(plistXml) {
     return match.groups.version.trim();
 }
 
+// Reads the numeric build number from a Sparkle appcast XML.
+// Sparkle 2 generate_appcast emits <sparkle:version>57</sparkle:version>; also accepts legacy attribute form.
+function parseAppcastBuildVersion(appcastXml) {
+    const elemMatch = /<sparkle:version>\s*(?<v>\d+)\s*<\/sparkle:version>/.exec(appcastXml);
+    if (elemMatch) return Number(elemMatch.groups.v);
+
+    const attrMatch = /sparkle:version="(?<v>\d+)"/.exec(appcastXml);
+    if (attrMatch) return Number(attrMatch.groups.v);
+
+    throw new Error('Could not parse numeric <sparkle:version> from appcast.xml.');
+}
+
 // `git ls-remote --tags` lists an annotated tag twice; the `^{}` line holds the commit.
 function parseRemoteTags(text) {
     const tags = new Map();
@@ -74,6 +86,40 @@ function sortedNightlies(tags) {
 
             return bDate - aDate || bRun - aRun;
         });
+}
+
+// Evaluates whether uploading `tag`'s appcast to `nightly-feed` is safe (never rolls back).
+// - `releases`: array of GitHub Release objects ({ tag_name, draft, assets: [{ name, state, size }] })
+// - `newAppcastXml`: XML string of the candidate appcast
+// - `currentFeedXml`: XML string of the currently published nightly-feed appcast, or null ONLY when confirmed absent.
+function evaluateNightlyFeedUpdate({ tag, releases, newAppcastXml, currentFeedXml }) {
+    const nonDraftNightlies = releases.filter(
+        (r) => r && !r.draft && typeof r.tag_name === 'string' && NIGHTLY_TAG.test(r.tag_name),
+    );
+    const ordered = sortedNightlies(nonDraftNightlies.map((r) => ({ name: r.tag_name })));
+    const newestAny = ordered[0]?.name ?? '';
+    const candidate = nonDraftNightlies.find((r) => r.tag_name === tag);
+    const candidateComplete = hasCompleteReleaseAssets(candidate);
+
+    if (newestAny !== tag || !candidateComplete) {
+        return {
+            allow: false,
+            reason: `${tag} is not the newest complete Nightly (newest tag is ${newestAny || 'none'}, complete=${candidateComplete})`,
+        };
+    }
+
+    const newBuild = parseAppcastBuildVersion(newAppcastXml);
+    if (currentFeedXml !== null) {
+        const currentBuild = parseAppcastBuildVersion(currentFeedXml);
+        if (newBuild < currentBuild) {
+            return {
+                allow: false,
+                reason: `${tag} build ${newBuild} is older than published nightly-feed build ${currentBuild}`,
+            };
+        }
+    }
+
+    return { allow: true, build: newBuild };
 }
 
 // The Release builds the commit's own version, read without running its code.
@@ -132,7 +178,7 @@ function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, ver
         const run = Number(NIGHTLY_TAG.exec(tag.name).groups.run);
         return Math.max(max, run);
     }, 0);
-    if (runNumber <= maxExistingRun) {
+    if (!Number.isInteger(runNumber) || runNumber <= maxExistingRun) {
         throw new Error(
             `Run number ${runNumber} is not newer than existing Nightly build ${maxExistingRun}; start a fresh workflow run instead of rerunning an older one.`,
         );
@@ -236,9 +282,11 @@ function loadReleasesMap(env, fs) {
 module.exports = {
     nightlyDate,
     parseInfoPlistVersion,
+    parseAppcastBuildVersion,
     parseRemoteTags,
     hasCompleteReleaseAssets,
     sortedNightlies,
+    evaluateNightlyFeedUpdate,
     loadReleasesMap,
     planRelease,
     outputLines,
@@ -248,6 +296,27 @@ if (require.main === module) {
     const fs = require('node:fs');
     const { execFileSync } = require('node:child_process');
     const { env } = process;
+
+    if (process.argv[2] === '--check-feed') {
+        const [, , , tag, releasesPath, newAppcastPath, currentFeedPath] = process.argv;
+        try {
+            const releases = JSON.parse(fs.readFileSync(releasesPath, 'utf8'));
+            const newAppcastXml = fs.readFileSync(newAppcastPath, 'utf8');
+            const currentFeedXml =
+                currentFeedPath && currentFeedPath !== 'NONE' ? fs.readFileSync(currentFeedPath, 'utf8') : null;
+            const decision = evaluateNightlyFeedUpdate({ tag, releases, newAppcastXml, currentFeedXml });
+            if (!decision.allow) {
+                console.log(`::notice::Skipping nightly-feed update: ${decision.reason}`);
+                process.exit(2);
+            }
+            console.log(`allow=true (build ${decision.build})`);
+            process.exit(0);
+        } catch (error) {
+            console.error(`::error::${error.message}`);
+            process.exit(1);
+        }
+    }
+
     let plan;
 
     try {
