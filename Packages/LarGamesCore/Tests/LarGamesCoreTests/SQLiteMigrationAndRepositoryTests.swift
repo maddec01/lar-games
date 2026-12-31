@@ -14,7 +14,7 @@ struct SQLiteMigrationAndRepositoryTests {
         return (db, dir)
     }
 
-    @Test("Schema migration creates version 2 with WAL, foreign keys, empty blob binding, and upgrades v1 databases cleanly")
+    @Test("Schema migration creates version 3 with WAL, foreign keys, empty blob binding, and upgrades v1 databases cleanly")
     func migrationsAndV1Upgrade() async throws {
         let (db, dir) = try makeTempDB()
         defer { try? FileManager.default.removeItem(at: dir) }

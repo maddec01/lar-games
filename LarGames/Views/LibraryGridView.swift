@@ -483,6 +483,8 @@ struct LibraryGridView: View {
     nonisolated static let horizontalPadding: CGFloat = 24
 
     @State private var containerWidth: CGFloat = 900
+    @State private var hasMeasuredWidth = false
+    @State private var needsInitialScrollRestore = true
     @State private var probedAspects: [String: Double] = [:]
 
     var body: some View {
@@ -534,8 +536,12 @@ struct LibraryGridView: View {
                     .onGeometryChange(for: CGFloat.self) { geo in
                         geo.size.width
                     } action: { newWidth in
+                        guard newWidth > 1 else { return }
                         if abs(newWidth - containerWidth) > 1 {
                             containerWidth = newWidth
+                        }
+                        if !hasMeasuredWidth {
+                            hasMeasuredWidth = true
                         }
                     }
                     .onChange(of: rows.map { "\($0.index):\($0.entries.map(\.id).joined(separator: ","))" }) { _, _ in
@@ -543,10 +549,19 @@ struct LibraryGridView: View {
                     }
                     .onAppear {
                         packedRows = rows
-                        if let selectedID = appState.selectedGameID,
-                           let row = rows.first(where: { $0.entries.contains { $0.id == selectedID } }) {
-                            proxy.scrollTo("row-\(row.index)", anchor: .center)
-                        }
+                    }
+                    // Restore selected row ONLY after `onGeometryChange` settles on the real viewport width
+                    // and `rows` have repacked for that width (works cleanly at 880pt, 900pt, 1180pt, 1600pt+).
+                    .task(id: hasMeasuredWidth ? "\(Int(containerWidth))|\(rows.count)" : "pending") {
+                        guard hasMeasuredWidth, needsInitialScrollRestore else { return }
+                        // Debounce multi-pass split-view width settling before scrolling and clearing the flag.
+                        try? await Task.sleep(for: .milliseconds(32))
+                        guard !Task.isCancelled else { return }
+                        needsInitialScrollRestore = false
+                        guard let selectedID = appState.selectedGameID,
+                              let row = rows.first(where: { $0.entries.contains { $0.id == selectedID } })
+                        else { return }
+                        proxy.scrollTo("row-\(row.index)", anchor: .center)
                     }
                     .onChange(of: appState.selectedGameID) { _, newID in
                         guard let newID,

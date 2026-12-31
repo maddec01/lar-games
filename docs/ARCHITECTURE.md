@@ -110,6 +110,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `local_cache_path TEXT` (machine-local relative path inside `ArtworkCache/`, never synced)
    - `is_user_override INTEGER NOT NULL DEFAULT 0` (automated scrapes never overwrite user-selected art)
    - `width INTEGER`, `height INTEGER`
+   - `source_fingerprint TEXT` (SHA-256 content digest for local artwork so in-place image replacements refresh mounted views regardless of mtime or dimensions)
    - `updated_at REAL NOT NULL`
    - `UNIQUE(game_id, slot)`
 

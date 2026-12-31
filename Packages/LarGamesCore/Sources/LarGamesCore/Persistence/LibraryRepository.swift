@@ -27,6 +27,7 @@ public struct DiscoveredGameItem: Sendable, Equatable {
     public let romHash: String?
     public let localArtworkHints: [ArtworkSlot: String]
     public let artworkDimensions: [ArtworkSlot: (width: Int, height: Int)]
+    public let artworkFingerprints: [ArtworkSlot: String]
     public let isBuildResolved: Bool
     public let libraryFolderID: String?
 
@@ -45,6 +46,7 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         romHash: String? = nil,
         localArtworkHints: [ArtworkSlot: String] = [:],
         artworkDimensions: [ArtworkSlot: (width: Int, height: Int)] = [:],
+        artworkFingerprints: [ArtworkSlot: String] = [:],
         isBuildResolved: Bool = true,
         libraryFolderID: String? = nil
     ) {
@@ -62,6 +64,7 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         self.romHash = romHash
         self.localArtworkHints = localArtworkHints
         self.artworkDimensions = artworkDimensions
+        self.artworkFingerprints = artworkFingerprints
         self.isBuildResolved = isBuildResolved
         self.libraryFolderID = libraryFolderID
     }
@@ -150,6 +153,19 @@ public actor LibraryRepository {
     ) async throws {
         let ts = now.timeIntervalSince1970
         let devID = self.deviceID
+
+        // Precompute artwork fingerprints outside the SQLite write transaction when callers didn't pass them.
+        var precomputedFingerprints: [String: String?] = [:]
+        for item in items {
+            for (slot, sourcePath) in item.localArtworkHints {
+                if let provided = item.artworkFingerprints[slot] {
+                    precomputedFingerprints[sourcePath] = provided
+                } else if precomputedFingerprints[sourcePath] == nil {
+                    precomputedFingerprints[sourcePath] = ImageHeaderProbe.fileFingerprint(atPath: sourcePath)
+                }
+            }
+        }
+        let artworkFingerprintsByPath = precomputedFingerprints
 
         try await database.inTransaction { tx in
             // Re-verify active library folders inside the write lock so a folder removed mid-scan
@@ -288,7 +304,7 @@ public actor LibraryRepository {
                 // and leaving `updated_at` completely flat when unchanged.
                 for (slot, sourcePath) in item.localArtworkHints {
                     let dims = item.artworkDimensions[slot]
-                    let fingerprint = ImageHeaderProbe.fileFingerprint(atPath: sourcePath)
+                    let fingerprint = item.artworkFingerprints[slot] ?? (artworkFingerprintsByPath[sourcePath] ?? nil)
                     let existingArt = try tx.query(
                         "SELECT id, source_url, width, height, is_user_override, updated_at, source_fingerprint FROM game_artwork WHERE game_id = ? AND slot = ?;",
                         parameters: [.text(gameID), .text(slot.rawValue)]

@@ -152,6 +152,11 @@ public struct ROMScanner: Sendable {
                     }
                 }
 
+                let sidecarFingerprints = sidecarHints.reduce(into: [ArtworkSlot: String]()) { acc, pair in
+                    if let fp = ImageHeaderProbe.fileFingerprint(atPath: pair.value) {
+                        acc[pair.key] = fp
+                    }
+                }
                 results.append(DiscoveredGameItem(
                     canonicalKey: provisionalKey,
                     title: title,
@@ -167,6 +172,7 @@ public struct ROMScanner: Sendable {
                     romHash: nil,
                     localArtworkHints: sidecarHints,
                     artworkDimensions: sidecarDims,
+                    artworkFingerprints: sidecarFingerprints,
                     isBuildResolved: true,
                     libraryFolderID: folder.id
                 ))

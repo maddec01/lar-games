@@ -46,7 +46,8 @@ struct GameDetailView: View {
 
     private var artworkTaskID: String {
         let heroTs = libraryGame.artwork[.hero]?.updatedAt.timeIntervalSince1970 ?? 0
-        let coverTs = libraryGame.artwork[.cover]?.updatedAt.timeIntervalSince1970 ?? 0
+        let coverRecord = libraryGame.artwork[.cover] ?? libraryGame.artwork[.icon]
+        let coverTs = coverRecord?.updatedAt.timeIntervalSince1970 ?? 0
         let logoTs = libraryGame.artwork[.logo]?.updatedAt.timeIntervalSince1970 ?? 0
         return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(coverArtworkPath ?? "")|\(coverTs)|\(logoArtworkPath ?? "")|\(logoTs)"
     }

@@ -294,6 +294,11 @@ public struct SteamLibraryScanner: Sendable {
         let platformSystem: PlatformSystem = detected.variant == .macOS ? .macOS : .windows
         let artworkHints = discoverLocalSteamArtworkHints(appID: appID, fileManager: fileManager)
         let artworkDimensions = Self.measureArtworkDimensions(artworkHints)
+        let artworkFingerprints = artworkHints.reduce(into: [ArtworkSlot: String]()) { acc, pair in
+            if let fp = ImageHeaderProbe.fileFingerprint(atPath: pair.value) {
+                acc[pair.key] = fp
+            }
+        }
 
         return .parsed(DiscoveredGameItem(
             canonicalKey: "steam:\(appID)",
@@ -310,6 +315,7 @@ public struct SteamLibraryScanner: Sendable {
             romHash: nil,
             localArtworkHints: artworkHints,
             artworkDimensions: artworkDimensions,
+            artworkFingerprints: artworkFingerprints,
             isBuildResolved: detected.isResolved,
             libraryFolderID: libraryFolderID
         ))
