@@ -1061,6 +1061,254 @@ public actor LibraryRepository {
         )
     }
 
+    public func updatePlaySessionProcess(
+        sessionID: String,
+        status: PlaySessionStatus,
+        pid: Int32?,
+        pidStartTime: Double?,
+        now: Date = Date()
+    ) async throws {
+        try await database.execute(
+            """
+            UPDATE play_sessions
+            SET status = ?, tracked_pid = ?, tracked_pid_start_time = ?,
+                updated_at = ?, revision = revision + 1
+            WHERE id = ?;
+            """,
+            parameters: [
+                .text(status.rawValue),
+                pid.map { .integer(Int64($0)) } ?? .null,
+                pidStartTime.map(SQLiteValue.real) ?? .null,
+                .real(now.timeIntervalSince1970),
+                .text(sessionID),
+            ]
+        )
+    }
+
+    public func finalizePlaySession(
+        sessionID: String,
+        status: PlaySessionStatus,
+        endedAt: Date,
+        sleepExcludedSeconds: Int,
+        durationSeconds: Int,
+        exitCode: Int?,
+        now: Date = Date()
+    ) async throws {
+        try await database.execute(
+            """
+            UPDATE play_sessions
+            SET status = ?, ended_at = ?, sleep_excluded_seconds = ?,
+                duration_seconds = ?, exit_code = ?, updated_at = ?, revision = revision + 1
+            WHERE id = ?;
+            """,
+            parameters: [
+                .text(status.rawValue),
+                .real(endedAt.timeIntervalSince1970),
+                .integer(Int64(max(0, sleepExcludedSeconds))),
+                .integer(Int64(max(0, durationSeconds))),
+                exitCode.map { .integer(Int64($0)) } ?? .null,
+                .real(now.timeIntervalSince1970),
+                .text(sessionID),
+            ]
+        )
+    }
+
+    public func fetchUnfinishedPlaySessions() async throws -> [PlaySessionRecord] {
+        let rows = try await database.query(
+            """
+            SELECT id, sync_id, game_id, installation_id, runner_id, device_id,
+                   started_at, ended_at, sleep_excluded_seconds, duration_seconds,
+                   exit_code, status, launch_strategy, tracked_pid, tracked_pid_start_time,
+                   tracked_bundle_id, tracked_executable_path, tracked_wine_prefix,
+                   pinned_runtime_path, protected_save_roots_json, updated_at, deleted_at, revision
+            FROM play_sessions
+            WHERE deleted_at IS NULL AND status IN ('launching', 'running')
+            ORDER BY started_at ASC;
+            """
+        )
+        return rows.compactMap(Self.parsePlaySession)
+    }
+
+    public func fetchPlaySessions(gameID: String) async throws -> [PlaySessionRecord] {
+        let rows = try await database.query(
+            """
+            SELECT id, sync_id, game_id, installation_id, runner_id, device_id,
+                   started_at, ended_at, sleep_excluded_seconds, duration_seconds,
+                   exit_code, status, launch_strategy, tracked_pid, tracked_pid_start_time,
+                   tracked_bundle_id, tracked_executable_path, tracked_wine_prefix,
+                   pinned_runtime_path, protected_save_roots_json, updated_at, deleted_at, revision
+            FROM play_sessions
+            WHERE deleted_at IS NULL AND game_id = ?
+            ORDER BY started_at DESC;
+            """,
+            parameters: [.text(gameID)]
+        )
+        return rows.compactMap(Self.parsePlaySession)
+    }
+
+    public func setCustomExecutablePath(installationID: String, path: String?) async throws {
+        try await database.execute(
+            """
+            UPDATE game_installations
+            SET custom_executable_path = ?, last_verified_at = ?
+            WHERE id = ?;
+            """,
+            parameters: [
+                path.map(SQLiteValue.text) ?? .null,
+                .real(Date().timeIntervalSince1970),
+                .text(installationID),
+            ]
+        )
+    }
+
+    private static func parsePlaySession(_ row: SQLiteRow) -> PlaySessionRecord? {
+        guard let id = row.string("id"),
+              let syncID = row.string("sync_id"),
+              let gameID = row.string("game_id"),
+              let runnerRaw = row.string("runner_id"),
+              let runnerID = RunnerID(rawValue: runnerRaw),
+              let statusRaw = row.string("status"),
+              let status = PlaySessionStatus(rawValue: statusRaw),
+              let strategyRaw = row.string("launch_strategy"),
+              let strategy = LaunchStrategyKind(rawValue: strategyRaw)
+        else { return nil }
+
+        let roots: [String] = {
+            guard let json = row.string("protected_save_roots_json"),
+                  let data = json.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String].self, from: data)
+            else { return [] }
+            return decoded
+        }()
+
+        return PlaySessionRecord(
+            id: id,
+            syncID: syncID,
+            gameID: gameID,
+            installationID: row.string("installation_id"),
+            runnerID: runnerID,
+            deviceID: row.string("device_id") ?? "local",
+            startedAt: Date(timeIntervalSince1970: row.double("started_at") ?? 0),
+            endedAt: row.double("ended_at").map { Date(timeIntervalSince1970: $0) },
+            sleepExcludedSeconds: row.int("sleep_excluded_seconds") ?? 0,
+            durationSeconds: row.int("duration_seconds") ?? 0,
+            exitCode: row.int("exit_code"),
+            status: status,
+            launchStrategy: strategy,
+            trackedPID: row.int("tracked_pid").map(Int32.init),
+            trackedPIDStartTime: row.double("tracked_pid_start_time"),
+            trackedBundleID: row.string("tracked_bundle_id"),
+            trackedExecutablePath: row.string("tracked_executable_path"),
+            trackedWinePrefix: row.string("tracked_wine_prefix"),
+            pinnedRuntimePath: row.string("pinned_runtime_path"),
+            protectedSaveRoots: roots,
+            updatedAt: Date(timeIntervalSince1970: row.double("updated_at") ?? 0),
+            deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
+            revision: row.int("revision") ?? 1
+        )
+    }
+
+    /// Upserts owned uninstalled Steam games from `IPlayerService/GetOwnedGames` without overwriting
+    /// local installations, favorites, or user overrides.
+    public func upsertOwnedSteamGames(_ ownedGames: [SteamOwnedGame], now: Date = Date()) async throws {
+        guard !ownedGames.isEmpty else { return }
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            for item in ownedGames {
+                let canonicalKey = "steam:\(item.appID)"
+                let existing = try tx.query(
+                    "SELECT id, steam_playtime_seconds FROM games WHERE canonical_key = ?;",
+                    parameters: [.text(canonicalKey)]
+                ).first
+                if let existing, let gameID = existing.string("id") {
+                    let prevPlaytime = existing.int("steam_playtime_seconds")
+                    if prevPlaytime != item.playtimeSeconds {
+                        try tx.execute(
+                            """
+                            UPDATE games
+                            SET steam_playtime_seconds = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                            WHERE id = ?;
+                            """,
+                            parameters: [
+                                .integer(Int64(item.playtimeSeconds)),
+                                .real(ts),
+                                .text(devID),
+                                .text(gameID),
+                            ]
+                        )
+                    }
+                } else {
+                    let syncID = SyncIDGenerator.uuidV5(for: canonicalKey)
+                    try tx.execute(
+                        """
+                        INSERT INTO games (
+                            id, sync_id, canonical_key, title, source, platform_system,
+                            steam_app_id, supported_builds_json, is_favorite, preferred_build,
+                            steam_playtime_seconds, updated_at, deleted_at, revision, device_id
+                        ) VALUES (?, ?, ?, ?, 'steam', 'windows', ?, '[]', 0, 'auto', ?, ?, NULL, 1, ?);
+                        """,
+                        parameters: [
+                            .text(UUID().uuidString.lowercased()),
+                            .text(syncID),
+                            .text(canonicalKey),
+                            .text(item.title),
+                            .integer(Int64(item.appID)),
+                            .integer(Int64(item.playtimeSeconds)),
+                            .real(ts),
+                            .text(devID),
+                        ]
+                    )
+                }
+            }
+        }
+    }
+
+    public func updateSupportedBuilds(gameID: String, builds: [BuildVariant], now: Date = Date()) async throws {
+        let json = Self.encodeJSON(builds.map(\.rawValue))
+        try await database.execute(
+            """
+            UPDATE games
+            SET supported_builds_json = ?, updated_at = ?, revision = revision + 1, device_id = ?
+            WHERE id = ?;
+            """,
+            parameters: [.text(json), .real(now.timeIntervalSince1970), .text(deviceID), .text(gameID)]
+        )
+    }
+
+    public func upsertManagedInstallation(_ installation: GameInstallation) async throws {
+        try await database.execute(
+            """
+            INSERT INTO game_installations (
+                id, game_id, build_variant, install_owner, install_path, executable_path,
+                installed_build_id, update_required, wine_prefix_path, custom_executable_path,
+                rom_hash, provisional_key, last_verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(game_id, build_variant, install_owner) WHERE build_variant != 'rom' DO UPDATE SET
+                install_path = excluded.install_path,
+                executable_path = COALESCE(excluded.executable_path, game_installations.executable_path),
+                installed_build_id = excluded.installed_build_id,
+                update_required = excluded.update_required,
+                last_verified_at = excluded.last_verified_at;
+            """,
+            parameters: [
+                .text(installation.id),
+                .text(installation.gameID),
+                .text(installation.buildVariant.rawValue),
+                .text(installation.installOwner.rawValue),
+                .text(installation.installPath),
+                installation.executablePath.map(SQLiteValue.text) ?? .null,
+                installation.installedBuildID.map(SQLiteValue.text) ?? .null,
+                .integer(installation.updateRequired ? 1 : 0),
+                installation.winePrefixPath.map(SQLiteValue.text) ?? .null,
+                installation.customExecutablePath.map(SQLiteValue.text) ?? .null,
+                installation.romHash.map(SQLiteValue.text) ?? .null,
+                installation.provisionalKey.map(SQLiteValue.text) ?? .null,
+                installation.lastVerifiedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
+            ]
+        )
+    }
+
     // MARK: - Library Folders
 
     public func fetchLibraryFolders() async throws -> [LibraryFolder] {
