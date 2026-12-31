@@ -319,10 +319,16 @@ public actor LibraryRepository {
                         let existingH = existingArt.int("height")
                         let existingUpdatedAt = existingArt.double("updated_at") ?? 0
                         let existingFingerprint = existingArt.string("source_fingerprint")
+                        let existingCachePath = existingArt.string("local_cache_path")
                         let newW = dims?.width
                         let newH = dims?.height
                         let dimsChanged = (newW != existingW) || (newH != existingH)
                         let contentChanged = fingerprint != existingFingerprint
+                        // When a cached local file has the same source path & unchanged content fingerprint,
+                        // keep the downsampled cached entry hot even though its cached pixel dims are smaller than source.
+                        if sameSource && !contentChanged && (existingCachePath != nil && existingFingerprint != nil) {
+                            continue
+                        }
                         if sameSource && !dimsChanged && !contentChanged { continue }
                         if let artID = existingArt.string("id") {
                             let nextUpdatedAt = max(ts, existingUpdatedAt + 0.001)
@@ -933,6 +939,14 @@ public actor LibraryRepository {
         )
     }
 
+    public func fetchArtworkCachePath(gameID: String, slot: ArtworkSlot) async throws -> String? {
+        let rows = try await database.query(
+            "SELECT local_cache_path FROM game_artwork WHERE game_id = ? AND slot = ?;",
+            parameters: [.text(gameID), .text(slot.rawValue)]
+        )
+        return rows.first?.string("local_cache_path")
+    }
+
     public func fetchReferencedArtworkCachePaths() async throws -> Set<String> {
         let rows = try await database.query(
             "SELECT local_cache_path FROM game_artwork WHERE local_cache_path IS NOT NULL AND local_cache_path != '';"
@@ -972,7 +986,7 @@ public actor LibraryRepository {
             FROM game_artwork
             WHERE is_user_override = 0
               AND (local_cache_path IS NULL OR local_cache_path = '')
-              AND source_url LIKE 'https://%';
+              AND (source_url LIKE 'https://%' OR source_url LIKE 'embedded://%');
             """
         )
         return rows.compactMap { row in

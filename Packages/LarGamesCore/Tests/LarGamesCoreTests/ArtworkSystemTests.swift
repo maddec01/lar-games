@@ -102,6 +102,14 @@ struct ArtworkSystemTests {
         await #expect(throws: ArtworkDiskCacheError.pathEscapesCacheRoot) {
             _ = try await cache.resolveSafeURL(forRelativePath: "escaped/brand-new-file.jpg")
         }
+        // Dangling symlink pointing to non-existent target outside root MUST also be rejected!
+        try FileManager.default.createSymbolicLink(
+            at: dir.appendingPathComponent("dangling.jpg"),
+            withDestinationURL: outsideDir.appendingPathComponent("does-not-exist.jpg")
+        )
+        await #expect(throws: ArtworkDiskCacheError.pathEscapesCacheRoot) {
+            _ = try await cache.resolveSafeURL(forRelativePath: "dangling.jpg")
+        }
 
         // 5c. Symlinked source image file pointing to a regular PNG imports cleanly
         let realSrc = outsideDir.appendingPathComponent("real.png")
@@ -260,11 +268,11 @@ struct ArtworkSystemTests {
 
         let secrets = InMemorySecretStore(initial: [
             KeychainAccount.igdbClientID: "cid",
-            KeychainAccount.igdbClientSecret: "csec",
+            KeychainAccount.igdbClientSecret: "csec+plus",
             KeychainAccount.screenScraperDevID: "dev1",
-            KeychainAccount.screenScraperDevPassword: "devpw",
+            KeychainAccount.screenScraperDevPassword: "dev+pw",
             KeychainAccount.screenScraperUsername: "ssuser",
-            KeychainAccount.screenScraperPassword: "sspass",
+            KeychainAccount.screenScraperPassword: "ss+pass",
         ])
 
         let mockHTTP = MockArtworkHTTPClient { req in
@@ -274,17 +282,17 @@ struct ArtworkSystemTests {
             }
             if url.contains("api.screenscraper.fr/api2/jeuInfos.php") {
                 #expect(url.contains("devid=dev1"))
-                #expect(url.contains("devpassword=devpw"))
+                #expect(url.contains("devpassword=dev%2Bpw"))
                 #expect(url.contains("ssid=ssuser"))
-                #expect(url.contains("sspassword=sspass"))
-                let body = #"{"response":{"jeu":{"medias":[{"type":"box-2D","region":"us","url":"https://api.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=devpw&ssid=ssuser&sspassword=sspass&media=box-2D"},{"type":"box-2D","region":"jp","url":"http://insecure.example.com/box.png"}]}}}"#
+                #expect(url.contains("sspassword=ss%2Bpass"))
+                let body = #"{"response":{"jeu":{"medias":[{"type":"box-2D","region":"us","url":"https://api.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=dev%2Bpw&ssid=ssuser&sspassword=ss%2Bpass&media=box-2D"},{"type":"box-2D","region":"jp","url":"http://insecure.example.com/box.png"}]}}}"#
                 return ArtworkHTTPResponse(statusCode: 200, data: Data(body.utf8))
             }
             if url.contains("id.twitch.tv/oauth2/token") {
-                // Twitch OAuth client_secret MUST be in POST body, NEVER in URL query string!
+                // Twitch OAuth client_secret MUST be in POST body with '+' encoded as '%2B', NEVER in URL query string!
                 #expect(!url.contains("client_secret"))
                 let bodyStr = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                #expect(bodyStr.contains("client_secret=csec"))
+                #expect(bodyStr.contains("client_secret=csec%2Bplus"))
                 return ArtworkHTTPResponse(statusCode: 200, data: Data(#"{"access_token":"tok123","expires_in":3600}"#.utf8))
             }
             if url.contains("api.igdb.com/v4/games") {
@@ -538,6 +546,125 @@ struct ArtworkSystemTests {
         let iconCands = try await localProvider.candidates(for: gcGame, slot: .icon, secrets: InMemorySecretStore(), httpClient: dummyHTTP)
         #expect(coverCands.isEmpty)
         #expect(iconCands.count == 1)
+    }
+
+    @Test("Concurrent custom overrides and background refreshes never lose custom files, ScreenScraper re-hydrates, and large local covers stay cached across rescans")
+    func concurrentOverrideSafetyScreenScraperHydrationAndLargeLocalRescan() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-art-concurrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try SQLiteDatabase(path: dir.appendingPathComponent("lib.sqlite").path)
+        let repo = LibraryRepository(database: db)
+        let cacheDir = dir.appendingPathComponent("ArtworkCache", isDirectory: true)
+        let cache = ArtworkDiskCache(rootDirectory: cacheDir, maxBytes: 10 * 1024 * 1024)
+        let secrets = InMemorySecretStore(initial: [
+            KeychainAccount.screenScraperDevID: "dev1",
+            KeychainAccount.screenScraperDevPassword: "dev+pw",
+            KeychainAccount.screenScraperUsername: "ssuser",
+            KeychainAccount.screenScraperPassword: "ss+pass",
+        ])
+
+        let remotePNG = makeTestPNG(width: 400, height: 600, opaque: true)
+        let mockHTTP = MockArtworkHTTPClient { req in
+            let url = req.url!.absoluteString
+            if url.contains("api.screenscraper.fr/api2/mediaJeu.php") {
+                guard url.contains("devid=dev1"), url.contains("sspassword=ss%2Bpass") else {
+                    return ArtworkHTTPResponse(statusCode: 403)
+                }
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"], data: remotePNG)
+            }
+            if url.contains("cdn.example.com/art") {
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"], data: remotePNG)
+            }
+            return ArtworkHTTPResponse(statusCode: 404)
+        }
+
+        // Seed 6 games: 1 target for custom overrides, 4 for concurrent background refreshes, 1 for ScreenScraper + large local cover
+        var items: [DiscoveredGameItem] = []
+        for idx in 0..<6 {
+            items.append(DiscoveredGameItem(
+                canonicalKey: "steam:\(1000 + idx)", title: "Game \(idx)", source: .steam, platformSystem: .macOS,
+                steamAppID: 1000 + idx, buildVariant: .macOS, installOwner: .steam,
+                installPath: "/Steam/common/Game\(idx)"
+            ))
+        }
+        try await repo.reconcileDiscoveredItems(items)
+        let games = try await repo.fetchLibraryGames()
+        let manager = ArtworkManager(repository: repo, cache: cache, secrets: secrets, httpClient: mockHTTP)
+
+        // 1. Stress test: 25 rounds of overlapping custom override + 4 concurrent remote applies -> 0 missing custom files!
+        let customTarget = games[0]
+        for round in 0..<25 {
+            let customFile = dir.appendingPathComponent("override-\(round).png")
+            // Distinct image size per round so every custom file gets a distinct SHA-256 path
+            try makeTestPNG(width: 240 + round * 2, height: 360 + round * 2, opaque: true).write(to: customFile)
+
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for bgIdx in 1...4 {
+                    let bgGame = games[bgIdx]
+                    let bgCand = ArtworkCandidate(
+                        providerID: .steamCDN,
+                        slot: .cover,
+                        source: .remoteURL(URL(string: "https://cdn.example.com/art/\(bgIdx)/\(round).png")!),
+                        label: "BG"
+                    )
+                    group.addTask {
+                        _ = try? await manager.applyCandidate(bgCand, for: bgGame, isUserOverride: false)
+                    }
+                }
+                group.addTask {
+                    _ = try await manager.applyCustomLocalImage(at: customFile, for: customTarget, slot: .cover)
+                }
+                try await group.waitForAll()
+            }
+
+            let saved = try #require(try await repo.fetchLibraryGames().first(where: { $0.id == customTarget.id })?.artwork[.cover])
+            let relPath = try #require(saved.localCachePath)
+            #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(relPath).path))
+        }
+
+        // 2. ScreenScraper clear + hydrate round-trip re-attaches credentials from Keychain while keeping SQLite clean!
+        let ssGame = games[5]
+        let ssCand = ArtworkCandidate(
+            providerID: .screenScraper,
+            slot: .cover,
+            source: .remoteURL(URL(string: "https://api.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=dev%2Bpw&ssid=ssuser&sspassword=ss%2Bpass&media=box-2D")!),
+            label: "box-2D (US)"
+        )
+        let appliedSS = try await manager.applyCandidate(ssCand, for: ssGame, isUserOverride: false)
+        #expect(appliedSS.sourceURL?.contains("sspassword") == false)
+        try await manager.clearAutomatedCache()
+        #expect(await manager.unhydratedRemoteArtworkCount() >= 1)
+        let restoredCount = await manager.hydrateClearedRemoteArtwork()
+        #expect(restoredCount >= 1)
+        let hydratedSS = try #require(try await repo.fetchLibraryGames().first(where: { $0.id == ssGame.id })?.artwork[.cover])
+        #expect(hydratedSS.localCachePath != nil)
+        #expect(hydratedSS.sourceURL?.contains("sspassword") == false)
+
+        // 3. Large local cover (1200x1800 -> downsampled 600x900) stays cached across subsequent rescans!
+        let largeCover = dir.appendingPathComponent("large-cover.png")
+        try makeTestPNG(width: 1200, height: 1800, opaque: true).write(to: largeCover)
+        let largeItem = DiscoveredGameItem(
+            canonicalKey: "rom:snes:large", title: "Large Cover Game", source: .rom, platformSystem: .snes,
+            buildVariant: .rom, installOwner: .user, installPath: "/ROMs/snes/Large.sfc",
+            localArtworkHints: [.cover: largeCover.path],
+            artworkDimensions: [.cover: (1200, 1800)]
+        )
+        try await repo.reconcileDiscoveredItems([largeItem])
+        let largeGame = try #require(try await repo.fetchLibraryGames().first(where: { $0.game.canonicalKey == "rom:snes:large" }))
+        let cachedLarge = try await manager.applyCandidate(
+            ArtworkCandidate(providerID: .local, slot: .cover, source: .localFile(largeCover.path), label: "Sidecar"),
+            for: largeGame,
+            isUserOverride: false
+        )
+        #expect(cachedLarge.localCachePath != nil)
+        #expect(cachedLarge.height == 900)
+        // Rescan with unchanged largeCover file MUST keep localCachePath intact!
+        try await repo.reconcileDiscoveredItems([largeItem])
+        let afterLargeRescan = try #require(try await repo.fetchLibraryGames().first(where: { $0.game.canonicalKey == "rom:snes:large" })?.artwork[.cover])
+        #expect(afterLargeRescan.localCachePath == cachedLarge.localCachePath)
     }
 
     @Test("EmbeddedROMArtworkExtractor reads PSP ISO-9660 ICON0.PNG and decodes GameCube BNR1 banners read-only")

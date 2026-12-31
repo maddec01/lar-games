@@ -183,7 +183,10 @@ public struct LibretroThumbnailsProvider: ArtworkProvider, Sendable {
                 req.httpMethod = "HEAD"
                 do {
                     let resp = try await httpClient.send(req, maxBytes: 64 * 1024)
-                    if resp.statusCode == 429 || resp.statusCode >= 500 {
+                    if resp.statusCode == 429 {
+                        throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
+                    }
+                    if resp.statusCode >= 500 {
                         if firstTransportError == nil {
                             firstTransportError = ArtworkHTTPError.httpStatus(resp.statusCode, url)
                         }
@@ -380,7 +383,7 @@ public struct SteamGridDBArtworkProvider: ArtworkProvider, Sendable {
         var req = URLRequest(url: url)
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let resp = try await httpClient.send(req, maxBytes: 1 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -449,23 +452,23 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
             try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize
         }
 
-        var queryItems: [URLQueryItem] = [
-            URLQueryItem(name: "devid", value: devID),
-            URLQueryItem(name: "devpassword", value: devPassword),
-            URLQueryItem(name: "softname", value: "LarGames"),
-            URLQueryItem(name: "output", value: "json"),
-            URLQueryItem(name: "ssid", value: username),
-            URLQueryItem(name: "sspassword", value: password),
-            URLQueryItem(name: "systemeid", value: "\(systemID)"),
-            URLQueryItem(name: "romtype", value: "rom"),
-            URLQueryItem(name: "romnom", value: romFileName),
+        var rawParams: [(String, String)] = [
+            ("devid", devID),
+            ("devpassword", devPassword),
+            ("softname", "LarGames"),
+            ("output", "json"),
+            ("ssid", username),
+            ("sspassword", password),
+            ("systemeid", "\(systemID)"),
+            ("romtype", "rom"),
+            ("romnom", romFileName),
         ]
         if let romByteSize, romByteSize > 0 {
-            queryItems.append(URLQueryItem(name: "romtaille", value: "\(romByteSize)"))
+            rawParams.append(("romtaille", "\(romByteSize)"))
         }
 
         var comps = URLComponents(string: "https://api.screenscraper.fr/api2/jeuInfos.php")
-        comps?.queryItems = queryItems
+        comps?.percentEncodedQuery = Self.formEncode(rawParams)
         guard let url = comps?.url else { return [] }
 
         let resp = try await httpClient.send(URLRequest(url: url), maxBytes: 2 * 1024 * 1024)
@@ -504,6 +507,44 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
                 label: "\(type) (\(region))"
             )
         }
+    }
+
+    /// Strict RFC 3986 / `application/x-www-form-urlencoded` encoder that percent-encodes `+`, `&`, `=`, `%`
+    /// so credentials containing `+` are never decoded as spaces by PHP/OAuth backends.
+    public static func formEncode(_ pairs: [(String, String)]) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return pairs.map { key, value in
+            let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+            let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+            return "\(k)=\(v)"
+        }.joined(separator: "&")
+    }
+
+    /// Re-attaches ScreenScraper Keychain credentials strictly for verified `api.screenscraper.fr`
+    /// download URLs during cache re-hydration (never sending credentials to any third-party host).
+    public static func authenticatedDownloadURL(for sanitizedURL: URL, secrets: any SecretStore) -> URL? {
+        guard sanitizedURL.scheme?.lowercased() == "https",
+              sanitizedURL.host?.lowercased() == "api.screenscraper.fr",
+              let devID = try? secrets.secret(forAccount: KeychainAccount.screenScraperDevID),
+              let devPassword = try? secrets.secret(forAccount: KeychainAccount.screenScraperDevPassword),
+              let username = try? secrets.secret(forAccount: KeychainAccount.screenScraperUsername),
+              let password = try? secrets.secret(forAccount: KeychainAccount.screenScraperPassword),
+              !devID.isEmpty, !devPassword.isEmpty, !username.isEmpty, !password.isEmpty,
+              var comps = URLComponents(url: sanitizedURL, resolvingAgainstBaseURL: false)
+        else { return nil }
+
+        var pairs: [(String, String)] = (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+        let authKeys: Set<String> = ["devid", "devpassword", "ssid", "sspassword"]
+        pairs.removeAll { authKeys.contains($0.0.lowercased()) }
+        pairs.append(contentsOf: [
+            ("devid", devID),
+            ("devpassword", devPassword),
+            ("ssid", username),
+            ("sspassword", password),
+        ])
+        comps.percentEncodedQuery = formEncode(pairs)
+        return comps.url
     }
 
     private static func screenScraperSystemID(for system: PlatformSystem) -> Int? {
@@ -644,16 +685,15 @@ public actor IGDBArtworkProvider: ArtworkProvider {
         }
 
         guard let url = URL(string: "https://id.twitch.tv/oauth2/token") else { return nil }
-        var formComps = URLComponents()
-        formComps.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
-            URLQueryItem(name: "client_secret", value: clientSecret),
-            URLQueryItem(name: "grant_type", value: "client_credentials"),
-        ]
+        let encodedBody = ScreenScraperArtworkProvider.formEncode([
+            ("client_id", clientID),
+            ("client_secret", clientSecret),
+            ("grant_type", "client_credentials"),
+        ])
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        req.httpBody = Data((formComps.percentEncodedQuery ?? "").utf8)
+        req.httpBody = Data(encodedBody.utf8)
 
         let resp = try await httpClient.send(req, maxBytes: 128 * 1024)
         if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {

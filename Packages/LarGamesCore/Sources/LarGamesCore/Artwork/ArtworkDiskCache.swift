@@ -239,12 +239,15 @@ public actor ArtworkDiskCache {
         let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         let fm = FileManager.default
 
-        // Walk each path component from root downward so an existing symlinked parent directory
-        // pointing outside `canonicalRoot` is caught BEFORE a new child file is created under it.
+        // Walk each path component from root downward so any symlinked parent or leaf
+        // (including dangling symlinks) is caught BEFORE a new child file is created under it.
         var current = canonicalRoot
         for comp in components {
             current = current.appendingPathComponent(comp)
-            if fm.fileExists(atPath: current.path) || (try? fm.attributesOfItem(atPath: current.path)) != nil {
+            if let attrs = try? fm.attributesOfItem(atPath: current.path) {
+                if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                    throw ArtworkDiskCacheError.pathEscapesCacheRoot
+                }
                 let resolved = current.resolvingSymlinksInPath().standardizedFileURL
                 guard resolved.path.hasPrefix(rootPrefix) else {
                     throw ArtworkDiskCacheError.pathEscapesCacheRoot
@@ -261,7 +264,9 @@ public actor ArtworkDiskCache {
     }
 
     /// Computes disk bytes split between automated cache files and active custom overrides.
-    public func diskUsageSummary(activeCustomPaths: Set<String> = []) -> ArtworkCacheDiskUsage {
+    /// Pass `activeCustomPaths: nil` to classify all `custom/` files as custom; pass an explicit set
+    /// (including `[]`) to count orphaned `custom/` files as reclaimable automated bytes.
+    public func diskUsageSummary(activeCustomPaths: Set<String>? = nil) -> ArtworkCacheDiskUsage {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else {
             return ArtworkCacheDiskUsage(automatedBytes: 0, customOverrideBytes: 0)
@@ -287,7 +292,8 @@ public actor ArtworkDiskCache {
             let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
             guard resolved.hasPrefix(rootPrefix) else { continue }
             let rel = String(resolved.dropFirst(rootPrefix.count))
-            if rel.hasPrefix("custom/") && (activeCustomPaths.isEmpty || activeCustomPaths.contains(rel)) {
+            let isActiveCustom = rel.hasPrefix("custom/") && (activeCustomPaths?.contains(rel) ?? true)
+            if isActiveCustom {
                 custom += Int64(size)
             } else {
                 automated += Int64(size)

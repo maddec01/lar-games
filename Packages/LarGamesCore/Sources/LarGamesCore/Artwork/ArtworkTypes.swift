@@ -246,6 +246,14 @@ private final class HTTPSRedirectGuardDelegate: NSObject, URLSessionTaskDelegate
             task.cancel()
             return
         }
+        // Never forward bearer/client credentials across origins on HTTPS redirects.
+        if target.host?.lowercased() != response.url?.host?.lowercased() {
+            var sanitized = request
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+            sanitized.setValue(nil, forHTTPHeaderField: "Client-ID")
+            completionHandler(sanitized)
+            return
+        }
         completionHandler(request)
     }
 }
