@@ -85,10 +85,31 @@ struct ArtworkSystemTests {
             _ = try await cache.storeImageData(Data("not-an-image".utf8), slot: .cover)
         }
 
-        // 5. Clear automated cache preserves custom/ user overrides!
-        try await cache.clearCache(includeUserOverrides: false)
+        // 5. Clear automated cache preserves ACTIVE custom/ user overrides and reclaims orphans!
+        try await cache.clearCache(includeUserOverrides: false, activeCustomRelativePaths: [logoEntry.relativePath])
         #expect(!FileManager.default.fileExists(atPath: coverEntry.absolutePath))
         #expect(FileManager.default.fileExists(atPath: logoEntry.absolutePath))
+
+        // 5b. Symlinked parent directory inside cache root pointing outside MUST be rejected even for new non-existent files!
+        let outsideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-outside-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outsideDir) }
+        try FileManager.default.createSymbolicLink(
+            at: dir.appendingPathComponent("escaped"),
+            withDestinationURL: outsideDir
+        )
+        await #expect(throws: ArtworkDiskCacheError.pathEscapesCacheRoot) {
+            _ = try await cache.resolveSafeURL(forRelativePath: "escaped/brand-new-file.jpg")
+        }
+
+        // 5c. Symlinked source image file pointing to a regular PNG imports cleanly
+        let realSrc = outsideDir.appendingPathComponent("real.png")
+        let linkSrc = outsideDir.appendingPathComponent("link.png")
+        try makeTestPNG(width: 200, height: 200, opaque: true).write(to: realSrc)
+        try FileManager.default.createSymbolicLink(at: linkSrc, withDestinationURL: realSrc)
+        let importedLink = try await cache.storeImageFile(at: linkSrc, slot: .icon, isUserOverride: false)
+        #expect(importedLink.width == 200 && importedLink.height == 200)
 
         // 6. Rejects directories passed to storeImageFile
         await #expect(throws: ArtworkDiskCacheError.notARegularFile) {
@@ -128,30 +149,47 @@ struct ArtworkSystemTests {
         }
 
         let customEntry = try await cache.storeImageData(makeUniquePNG(seed: 1), slot: .cover, isUserOverride: true)
-        let oldEntry = try await cache.storeImageData(makeUniquePNG(seed: 2), slot: .cover, isUserOverride: false)
+        let oldEntry = try await cache.storeImageData(
+            makeUniquePNG(seed: 2),
+            slot: .cover,
+            isUserOverride: false,
+            protectedRelativePaths: [customEntry.relativePath]
+        )
         // Age oldEntry so it is guaranteed oldest for LRU
         try FileManager.default.setAttributes(
             [.modificationDate: Date().addingTimeInterval(-3600)],
             ofItemAtPath: oldEntry.absolutePath
         )
-        let protectedEntry = try await cache.storeImageData(makeUniquePNG(seed: 3), slot: .cover, isUserOverride: false)
+        let protectedEntry = try await cache.storeImageData(
+            makeUniquePNG(seed: 3),
+            slot: .cover,
+            isUserOverride: false,
+            protectedRelativePaths: [customEntry.relativePath, oldEntry.relativePath]
+        )
         try FileManager.default.setAttributes(
             [.modificationDate: Date().addingTimeInterval(-1800)],
             ofItemAtPath: protectedEntry.absolutePath
         )
 
-        // Store a third automated image while protecting `protectedEntry.relativePath`
+        // Store a third automated image while protecting active customEntry + protectedEntry.
+        // Because automated files exceed the tight 5,000-byte budget, BOTH oldEntry (unreferenced)
+        // and protectedEntry (oldest automated) are evicted to enforce the hard ceiling while
+        // active customEntry and newestEntry remain intact!
         let newestEntry = try await cache.storeImageData(
             makeUniquePNG(seed: 4),
             slot: .cover,
             isUserOverride: false,
-            protectedRelativePaths: [protectedEntry.relativePath]
+            protectedRelativePaths: [customEntry.relativePath, protectedEntry.relativePath]
         )
 
         #expect(!FileManager.default.fileExists(atPath: oldEntry.absolutePath))
         #expect(FileManager.default.fileExists(atPath: customEntry.absolutePath))
-        #expect(FileManager.default.fileExists(atPath: protectedEntry.absolutePath))
         #expect(FileManager.default.fileExists(atPath: newestEntry.absolutePath))
+        let usage = await cache.diskUsageSummary(activeCustomPaths: [customEntry.relativePath])
+        #expect(usage.automatedBytes <= 5_000)
+        if !FileManager.default.fileExists(atPath: protectedEntry.absolutePath) {
+            #expect(newestEntry.evictedRelativePaths.contains(protectedEntry.relativePath))
+        }
     }
 
     @Test("LocalArtworkProvider discovers Steam custom grids, ROM sidecars, RetroArch thumbnails, and ES-DE media")
@@ -223,6 +261,8 @@ struct ArtworkSystemTests {
         let secrets = InMemorySecretStore(initial: [
             KeychainAccount.igdbClientID: "cid",
             KeychainAccount.igdbClientSecret: "csec",
+            KeychainAccount.screenScraperDevID: "dev1",
+            KeychainAccount.screenScraperDevPassword: "devpw",
             KeychainAccount.screenScraperUsername: "ssuser",
             KeychainAccount.screenScraperPassword: "sspass",
         ])
@@ -233,10 +273,18 @@ struct ArtworkSystemTests {
                 return ArtworkHTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"])
             }
             if url.contains("api.screenscraper.fr/api2/jeuInfos.php") {
-                let body = #"{"response":{"jeu":{"medias":[{"type":"box-2D","region":"us","url":"https://media.screenscraper.fr/box.png"},{"type":"box-2D","region":"jp","url":"http://insecure.example.com/box.png"}]}}}"#
+                #expect(url.contains("devid=dev1"))
+                #expect(url.contains("devpassword=devpw"))
+                #expect(url.contains("ssid=ssuser"))
+                #expect(url.contains("sspassword=sspass"))
+                let body = #"{"response":{"jeu":{"medias":[{"type":"box-2D","region":"us","url":"https://api.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=devpw&ssid=ssuser&sspassword=sspass&media=box-2D"},{"type":"box-2D","region":"jp","url":"http://insecure.example.com/box.png"}]}}}"#
                 return ArtworkHTTPResponse(statusCode: 200, data: Data(body.utf8))
             }
             if url.contains("id.twitch.tv/oauth2/token") {
+                // Twitch OAuth client_secret MUST be in POST body, NEVER in URL query string!
+                #expect(!url.contains("client_secret"))
+                let bodyStr = req.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                #expect(bodyStr.contains("client_secret=csec"))
                 return ArtworkHTTPResponse(statusCode: 200, data: Data(#"{"access_token":"tok123","expires_in":3600}"#.utf8))
             }
             if url.contains("api.igdb.com/v4/games") {
@@ -256,10 +304,15 @@ struct ArtworkSystemTests {
         let libretro = try await LibretroThumbnailsProvider().candidates(for: gbaGame, slot: .cover, secrets: secrets, httpClient: mockHTTP)
         #expect(libretro.count == 1)
 
-        // ScreenScraper MUST filter out non-HTTPS http:// media URLs!
+        // ScreenScraper MUST filter out non-HTTPS media URLs AND strip credentials from sourceReferenceString!
         let ss = try await ScreenScraperArtworkProvider().candidates(for: gbaGame, slot: .cover, secrets: secrets, httpClient: mockHTTP)
         #expect(ss.count == 1)
-        #expect(ss[0].sourceReferenceString == "https://media.screenscraper.fr/box.png")
+        let sanitizedRef = try #require(ss[0].sourceReferenceString)
+        #expect(!sanitizedRef.contains("sspassword"))
+        #expect(!sanitizedRef.contains("devpassword"))
+        #expect(!sanitizedRef.contains("devid"))
+        #expect(!sanitizedRef.contains("ssid"))
+        #expect(sanitizedRef.contains("media=box-2D"))
 
         // IGDB caches the Twitch OAuth token in memory across calls (only 1 token POST for 2 queries!)
         let igdb = IGDBArtworkProvider()
@@ -269,6 +322,222 @@ struct ArtworkSystemTests {
         #expect(second.count == 1)
         let tokenPosts = mockHTTP.requests().filter { $0.contains("id.twitch.tv/oauth2/token") }
         #expect(tokenPosts.count == 1)
+    }
+
+    @Test("Real URLSessionArtworkHTTPClient allows HEAD with large Content-Length, blocks HTTP redirects, enforces GET byte cap, and redacts query secrets")
+    func realHTTPClientHeadRedirectAndCap() async throws {
+        final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                guard let url = request.url else { return }
+                if request.httpMethod == "HEAD" && url.path.contains("library_600x900_2x.jpg") {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "image/jpeg", "Content-Length": "230000"]
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                if url.path.contains("downgrade") {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 302,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Location": "http://insecure.example.com/art.png?sspassword=topsecret"]
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: "http://insecure.example.com/art.png?sspassword=topsecret")!), redirectResponse: resp)
+                    return
+                }
+                if url.path.contains("oversized") {
+                    let resp = HTTPURLResponse(
+                        url: url,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "image/png", "Content-Length": "100000"]
+                    )!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(repeating: 0xAA, count: 100_000))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let notFound = HTTPURLResponse(url: url, statusCode: 404, httpVersion: "HTTP/1.1", headerFields: nil)!
+                client?.urlProtocol(self, didReceive: notFound, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        let client = URLSessionArtworkHTTPClient(configuration: config)
+
+        // 1. Steam CDN HEAD with Content-Length: 230000 (> 64 KiB cap) MUST succeed!
+        let hades = LibraryGame(
+            game: GameRecord(canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS, steamAppID: 1145360),
+            installations: []
+        )
+        let steamCandidates = try await SteamCDNArtworkProvider().candidates(
+            for: hades, slot: .cover, secrets: InMemorySecretStore(), httpClient: client
+        )
+        #expect(steamCandidates.count == 1)
+        #expect(steamCandidates[0].sourceReferenceString?.hasSuffix("library_600x900_2x.jpg") == true)
+
+        // 2. HTTPS -> HTTP redirect MUST fail with nonHTTPSURL AND redact query secrets!
+        do {
+            _ = try await client.send(URLRequest(url: URL(string: "https://example.com/downgrade")!), maxBytes: 64 * 1024)
+            Issue.record("Expected nonHTTPSURL error")
+        } catch let err as ArtworkHTTPError {
+            let desc = err.localizedDescription
+            #expect(!desc.contains("topsecret"))
+            #expect(!desc.contains("sspassword"))
+        }
+
+        // 3. GET exceeding maxBytes MUST throw responseTooLarge
+        do {
+            _ = try await client.send(URLRequest(url: URL(string: "https://example.com/oversized")!), maxBytes: 4096)
+            Issue.record("Expected responseTooLarge error")
+        } catch is ArtworkHTTPError {
+            // expected
+        }
+    }
+
+    @Test("Rescan preserves scraped remote artwork, clears stale cache on local sidecar edits, and reclaims detached custom files")
+    func rescanCoherenceBudgetAndOrphanReclamation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-art-coherence-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try SQLiteDatabase(path: dir.appendingPathComponent("lib.sqlite").path)
+        let repo = LibraryRepository(database: db)
+        let cacheDir = dir.appendingPathComponent("ArtworkCache", isDirectory: true)
+        let cache = ArtworkDiskCache(rootDirectory: cacheDir, maxBytes: 5_000)
+
+        let localHeader = dir.appendingPathComponent("header.png")
+        try makeTestPNG(width: 460, height: 215, opaque: true).write(to: localHeader)
+        let remotePosterBytes = makeTestPNG(width: 600, height: 900, opaque: true)
+        let custom1 = dir.appendingPathComponent("custom1.png")
+        let custom2 = dir.appendingPathComponent("custom2.png")
+        try makeTestPNG(width: 300, height: 450, opaque: true).write(to: custom1)
+        try makeTestPNG(width: 320, height: 480, opaque: true).write(to: custom2)
+
+        let mockHTTP = MockArtworkHTTPClient { req in
+            if req.url!.absoluteString.contains("library_600x900_2x.jpg") {
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"], data: req.httpMethod == "HEAD" ? Data() : remotePosterBytes)
+            }
+            return ArtworkHTTPResponse(statusCode: 404)
+        }
+
+        // Initial scan discovers local 460x215 header hint
+        let item = DiscoveredGameItem(
+            canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+            steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+            installPath: "/Steam/common/Hades",
+            localArtworkHints: [.cover: localHeader.path],
+            artworkDimensions: [.cover: (460, 215)]
+        )
+        try await repo.reconcileDiscoveredItems([item])
+
+        let manager = ArtworkManager(
+            repository: repo, cache: cache, secrets: InMemorySecretStore(), httpClient: mockHTTP,
+            providers: [SteamCDNArtworkProvider()]
+        )
+        let hades1 = try #require(try await repo.fetchLibraryGames().first)
+        let remoteCand = ArtworkCandidate(
+            providerID: .steamCDN, slot: .cover,
+            source: .remoteURL(URL(string: "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/1145360/library_600x900_2x.jpg")!),
+            label: "Vertical Cover (2x)", width: 600, height: 900
+        )
+        _ = try await manager.applyCandidate(remoteCand, for: hades1, isUserOverride: false)
+
+        // Subsequent library rescan MUST NOT overwrite scraped steam_cdn 600x900 cover back to local 460x215!
+        try await repo.reconcileDiscoveredItems([item])
+        let afterRescan = try #require(try await repo.fetchLibraryGames().first?.artwork[.cover])
+        #expect(afterRescan.providerID == ArtworkProviderID.steamCDN.rawValue)
+        #expect(afterRescan.width == 600 && afterRescan.height == 900)
+        #expect(afterRescan.localCachePath != nil)
+
+        // Clear automated cache + hydrateClearedRemoteArtwork round-trip restores cached file cleanly!
+        try await manager.clearAutomatedCache()
+        #expect(await manager.unhydratedRemoteArtworkCount() == 1)
+        let restored = await manager.hydrateClearedRemoteArtwork()
+        #expect(restored == 1)
+        #expect(try #require(try await repo.fetchLibraryGames().first?.artwork[.cover]?.localCachePath) != nil)
+
+        // Applying custom1, replacing with custom2, then resetting MUST reclaim ALL custom files (0 orphans!)
+        let hades2 = try #require(try await repo.fetchLibraryGames().first)
+        let c1 = try await manager.applyCustomLocalImage(at: custom1, for: hades2, slot: .cover)
+        let hades3 = try #require(try await repo.fetchLibraryGames().first)
+        let c2 = try await manager.applyCustomLocalImage(at: custom2, for: hades3, slot: .cover)
+        #expect(!FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(c1.localCachePath!).path))
+        #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(c2.localCachePath!).path))
+
+        let hades4 = try #require(try await repo.fetchLibraryGames().first)
+        _ = try await manager.resetSlot(.cover, for: hades4, configs: [])
+        try await manager.clearAutomatedCache()
+        #expect(await manager.cacheDiskUsageBytes() == 0)
+    }
+
+    @Test("Truncated GameCube ISO FST never crashes and valid GameCube banner maps strictly to icon slot")
+    func truncatedGameCubeISOSafetyAndSlotAssignment() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-gc-trunc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build a truncated GC ISO whose FST offset sits 6 bytes before EOF while fstSize claims 100 bytes.
+        var truncISO = Data(repeating: 0, count: 0x446)
+        truncISO[0x1C] = 0xC2; truncISO[0x1D] = 0x33; truncISO[0x1E] = 0x9F; truncISO[0x1F] = 0x3D
+        // fstOffset = 0x440
+        truncISO[0x424] = 0x00; truncISO[0x425] = 0x00; truncISO[0x426] = 0x04; truncISO[0x427] = 0x40
+        // fstSize = 100
+        truncISO[0x428] = 0x00; truncISO[0x429] = 0x00; truncISO[0x42A] = 0x00; truncISO[0x42B] = 0x64
+        let truncURL = dir.appendingPathComponent("Truncated.iso")
+        try truncISO.write(to: truncURL)
+        #expect(EmbeddedROMArtworkExtractor.extractGameCubeBannerPNG(fromISO: truncURL) == nil)
+
+        // Build a valid minimal GC ISO containing `opening.bnr` and confirm LocalArtworkProvider emits it ONLY for `.icon`, NOT `.cover`.
+        var validISO = Data(repeating: 0, count: 0x2400)
+        validISO[0x1C] = 0xC2; validISO[0x1D] = 0x33; validISO[0x1E] = 0x9F; validISO[0x1F] = 0x3D
+        // fstOffset = 0x440, fstSize = 48 (2 entries * 12 = 24 + "opening.bnr\0")
+        validISO[0x426] = 0x04; validISO[0x427] = 0x40
+        validISO[0x42B] = 48
+        // Entry 0 (root): entryCount = 2 at offset 8
+        validISO[0x440] = 0x01
+        validISO[0x440 + 11] = 2
+        // Entry 1 ("opening.bnr"): flags = 0, nameOffset = 0, fileOffset = 0x500, fileSize = 0x1820
+        validISO[0x440 + 12 + 6] = 0x05; validISO[0x440 + 12 + 7] = 0x00
+        validISO[0x440 + 12 + 10] = 0x18; validISO[0x440 + 12 + 11] = 0x20
+        let nameBytes = Array("opening.bnr\0".utf8)
+        validISO.replaceSubrange((0x440 + 24)..<(0x440 + 24 + nameBytes.count), with: nameBytes)
+        for (i, b) in "BNR1".utf8.enumerated() { validISO[0x500 + i] = b }
+        for off in stride(from: 0x520, to: 0x500 + 0x1820, by: 2) {
+            validISO[off] = 0x80; validISO[off + 1] = 0x1F
+        }
+        let validURL = dir.appendingPathComponent("Melee.iso")
+        try validISO.write(to: validURL)
+
+        let gcGame = LibraryGame(
+            game: GameRecord(canonicalKey: "rom:gc:melee", title: "Super Smash Bros. Melee", source: .rom, platformSystem: .gameCube),
+            installations: [GameInstallation(gameID: "g", buildVariant: .rom, installOwner: .user, installPath: validURL.path)]
+        )
+        let localProvider = LocalArtworkProvider(
+            steamRoot: dir.appendingPathComponent("NoSteam"),
+            retroArchThumbnailsRoot: dir.appendingPathComponent("NoRA"),
+            esdeMediaRoot: dir.appendingPathComponent("NoESDE")
+        )
+        let dummyHTTP = MockArtworkHTTPClient { _ in ArtworkHTTPResponse(statusCode: 404) }
+        let coverCands = try await localProvider.candidates(for: gcGame, slot: .cover, secrets: InMemorySecretStore(), httpClient: dummyHTTP)
+        let iconCands = try await localProvider.candidates(for: gcGame, slot: .icon, secrets: InMemorySecretStore(), httpClient: dummyHTTP)
+        #expect(coverCands.isEmpty)
+        #expect(iconCands.count == 1)
     }
 
     @Test("EmbeddedROMArtworkExtractor reads PSP ISO-9660 ICON0.PNG and decodes GameCube BNR1 banners read-only")

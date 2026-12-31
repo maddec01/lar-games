@@ -18,13 +18,16 @@ public struct ArtworkScrapeSummary: Sendable, Equatable {
 
 /// Orchestrates multi-slot artwork discovery, provider prioritization, Keychain credential lookup,
 /// strictly local bounded caching (`ArtworkDiskCache`), and SQLite persistence (`LibraryRepository`).
-/// Zero idle polling: executes strictly on user-triggered requests (Change Artwork, Re-scrape, Settings).
+/// Zero idle polling: executes strictly on user-triggered requests (Change Artwork, Refresh, Settings).
 public actor ArtworkManager {
     private let repository: LibraryRepository
     private let cache: ArtworkDiskCache
     private let secrets: any SecretStore
     private let httpClient: any ArtworkHTTPClient
     private let providersByID: [ArtworkProviderID: any ArtworkProvider]
+    /// Monotonically incremented whenever `clearAutomatedCache()` runs so an in-flight download
+    /// cannot publish a DB reference to a cache file that was just cleared.
+    private var cacheEpoch: UInt64 = 0
 
     public init(
         repository: LibraryRepository,
@@ -56,6 +59,16 @@ public actor ArtworkManager {
 
     public func isProviderReady(_ providerID: ArtworkProviderID) -> Bool {
         providersByID[providerID]?.isAvailable(secrets: secrets) ?? false
+    }
+
+    /// Downloads remote preview bytes strictly through the guarded HTTPS client (`HTTPSRedirectGuardDelegate`
+    /// + streaming byte cap) so candidate previews enforce the exact same security & size policy as applies.
+    public func fetchPreviewImageData(from url: URL, maxBytes: Int = 6 * 1024 * 1024) async throws -> Data {
+        let response = try await httpClient.send(URLRequest(url: url), maxBytes: maxBytes)
+        guard (200..<300).contains(response.statusCode) else {
+            throw ArtworkHTTPError.httpStatus(response.statusCode, url)
+        }
+        return response.data
     }
 
     /// Queries all enabled, credential-ready providers in user priority order for a game & artwork slot.
@@ -128,8 +141,31 @@ public actor ArtworkManager {
         for game: LibraryGame,
         isUserOverride: Bool
     ) async throws -> GameArtworkRecord {
-        let protected = (try? await repository.fetchReferencedArtworkCachePaths()) ?? []
+        let startEpoch = cacheEpoch
+        let previousCachePath = game.artwork[candidate.slot]?.localCachePath
+
+        // Download any remote bytes BEFORE querying protected paths and writing to disk.
+        let downloadedRemoteData: Data?
+        switch candidate.source {
+        case let .remoteURL(url):
+            let response = try await httpClient.send(URLRequest(url: url), maxBytes: 15 * 1024 * 1024)
+            guard (200..<300).contains(response.statusCode) else {
+                throw ArtworkHTTPError.httpStatus(response.statusCode, url)
+            }
+            downloadedRemoteData = response.data
+        case .localFile, .embeddedData:
+            downloadedRemoteData = nil
+        }
+
+        // If `clearAutomatedCache()` ran while an automated download was in flight, abort publishing stale cache.
+        if !isUserOverride && cacheEpoch != startEpoch {
+            throw CancellationError()
+        }
+
+        // Propagate DB errors rather than silently falling back to an empty protected set!
+        let protected = try await repository.fetchReferencedArtworkCachePaths()
         let cached: CachedArtworkEntry
+        let storedFingerprint: String
 
         switch candidate.source {
         case let .localFile(path):
@@ -140,17 +176,16 @@ public actor ArtworkManager {
                 isUserOverride: isUserOverride,
                 protectedRelativePaths: protected
             )
-        case let .remoteURL(url):
-            let response = try await httpClient.send(URLRequest(url: url), maxBytes: 15 * 1024 * 1024)
-            guard (200..<300).contains(response.statusCode) else {
-                throw ArtworkHTTPError.httpStatus(response.statusCode, url)
-            }
+            // Keep source file fingerprint so passive rescans don't see a false mismatch vs cached JPEG.
+            storedFingerprint = ImageHeaderProbe.fileFingerprint(atPath: path) ?? cached.sha256
+        case .remoteURL:
             cached = try await cache.storeImageData(
-                response.data,
+                downloadedRemoteData ?? Data(),
                 slot: candidate.slot,
                 isUserOverride: isUserOverride,
                 protectedRelativePaths: protected
             )
+            storedFingerprint = cached.sha256
         case let .embeddedData(data, _):
             cached = try await cache.storeImageData(
                 data,
@@ -158,6 +193,11 @@ public actor ArtworkManager {
                 isUserOverride: isUserOverride,
                 protectedRelativePaths: protected
             )
+            storedFingerprint = cached.sha256
+        }
+
+        if !cached.evictedRelativePaths.isEmpty {
+            try? await repository.clearArtworkCachePaths(cached.evictedRelativePaths)
         }
 
         let record = GameArtworkRecord(
@@ -174,7 +214,16 @@ public actor ArtworkManager {
             height: cached.height,
             updatedAt: Date()
         )
-        try await repository.upsertArtwork(record, sourceFingerprint: cached.sha256)
+        try await repository.upsertArtwork(record, sourceFingerprint: storedFingerprint)
+
+        // Immediately reclaim a replaced custom file if no other game references it.
+        if let oldPath = previousCachePath, oldPath != cached.relativePath {
+            let stillReferenced = (try? await repository.fetchReferencedArtworkCachePaths()) ?? []
+            if !stillReferenced.contains(oldPath) {
+                await cache.removeFileIfPresent(relativePath: oldPath)
+            }
+        }
+
         return record
     }
 
@@ -185,13 +234,18 @@ public actor ArtworkManager {
         for game: LibraryGame,
         slot: ArtworkSlot
     ) async throws -> GameArtworkRecord {
-        let protected = (try? await repository.fetchReferencedArtworkCachePaths()) ?? []
+        let previousCachePath = game.artwork[slot]?.localCachePath
+        let protected = try await repository.fetchReferencedArtworkCachePaths()
         let cached = try await cache.storeImageFile(
             at: fileURL,
             slot: slot,
             isUserOverride: true,
             protectedRelativePaths: protected
         )
+
+        if !cached.evictedRelativePaths.isEmpty {
+            try? await repository.clearArtworkCachePaths(cached.evictedRelativePaths)
+        }
 
         let record = GameArtworkRecord(
             id: game.artwork[slot]?.id ?? UUID().uuidString.lowercased(),
@@ -206,18 +260,33 @@ public actor ArtworkManager {
             updatedAt: Date()
         )
         try await repository.upsertArtwork(record, sourceFingerprint: cached.sha256)
+
+        if let oldPath = previousCachePath, oldPath != cached.relativePath {
+            let stillReferenced = (try? await repository.fetchReferencedArtworkCachePaths()) ?? []
+            if !stillReferenced.contains(oldPath) {
+                await cache.removeFileIfPresent(relativePath: oldPath)
+            }
+        }
         return record
     }
 
-    /// Clears a slot's user override and attempts to populate it automatically from enabled providers.
+    /// Clears a slot's user override, reclaims any detached custom cache file, and populates the slot
+    /// automatically from enabled providers.
     public func resetSlot(
         _ slot: ArtworkSlot,
         for game: LibraryGame,
         configs: [ArtworkProviderConfig]
     ) async throws -> GameArtworkRecord? {
+        let previousCachePath = game.artwork[slot]?.localCachePath
         try await repository.deleteArtwork(gameID: game.id, slot: slot)
 
-        // Create a view of the game without the deleted slot so providers re-resolve fresh.
+        if let oldPath = previousCachePath {
+            let stillReferenced = (try? await repository.fetchReferencedArtworkCachePaths()) ?? []
+            if !stillReferenced.contains(oldPath) {
+                await cache.removeFileIfPresent(relativePath: oldPath)
+            }
+        }
+
         var strippedArtwork = game.artwork
         strippedArtwork.removeValue(forKey: slot)
         let refreshedGame = LibraryGame(
@@ -280,12 +349,56 @@ public actor ArtworkManager {
         )
     }
 
+    /// Re-downloads any non-override remote artwork records whose local cache files were cleared or evicted.
+    public func hydrateClearedRemoteArtwork() async -> Int {
+        guard let missing = try? await repository.fetchUnhydratedRemoteArtwork(), !missing.isEmpty else {
+            return 0
+        }
+        guard let allGames = try? await repository.fetchLibraryGames() else { return 0 }
+        let gamesByID = Dictionary(uniqueKeysWithValues: allGames.map { ($0.id, $0) })
+
+        var restored = 0
+        for record in missing {
+            guard let game = gamesByID[record.gameID],
+                  let urlStr = record.sourceURL,
+                  let url = URL(string: urlStr),
+                  url.scheme?.lowercased() == "https",
+                  let providerID = ArtworkProviderID(rawValue: record.providerID)
+            else { continue }
+
+            let candidate = ArtworkCandidate(
+                providerID: providerID,
+                slot: record.slot,
+                source: .remoteURL(url),
+                previewURL: url,
+                label: "Restored Artwork",
+                width: record.width,
+                height: record.height
+            )
+            if (try? await applyCandidate(candidate, for: game, isUserOverride: false)) != nil {
+                restored += 1
+            }
+        }
+        return restored
+    }
+
+    public func cacheDiskUsage() async -> ArtworkCacheDiskUsage {
+        let activeCustom = (try? await repository.fetchReferencedCustomArtworkCachePaths()) ?? []
+        return await cache.diskUsageSummary(activeCustomPaths: activeCustom)
+    }
+
     public func cacheDiskUsageBytes() async -> Int64 {
-        await cache.totalDiskUsageBytes()
+        await cacheDiskUsage().totalBytes
+    }
+
+    public func unhydratedRemoteArtworkCount() async -> Int {
+        (try? await repository.fetchUnhydratedRemoteArtwork().count) ?? 0
     }
 
     public func clearAutomatedCache() async throws {
-        try await cache.clearCache(includeUserOverrides: false)
+        cacheEpoch &+= 1
+        let activeCustom = try await repository.fetchReferencedCustomArtworkCachePaths()
+        try await cache.clearCache(includeUserOverrides: false, activeCustomRelativePaths: activeCustom)
         try await repository.clearNonOverrideArtworkCachePaths()
     }
 }

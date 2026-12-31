@@ -33,11 +33,44 @@ public struct CachedArtworkEntry: Sendable, Equatable {
     public let height: Int
     public let sha256: String
     public let byteCount: Int
+    /// Any automated cache relative paths evicted to stay within `maxBytes`, so the caller can clear
+    /// their `local_cache_path` in SQLite immediately.
+    public let evictedRelativePaths: Set<String>
+
+    public init(
+        relativePath: String,
+        absolutePath: String,
+        width: Int,
+        height: Int,
+        sha256: String,
+        byteCount: Int,
+        evictedRelativePaths: Set<String> = []
+    ) {
+        self.relativePath = relativePath
+        self.absolutePath = absolutePath
+        self.width = width
+        self.height = height
+        self.sha256 = sha256
+        self.byteCount = byteCount
+        self.evictedRelativePaths = evictedRelativePaths
+    }
+}
+
+public struct ArtworkCacheDiskUsage: Sendable, Equatable {
+    public let automatedBytes: Int64
+    public let customOverrideBytes: Int64
+    public var totalBytes: Int64 { automatedBytes + customOverrideBytes }
+
+    public init(automatedBytes: Int64, customOverrideBytes: Int64) {
+        self.automatedBytes = automatedBytes
+        self.customOverrideBytes = customOverrideBytes
+    }
 }
 
 /// Strictly local bounded disk cache at `~/Library/Application Support/Lar Games/ArtworkCache/` (never iCloud).
 /// Downsamples images on store via `CGImageSourceCreateThumbnailAtIndex` to display-appropriate pixel budgets,
-/// writes content-addressed files atomically, and enforces a configurable LRU byte budget.
+/// writes content-addressed files atomically, validates every ancestor component against symlink escapes,
+/// reclaims unreferenced custom overrides, and enforces `maxBytes` across automated cache entries.
 public actor ArtworkDiskCache {
     public let rootDirectory: URL
     public let maxBytes: Int64
@@ -68,12 +101,31 @@ public actor ArtworkDiskCache {
         isUserOverride: Bool = false,
         protectedRelativePaths: Set<String> = []
     ) throws -> CachedArtworkEntry {
-        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let origW = props[kCGImagePropertyPixelWidth] as? Int,
-              let origH = props[kCGImagePropertyPixelHeight] as? Int,
-              origW > 0, origH > 0
-        else {
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
+            throw ArtworkDiskCacheError.unreadableImageData
+        }
+        let imageCount = CGImageSourceGetCount(source)
+        guard imageCount > 0 else {
+            throw ArtworkDiskCacheError.unreadableImageData
+        }
+
+        // Select the highest-resolution frame (essential for multi-resolution `.icns` bundles).
+        var bestIndex = 0
+        var origW = 0
+        var origH = 0
+        var bestArea = 0
+        for idx in 0..<imageCount {
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int,
+               w > 0, h > 0, w * h > bestArea {
+                bestIndex = idx
+                origW = w
+                origH = h
+                bestArea = w * h
+            }
+        }
+        guard origW > 0, origH > 0 else {
             throw ArtworkDiskCacheError.unreadableImageData
         }
 
@@ -83,7 +135,7 @@ public actor ArtworkDiskCache {
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: min(maxDim, max(origW, origH)),
         ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, bestIndex, options as CFDictionary) else {
             throw ArtworkDiskCacheError.unreadableImageData
         }
 
@@ -111,30 +163,34 @@ public actor ArtworkDiskCache {
         let destinationURL = try resolveSafeURL(forRelativePath: relativePath)
 
         let fm = FileManager.default
-        try fm.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if !fm.fileExists(atPath: destinationURL.path) {
-            try finalData.write(to: destinationURL, options: .atomic)
+        let parentDir = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+        // Re-verify confinement after directory creation before writing bytes.
+        let verifiedDestination = try resolveSafeURL(forRelativePath: relativePath)
+        if !fm.fileExists(atPath: verifiedDestination.path) {
+            try finalData.write(to: verifiedDestination, options: .atomic)
         } else {
-            // Touch mtime so LRU recognizes active reuse.
-            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destinationURL.path)
+            try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: verifiedDestination.path)
         }
 
-        var protected = protectedRelativePaths
-        protected.insert(relativePath)
-        evictIfNeeded(protectedRelativePaths: protected)
+        let evicted = evictIfNeeded(
+            protectedRelativePaths: protectedRelativePaths,
+            justStoredRelativePath: relativePath
+        )
 
         return CachedArtworkEntry(
             relativePath: relativePath,
-            absolutePath: destinationURL.path,
+            absolutePath: verifiedDestination.path,
             width: cgImage.width,
             height: cgImage.height,
             sha256: digest,
-            byteCount: finalData.count
+            byteCount: finalData.count,
+            evictedRelativePaths: evicted
         )
     }
 
-    /// Reads an image file from disk (rejecting folders, oversized files, and unreadable images)
-    /// and caches a downsampled copy.
+    /// Reads an image file from disk (resolving symlinks to regular image files while rejecting folders,
+    /// oversized files, and unreadable images) and caches a downsampled copy.
     public func storeImageFile(
         at url: URL,
         slot: ArtworkSlot,
@@ -142,14 +198,15 @@ public actor ArtworkDiskCache {
         protectedRelativePaths: Set<String> = []
     ) throws -> CachedArtworkEntry {
         let maxImportBytes = 50 * 1024 * 1024
-        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        let resolvedURL = url.resolvingSymlinksInPath()
+        let values = try resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else {
             throw ArtworkDiskCacheError.notARegularFile
         }
         if let fileSize = values.fileSize, fileSize > maxImportBytes {
             throw ArtworkDiskCacheError.fileTooLarge(maxImportBytes / (1024 * 1024))
         }
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        let data = try Data(contentsOf: resolvedURL, options: .mappedIfSafe)
         guard data.count <= maxImportBytes else {
             throw ArtworkDiskCacheError.fileTooLarge(maxImportBytes / (1024 * 1024))
         }
@@ -161,109 +218,244 @@ public actor ArtworkDiskCache {
         )
     }
 
-    /// Resolves a relative path strictly inside `rootDirectory`, rejecting traversal (`..`) or symlinks escaping root.
+    /// Resolves a relative path strictly inside `rootDirectory`, rejecting traversal (`..`), absolute paths,
+    /// and any symlinked intermediate directory or target file escaping `rootDirectory` (even when the final
+    /// file does not yet exist on disk).
     public func resolveSafeURL(forRelativePath relativePath: String) throws -> URL {
         guard !relativePath.isEmpty, !relativePath.hasPrefix("/") else {
             throw ArtworkDiskCacheError.pathEscapesCacheRoot
         }
-        let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
-        let candidate = canonicalRoot.appendingPathComponent(relativePath).standardizedFileURL
-        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
-        guard candidate.path.hasPrefix(rootPrefix), resolvedCandidate.path.hasPrefix(rootPrefix) else {
+        let components = relativePath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !components.isEmpty else {
             throw ArtworkDiskCacheError.pathEscapesCacheRoot
         }
-        return resolvedCandidate
+        for comp in components {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                throw ArtworkDiskCacheError.pathEscapesCacheRoot
+            }
+        }
+
+        let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+        let fm = FileManager.default
+
+        // Walk each path component from root downward so an existing symlinked parent directory
+        // pointing outside `canonicalRoot` is caught BEFORE a new child file is created under it.
+        var current = canonicalRoot
+        for comp in components {
+            current = current.appendingPathComponent(comp)
+            if fm.fileExists(atPath: current.path) || (try? fm.attributesOfItem(atPath: current.path)) != nil {
+                let resolved = current.resolvingSymlinksInPath().standardizedFileURL
+                guard resolved.path.hasPrefix(rootPrefix) else {
+                    throw ArtworkDiskCacheError.pathEscapesCacheRoot
+                }
+                current = resolved
+            } else {
+                let standardized = current.standardizedFileURL
+                guard standardized.path.hasPrefix(rootPrefix) else {
+                    throw ArtworkDiskCacheError.pathEscapesCacheRoot
+                }
+            }
+        }
+        return current.standardizedFileURL
     }
 
-    /// Computes total disk bytes currently stored inside `ArtworkCache/`.
-    public func totalDiskUsageBytes() -> Int64 {
+    /// Computes disk bytes split between automated cache files and active custom overrides.
+    public func diskUsageSummary(activeCustomPaths: Set<String> = []) -> ArtworkCacheDiskUsage {
         let fm = FileManager.default
+        guard fm.fileExists(atPath: rootDirectory.path) else {
+            return ArtworkCacheDiskUsage(automatedBytes: 0, customOverrideBytes: 0)
+        }
+        let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         guard let enumerator = fm.enumerator(
-            at: rootDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            at: canonicalRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey],
             options: [.skipsHiddenFiles]
-        ) else { return 0 }
+        ) else {
+            return ArtworkCacheDiskUsage(automatedBytes: 0, customOverrideBytes: 0)
+        }
 
-        var total: Int64 = 0
+        var automated: Int64 = 0
+        var custom: Int64 = 0
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+                  values.isSymbolicLink != true,
                   values.isRegularFile == true,
                   let size = values.fileSize
             else { continue }
-            total += Int64(size)
+            let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(rootPrefix) else { continue }
+            let rel = String(resolved.dropFirst(rootPrefix.count))
+            if rel.hasPrefix("custom/") && (activeCustomPaths.isEmpty || activeCustomPaths.contains(rel)) {
+                custom += Int64(size)
+            } else {
+                automated += Int64(size)
+            }
         }
-        return total
+        return ArtworkCacheDiskUsage(automatedBytes: automated, customOverrideBytes: custom)
     }
 
-    /// Removes cached automated artwork while preserving user-selected custom overrides (`custom/`)
-    /// unless `includeUserOverrides` is explicitly true.
-    public func clearCache(includeUserOverrides: Bool = false) throws {
+    public func totalDiskUsageBytes() -> Int64 {
+        diskUsageSummary().totalBytes
+    }
+
+    /// Removes a specific cached file strictly inside `rootDirectory` if no longer referenced.
+    public func removeFileIfPresent(relativePath: String) {
+        guard let safeURL = try? resolveSafeURL(forRelativePath: relativePath) else { return }
+        try? FileManager.default.removeItem(at: safeURL)
+    }
+
+    /// Removes all automated cached artwork AND any orphaned/unreferenced files inside `custom/`,
+    /// preserving active referenced custom overrides unless `includeUserOverrides` is true.
+    public func clearCache(
+        includeUserOverrides: Bool = false,
+        activeCustomRelativePaths: Set<String> = []
+    ) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return }
+        let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+
         if includeUserOverrides {
-            try fm.removeItem(at: rootDirectory)
+            let entries = try fm.contentsOfDirectory(at: canonicalRoot, includingPropertiesForKeys: nil)
+            for entry in entries {
+                try? fm.removeItem(at: entry)
+            }
             return
         }
-        let entries = try fm.contentsOfDirectory(at: rootDirectory, includingPropertiesForKeys: nil)
-        for entry in entries where entry.lastPathComponent != "custom" {
-            try? fm.removeItem(at: entry)
+
+        let topEntries = try fm.contentsOfDirectory(at: canonicalRoot, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        for entry in topEntries {
+            let isSymlink = (try? entry.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+            if isSymlink {
+                // Remove stray symlinks without following them outside cache root.
+                try? fm.removeItem(at: entry)
+                continue
+            }
+            if entry.lastPathComponent != "custom" {
+                try? fm.removeItem(at: entry)
+            }
+        }
+
+        // Reclaim orphaned files inside `custom/` that are no longer referenced in SQLite.
+        let customDir = canonicalRoot.appendingPathComponent("custom", isDirectory: true)
+        if fm.fileExists(atPath: customDir.path),
+           let enumerator = fm.enumerator(
+            at: customDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+           ) {
+            for case let fileURL as URL in enumerator {
+                guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+                    continue
+                }
+                if values.isSymbolicLink == true {
+                    try? fm.removeItem(at: fileURL)
+                    continue
+                }
+                guard values.isRegularFile == true else { continue }
+                let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+                guard resolved.hasPrefix(rootPrefix) else { continue }
+                let rel = String(resolved.dropFirst(rootPrefix.count))
+                if !activeCustomRelativePaths.contains(rel) {
+                    try? fm.removeItem(at: fileURL)
+                }
+            }
         }
     }
 
-    /// Enforces `maxBytes` using oldest-mtime-first LRU eviction, skipping `custom/` overrides and `protectedRelativePaths`.
-    public func evictIfNeeded(protectedRelativePaths: Set<String> = []) {
+    /// Enforces `maxBytes` across automated cache entries using oldest-mtime-first LRU eviction:
+    /// 1. First evicts all unreferenced files (including detached/orphaned `custom/` files).
+    /// 2. If automated files still exceed `maxBytes`, evicts the oldest referenced automated files
+    ///    (never evicting `justStoredRelativePath` or active referenced `custom/` overrides) and
+    ///    returns their relative paths so SQLite clears their `local_cache_path`.
+    @discardableResult
+    public func evictIfNeeded(
+        protectedRelativePaths: Set<String> = [],
+        justStoredRelativePath: String? = nil
+    ) -> Set<String> {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: rootDirectory.path),
-              let enumerator = fm.enumerator(
-                at: rootDirectory,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-                options: [.skipsHiddenFiles]
-              )
-        else { return }
-
+        guard fm.fileExists(atPath: rootDirectory.path) else { return [] }
         let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+
+        guard let enumerator = fm.enumerator(
+            at: canonicalRoot,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
 
         struct DiskItem {
             let url: URL
             let relativePath: String
             let size: Int64
             let modDate: Date
-            let isProtected: Bool
+            let isReferenced: Bool
+            let isCustom: Bool
+            let isJustStored: Bool
         }
 
         var items: [DiskItem] = []
-        var total: Int64 = 0
+        var automatedTotal: Int64 = 0
 
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]),
+                  values.isSymbolicLink != true,
                   values.isRegularFile == true,
                   let size = values.fileSize
             else { continue }
 
             let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
-            let rel = resolved.hasPrefix(rootPrefix) ? String(resolved.dropFirst(rootPrefix.count)) : fileURL.lastPathComponent
+            guard resolved.hasPrefix(rootPrefix) else { continue }
+            let rel = String(resolved.dropFirst(rootPrefix.count))
             let isCustom = rel.hasPrefix("custom/")
-            let isProtected = isCustom || protectedRelativePaths.contains(rel)
+            let isJustStored = (rel == justStoredRelativePath)
+            let isReferenced = isJustStored || protectedRelativePaths.contains(rel)
             let size64 = Int64(size)
-            total += size64
+
+            if !(isCustom && isReferenced) {
+                automatedTotal += size64
+            }
             items.append(DiskItem(
                 url: fileURL,
                 relativePath: rel,
                 size: size64,
                 modDate: values.contentModificationDate ?? .distantPast,
-                isProtected: isProtected
+                isReferenced: isReferenced,
+                isCustom: isCustom,
+                isJustStored: isJustStored
             ))
         }
 
-        guard total > maxBytes else { return }
-        let evictable = items.filter { !$0.isProtected }.sorted { $0.modDate < $1.modDate }
-        for item in evictable where total > maxBytes {
+        var evictedPaths: Set<String> = []
+
+        // Always reclaim unreferenced orphaned files first when over budget (or any orphaned custom files).
+        let unreferenced = items
+            .filter { !$0.isReferenced && !$0.isJustStored }
+            .sorted { $0.modDate < $1.modDate }
+        for item in unreferenced where automatedTotal > maxBytes || item.isCustom {
             if (try? fm.removeItem(at: item.url)) != nil {
-                total -= item.size
+                automatedTotal -= item.size
+                evictedPaths.insert(item.relativePath)
             }
         }
+
+        // If automated cache STILL exceeds `maxBytes`, evict oldest referenced automated files
+        // (preserving active `custom/` overrides and `justStoredRelativePath`).
+        if automatedTotal > maxBytes {
+            let evictableAutomated = items
+                .filter { $0.isReferenced && !$0.isCustom && !$0.isJustStored }
+                .sorted { $0.modDate < $1.modDate }
+            for item in evictableAutomated where automatedTotal > maxBytes {
+                if (try? fm.removeItem(at: item.url)) != nil {
+                    automatedTotal -= item.size
+                    evictedPaths.insert(item.relativePath)
+                }
+            }
+        }
+
+        return evictedPaths
     }
 
     private static func imageHasAlpha(_ image: CGImage) -> Bool {

@@ -82,23 +82,37 @@ public struct SteamCDNArtworkProvider: ArtworkProvider, Sendable {
         }
 
         var results: [ArtworkCandidate] = []
+        var firstTransportError: (any Error)?
         for spec in specs {
             guard let url = URL(string: "\(base)/\(spec.path)") else { continue }
             var req = URLRequest(url: url)
             req.httpMethod = "HEAD"
-            if let resp = try? await httpClient.send(req, maxBytes: 64 * 1024),
-               (200..<300).contains(resp.statusCode),
-               Self.isImageContentType(resp.header("Content-Type")) {
-                results.append(ArtworkCandidate(
-                    providerID: .steamCDN,
-                    slot: slot,
-                    source: .remoteURL(url),
-                    previewURL: url,
-                    label: spec.label,
-                    width: spec.w,
-                    height: spec.h
-                ))
+            do {
+                let resp = try await httpClient.send(req, maxBytes: 64 * 1024)
+                if resp.statusCode == 429 || resp.statusCode >= 500 {
+                    if firstTransportError == nil {
+                        firstTransportError = ArtworkHTTPError.httpStatus(resp.statusCode, url)
+                    }
+                    continue
+                }
+                if (200..<300).contains(resp.statusCode),
+                   Self.isImageContentType(resp.header("Content-Type")) {
+                    results.append(ArtworkCandidate(
+                        providerID: .steamCDN,
+                        slot: slot,
+                        source: .remoteURL(url),
+                        previewURL: url,
+                        label: spec.label,
+                        width: spec.w,
+                        height: spec.h
+                    ))
+                }
+            } catch {
+                if firstTransportError == nil { firstTransportError = error }
             }
+        }
+        if results.isEmpty, let err = firstTransportError {
+            throw err
         }
         return results
     }
@@ -158,6 +172,7 @@ public struct LibretroThumbnailsProvider: ArtworkProvider, Sendable {
             return []
         }
 
+        var firstTransportError: (any Error)?
         for category in categories {
             for name in candidateNames {
                 guard let encodedName = "\(name).png".addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
@@ -166,20 +181,33 @@ public struct LibretroThumbnailsProvider: ArtworkProvider, Sendable {
 
                 var req = URLRequest(url: url)
                 req.httpMethod = "HEAD"
-                if let resp = try? await httpClient.send(req, maxBytes: 64 * 1024),
-                   (200..<300).contains(resp.statusCode),
-                   SteamCDNArtworkProvider.isImageContentType(resp.header("Content-Type")) {
-                    results.append(ArtworkCandidate(
-                        providerID: .libretroThumbnails,
-                        slot: slot,
-                        source: .remoteURL(url),
-                        previewURL: url,
-                        label: "\(category.label) (\(name))"
-                    ))
-                    // Stop after first verified region hit per category to stay lightweight.
-                    break
+                do {
+                    let resp = try await httpClient.send(req, maxBytes: 64 * 1024)
+                    if resp.statusCode == 429 || resp.statusCode >= 500 {
+                        if firstTransportError == nil {
+                            firstTransportError = ArtworkHTTPError.httpStatus(resp.statusCode, url)
+                        }
+                        continue
+                    }
+                    if (200..<300).contains(resp.statusCode),
+                       SteamCDNArtworkProvider.isImageContentType(resp.header("Content-Type")) {
+                        results.append(ArtworkCandidate(
+                            providerID: .libretroThumbnails,
+                            slot: slot,
+                            source: .remoteURL(url),
+                            previewURL: url,
+                            label: "\(category.label) (\(name))"
+                        ))
+                        // Stop after first verified region hit per category to stay lightweight.
+                        break
+                    }
+                } catch {
+                    if firstTransportError == nil { firstTransportError = error }
                 }
             }
+        }
+        if results.isEmpty, let err = firstTransportError {
+            throw err
         }
         return results
     }
@@ -193,7 +221,7 @@ public struct RetroAchievementsArtworkProvider: ArtworkProvider, Sendable {
 
     public func isAvailable(secrets: any SecretStore) -> Bool {
         secrets.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
-            && secrets.hasSecret(forAccount: KeychainAccount.retroAchievementsToken)
+            && secrets.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
     }
 
     public func candidates(
@@ -202,24 +230,25 @@ public struct RetroAchievementsArtworkProvider: ArtworkProvider, Sendable {
         secrets: any SecretStore,
         httpClient: any ArtworkHTTPClient
     ) async throws -> [ArtworkCandidate] {
-        guard game.game.source == .rom,
+        guard slot == .icon || slot == .cover,
+              game.game.source == .rom,
               let consoleID = Self.raConsoleID(for: game.game.platformSystem),
               let username = try secrets.secret(forAccount: KeychainAccount.retroAchievementsUsername),
-              let token = try secrets.secret(forAccount: KeychainAccount.retroAchievementsToken),
-              !username.isEmpty, !token.isEmpty
+              let apiKey = try secrets.secret(forAccount: KeychainAccount.retroAchievementsWebAPIKey),
+              !username.isEmpty, !apiKey.isEmpty
         else { return [] }
 
         var comps = URLComponents(string: "https://retroachievements.org/API/API_GetGameList.php")
         comps?.queryItems = [
             URLQueryItem(name: "z", value: username),
-            URLQueryItem(name: "y", value: token),
+            URLQueryItem(name: "y", value: apiKey),
             URLQueryItem(name: "i", value: "\(consoleID)"),
             URLQueryItem(name: "f", value: "1"),
         ]
         guard let url = comps?.url else { return [] }
 
         let resp = try await httpClient.send(URLRequest(url: url), maxBytes: 4 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -230,20 +259,18 @@ public struct RetroAchievementsArtworkProvider: ArtworkProvider, Sendable {
         guard let match = list.first(where: { ($0["Title"] as? String)?.lowercased() == targetLower })
             ?? list.first(where: { ($0["Title"] as? String)?.lowercased().contains(targetLower) == true }),
               let imageIcon = match["ImageIcon"] as? String,
-              !imageIcon.isEmpty,
-              let mediaURL = URL(string: "https://media.retroachievements.org\(imageIcon)")
+              imageIcon.hasPrefix("/"), !imageIcon.hasPrefix("//"),
+              let mediaURL = URL(string: "https://media.retroachievements.org\(imageIcon)"),
+              mediaURL.host?.lowercased() == "media.retroachievements.org"
         else { return [] }
 
-        if slot == .icon || slot == .cover {
-            return [ArtworkCandidate(
-                providerID: .retroAchievements,
-                slot: slot,
-                source: .remoteURL(mediaURL),
-                previewURL: mediaURL,
-                label: "RetroAchievements Media"
-            )]
-        }
-        return []
+        return [ArtworkCandidate(
+            providerID: .retroAchievements,
+            slot: slot,
+            source: .remoteURL(mediaURL),
+            previewURL: mediaURL,
+            label: "RetroAchievements Media"
+        )]
     }
 
     private static func raConsoleID(for system: PlatformSystem) -> Int? {
@@ -317,7 +344,7 @@ public struct SteamGridDBArtworkProvider: ArtworkProvider, Sendable {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
         let resp = try await httpClient.send(req, maxBytes: 2 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -365,13 +392,15 @@ public struct SteamGridDBArtworkProvider: ArtworkProvider, Sendable {
     }
 
     private func searchGameID(title: String, apiKey: String, httpClient: any ArtworkHTTPClient) async throws -> Int? {
-        guard let encoded = title.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/")
+        guard let encoded = title.addingPercentEncoding(withAllowedCharacters: allowed),
               let url = URL(string: "https://www.steamgriddb.com/api/v2/search/autocomplete/\(encoded)")
         else { return nil }
         var req = URLRequest(url: url)
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         let resp = try await httpClient.send(req, maxBytes: 1 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -385,13 +414,17 @@ public struct SteamGridDBArtworkProvider: ArtworkProvider, Sendable {
 }
 
 /// Optional Keychain-authenticated ScreenScraper v2 artwork provider for retro systems.
+/// Requires user-supplied ScreenScraper developer credentials (`devid` + `devpassword`) and account
+/// credentials (`ssid` + `sspassword`) stored strictly in macOS Keychain (zero secrets bundled in repo).
 public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
     public let providerID: ArtworkProviderID = .screenScraper
 
     public init() {}
 
     public func isAvailable(secrets: any SecretStore) -> Bool {
-        secrets.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
+        secrets.hasSecret(forAccount: KeychainAccount.screenScraperDevID)
+            && secrets.hasSecret(forAccount: KeychainAccount.screenScraperDevPassword)
+            && secrets.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
             && secrets.hasSecret(forAccount: KeychainAccount.screenScraperPassword)
     }
 
@@ -403,24 +436,40 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
     ) async throws -> [ArtworkCandidate] {
         guard game.game.source == .rom,
               let systemID = Self.screenScraperSystemID(for: game.game.platformSystem),
+              let devID = try secrets.secret(forAccount: KeychainAccount.screenScraperDevID),
+              let devPassword = try secrets.secret(forAccount: KeychainAccount.screenScraperDevPassword),
               let username = try secrets.secret(forAccount: KeychainAccount.screenScraperUsername),
               let password = try secrets.secret(forAccount: KeychainAccount.screenScraperPassword),
-              !username.isEmpty, !password.isEmpty
+              !devID.isEmpty, !devPassword.isEmpty, !username.isEmpty, !password.isEmpty
         else { return [] }
 
-        var comps = URLComponents(string: "https://api.screenscraper.fr/api2/jeuInfos.php")
-        comps?.queryItems = [
+        let romFileURL = game.primaryInstallation.map { URL(fileURLWithPath: $0.installPath) }
+        let romFileName = romFileURL?.lastPathComponent ?? game.game.title
+        let romByteSize: Int? = romFileURL.flatMap {
+            try? $0.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]).fileSize
+        }
+
+        var queryItems: [URLQueryItem] = [
+            URLQueryItem(name: "devid", value: devID),
+            URLQueryItem(name: "devpassword", value: devPassword),
             URLQueryItem(name: "softname", value: "LarGames"),
             URLQueryItem(name: "output", value: "json"),
             URLQueryItem(name: "ssid", value: username),
             URLQueryItem(name: "sspassword", value: password),
             URLQueryItem(name: "systemeid", value: "\(systemID)"),
-            URLQueryItem(name: "romnom", value: game.game.title),
+            URLQueryItem(name: "romtype", value: "rom"),
+            URLQueryItem(name: "romnom", value: romFileName),
         ]
+        if let romByteSize, romByteSize > 0 {
+            queryItems.append(URLQueryItem(name: "romtaille", value: "\(romByteSize)"))
+        }
+
+        var comps = URLComponents(string: "https://api.screenscraper.fr/api2/jeuInfos.php")
+        comps?.queryItems = queryItems
         guard let url = comps?.url else { return [] }
 
         let resp = try await httpClient.send(URLRequest(url: url), maxBytes: 2 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -445,7 +494,9 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
                   mediaURL.scheme?.lowercased() == "https"
             else { return nil }
             let region = (media["region"] as? String)?.uppercased() ?? "WORLD"
+            let safeID = "screenscraper:\(slot.rawValue):\(ArtworkCandidate.sanitizedRemoteReference(mediaURL))"
             return ArtworkCandidate(
+                id: safeID,
                 providerID: .screenScraper,
                 slot: slot,
                 source: .remoteURL(mediaURL),
@@ -529,7 +580,12 @@ public actor IGDBArtworkProvider: ArtworkProvider {
         req.httpBody = Data("search \"\(escapedTitle)\"; fields name,cover.image_id,artworks.image_id,screenshots.image_id; limit 5;".utf8)
 
         let resp = try await httpClient.send(req, maxBytes: 2 * 1024 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 {
+            // Invalidate cached Twitch app token so a revoked/rotated token refreshes on next query.
+            cachedToken = nil
+            throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
+        }
+        if resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),
@@ -587,18 +643,20 @@ public actor IGDBArtworkProvider: ArtworkProvider {
             return cached.token
         }
 
-        var comps = URLComponents(string: "https://id.twitch.tv/oauth2/token")
-        comps?.queryItems = [
+        guard let url = URL(string: "https://id.twitch.tv/oauth2/token") else { return nil }
+        var formComps = URLComponents()
+        formComps.queryItems = [
             URLQueryItem(name: "client_id", value: clientID),
             URLQueryItem(name: "client_secret", value: clientSecret),
             URLQueryItem(name: "grant_type", value: "client_credentials"),
         ]
-        guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data((formComps.percentEncodedQuery ?? "").utf8)
 
         let resp = try await httpClient.send(req, maxBytes: 128 * 1024)
-        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode >= 500 {
+        if resp.statusCode == 401 || resp.statusCode == 403 || resp.statusCode == 429 || resp.statusCode >= 500 {
             throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
         }
         guard (200..<300).contains(resp.statusCode),

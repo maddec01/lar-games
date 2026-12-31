@@ -42,7 +42,11 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
 
         func addFile(_ path: String, label: String) {
             let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
-            guard seenPaths.insert(normalized).inserted, fm.fileExists(atPath: normalized) else { return }
+            var isDir: ObjCBool = false
+            guard seenPaths.insert(normalized).inserted,
+                  fm.fileExists(atPath: normalized, isDirectory: &isDir),
+                  !isDir.boolValue
+            else { return }
             let dims = ImageHeaderProbe.pixelDimensions(atPath: normalized)
             found.append(ArtworkCandidate(
                 providerID: .local,
@@ -54,7 +58,7 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
             ))
         }
 
-        // 1. Existing discovered local artwork record if still present on disk
+        // 1. Existing discovered local artwork record if it is a regular image file on disk
         if let existing = game.artwork[slot],
            let source = existing.sourceURL,
            source.hasPrefix("/") {
@@ -76,12 +80,14 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
                     addFile(path, label: label)
                 }
 
-                // Embedded PSP ISO art (`ICON0.PNG`, `PIC1.PNG`, `PIC0.PNG`) — strictly read-only
+                // Embedded PSP ISO art (`ICON0.PNG` -> icon only, `PIC1.PNG` -> hero, `PIC0.PNG` -> logo)
+                // Never emit tiny 144×80 ICON0.PNG as a cover ahead of real console box art.
                 if game.game.platformSystem == .psp, romURL.pathExtension.lowercased() == "iso" {
                     let targetEntry: String? = switch slot {
-                    case .icon, .cover: "PSP_GAME/ICON0.PNG"
+                    case .icon: "PSP_GAME/ICON0.PNG"
                     case .hero: "PSP_GAME/PIC1.PNG"
                     case .logo: "PSP_GAME/PIC0.PNG"
+                    case .cover: nil
                     }
                     if let targetEntry,
                        let pngData = EmbeddedROMArtworkExtractor.extractISO9660File(fromISO: romURL, path: targetEntry) {
@@ -97,9 +103,9 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
                     }
                 }
 
-                // Embedded GameCube ISO banner (`opening.bnr`) — strictly read-only
+                // Embedded GameCube ISO banner (`opening.bnr`, 96×32) -> icon slot only, never cover!
                 if game.game.platformSystem == .gameCube,
-                   (slot == .icon || slot == .cover),
+                   slot == .icon,
                    romURL.pathExtension.lowercased() == "iso",
                    let pngData = EmbeddedROMArtworkExtractor.extractGameCubeBannerPNG(fromISO: romURL) {
                     let dims = Self.dimensions(from: pngData)
@@ -161,8 +167,8 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
             }
         }
 
-        // 4. Standalone macOS `.app` bundle `.icns` icon
-        if slot == .icon || slot == .cover {
+        // 4. Standalone macOS `.app` bundle `.icns` icon (icon slot only so it never overrides Steam covers)
+        if slot == .icon {
             for inst in game.installations where inst.buildVariant == .macOS {
                 let candidatePath = inst.executablePath ?? inst.installPath
                 if candidatePath.hasSuffix(".app"),
@@ -223,10 +229,22 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
         case .logo: ["logo.png"]
         case .icon: ["icon.jpg", "icon.png"]
         }
-        for name in nestedNames {
-            let file = appDir.appendingPathComponent(name)
-            if fm.fileExists(atPath: file.path) {
-                hits.append((file.path, "Steam Local Cache"))
+        var searchDirs = [appDir]
+        if let children = try? fm.contentsOfDirectory(
+            at: appDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            for child in children where (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                searchDirs.append(child)
+            }
+        }
+        for dir in searchDirs {
+            for name in nestedNames {
+                let file = dir.appendingPathComponent(name)
+                if fm.fileExists(atPath: file.path) {
+                    hits.append((file.path, "Steam Local Cache"))
+                }
             }
         }
 
@@ -345,12 +363,14 @@ public enum EmbeddedROMArtworkExtractor: Sendable {
         let fstOffset = UInt64(readUInt32BE(header, offset: 0x424))
         let fstSize = Int(readUInt32BE(header, offset: 0x428))
         guard fstOffset > 0, fstSize >= 12, fstSize <= 8 * 1024 * 1024,
-              let fst = readBytes(fh, offset: fstOffset, length: fstSize)
+              let fst = readBytes(fh, offset: fstOffset, length: fstSize),
+              fst.count == fstSize,
+              fst.count >= 12
         else { return nil }
 
         let entryCount = Int(readUInt32BE(fst, offset: 8))
-        let stringTableOffset = entryCount * 12
-        guard entryCount > 0, stringTableOffset < fst.count else { return nil }
+        let (stringTableOffset, overflow) = entryCount.multipliedReportingOverflow(by: 12)
+        guard !overflow, entryCount > 0, stringTableOffset > 0, stringTableOffset < fst.count else { return nil }
 
         for i in 1..<entryCount {
             let base = i * 12

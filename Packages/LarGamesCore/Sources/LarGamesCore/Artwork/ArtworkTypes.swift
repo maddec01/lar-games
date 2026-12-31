@@ -38,7 +38,7 @@ public enum ArtworkProviderID: String, Codable, CaseIterable, Sendable, Identifi
         case .steamGridDB:
             return "Community grids, heroes, logos, and icons across PC & console games (requires API key)."
         case .screenScraper:
-            return "High-resolution retro console box art, wheels, and fanart (requires ScreenScraper account)."
+            return "High-resolution retro console box art, wheels, and fanart (requires ScreenScraper developer & user credentials)."
         case .igdb:
             return "Broad cover and backdrop catalog across all platforms (requires Twitch Client ID & Secret)."
         case .userCustom:
@@ -149,9 +149,38 @@ public struct ArtworkCandidate: Sendable, Equatable, Identifiable {
     public var sourceReferenceString: String? {
         switch source {
         case let .localFile(path): return path
-        case let .remoteURL(url): return url.absoluteString
+        case let .remoteURL(url): return Self.sanitizedRemoteReference(url)
         case let .embeddedData(_, ext): return "embedded://\(label).\(ext)"
         }
+    }
+
+    /// Strips any query parameters that could contain credentials (passwords, API keys, tokens)
+    /// before storing a remote URL reference in SQLite or comparing active selections.
+    public static func sanitizedRemoteReference(_ url: URL) -> String {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString
+        }
+        if let items = comps.queryItems, !items.isEmpty {
+            let sensitiveKeys: Set<String> = [
+                "devid", "devpassword", "ssid", "sspassword",
+                "api_key", "apikey", "key", "token", "access_token",
+                "client_secret", "password", "pass", "secret", "y", "z",
+            ]
+            let filtered = items.filter { !sensitiveKeys.contains($0.name.lowercased()) }
+            comps.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        comps.fragment = nil
+        return comps.url?.absoluteString ?? "\(url.scheme ?? "https")://\(url.host ?? "")\(url.path)"
+    }
+
+    /// Strips ALL query and fragment components for safe display in error banners and logs.
+    public static func redactedDisplayURL(_ url: URL) -> String {
+        var comps = URLComponents()
+        comps.scheme = url.scheme
+        comps.host = url.host
+        comps.port = url.port
+        comps.path = url.path
+        return comps.string ?? (url.host ?? "redacted-url")
     }
 }
 
@@ -181,11 +210,11 @@ public enum ArtworkHTTPError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case let .nonHTTPSURL(url):
-            return "Blocked non-HTTPS artwork URL: \(url.absoluteString)"
+            return "Blocked non-HTTPS artwork URL: \(ArtworkCandidate.redactedDisplayURL(url))"
         case let .httpStatus(code, url):
-            return "HTTP \(code) from \(url.host ?? url.absoluteString)"
+            return "HTTP \(code) from \(url.host ?? ArtworkCandidate.redactedDisplayURL(url))"
         case let .responseTooLarge(limit):
-            return "Artwork response exceeded the \(limit / (1024 * 1024)) MB safety limit."
+            return "Artwork response exceeded the \(max(1, limit / (1024 * 1024))) MB safety limit."
         case .invalidResponse:
             return "Invalid HTTP response from artwork provider."
         }
@@ -214,6 +243,7 @@ private final class HTTPSRedirectGuardDelegate: NSObject, URLSessionTaskDelegate
         guard let target = request.url, target.scheme?.lowercased() == "https" else {
             lock.withLock { blockedURL = request.url ?? response.url }
             completionHandler(nil)
+            task.cancel()
             return
         }
         completionHandler(request)
@@ -223,13 +253,15 @@ private final class HTTPSRedirectGuardDelegate: NSObject, URLSessionTaskDelegate
 public final class URLSessionArtworkHTTPClient: ArtworkHTTPClient, Sendable {
     private let session: URLSession
 
-    public init(timeoutInterval: TimeInterval = 12) {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = timeoutInterval
-        config.timeoutIntervalForResource = timeoutInterval * 2
-        config.httpAdditionalHeaders = [
-            "User-Agent": "LarGames/1.0 (+https://github.com/maddec01/lar-games)",
-        ]
+    public init(timeoutInterval: TimeInterval = 12, configuration: URLSessionConfiguration? = nil) {
+        let config = configuration ?? URLSessionConfiguration.ephemeral
+        if configuration == nil {
+            config.timeoutIntervalForRequest = timeoutInterval
+            config.timeoutIntervalForResource = timeoutInterval * 2
+            config.httpAdditionalHeaders = [
+                "User-Agent": "LarGames/1.0 (+https://github.com/maddec01/lar-games)",
+            ]
+        }
         self.session = URLSession(configuration: config)
     }
 
@@ -238,8 +270,18 @@ public final class URLSessionArtworkHTTPClient: ArtworkHTTPClient, Sendable {
             throw ArtworkHTTPError.nonHTTPSURL(request.url ?? URL(string: "about:blank")!)
         }
 
+        let isHead = request.httpMethod?.uppercased() == "HEAD"
         let delegate = HTTPSRedirectGuardDelegate()
-        let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
+        let asyncBytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
+        } catch {
+            if let blocked = delegate.rejectedRedirectURL {
+                throw ArtworkHTTPError.nonHTTPSURL(blocked)
+            }
+            throw error
+        }
 
         if let blocked = delegate.rejectedRedirectURL {
             throw ArtworkHTTPError.nonHTTPSURL(blocked)
@@ -250,12 +292,14 @@ public final class URLSessionArtworkHTTPClient: ArtworkHTTPClient, Sendable {
         if let finalURL = http.url, finalURL.scheme?.lowercased() != "https" {
             throw ArtworkHTTPError.nonHTTPSURL(finalURL)
         }
-        if http.expectedContentLength > Int64(maxBytes) {
+        // RFC 9110 §9.3.2: HEAD responses carry the target resource's full Content-Length while sending
+        // zero body bytes, so expectedContentLength must only gate body-bearing methods (GET/POST).
+        if !isHead && http.expectedContentLength > Int64(maxBytes) {
             throw ArtworkHTTPError.responseTooLarge(maxBytes)
         }
 
         var buffer = Data()
-        if http.expectedContentLength > 0 {
+        if !isHead && http.expectedContentLength > 0 {
             buffer.reserveCapacity(min(Int(http.expectedContentLength), maxBytes))
         }
         for try await byte in asyncBytes {
