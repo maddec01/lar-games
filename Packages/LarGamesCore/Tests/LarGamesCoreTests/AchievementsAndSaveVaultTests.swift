@@ -1329,6 +1329,26 @@ struct AchievementsAndSaveVaultTests {
         #expect(await monitor.isSaveContainerLocked(lockDirB.path) == false)
         #expect(await monitor.isSaveContainerLocked(lockSym.path) == false)
 
+        // Component-by-component `openat(..., O_NOFOLLOW)` in `HeldDirectoryDescriptor`:
+        // even when a missing leaf is requested with `createIfMissing: true`, a symlinked PARENT
+        // component MUST be rejected with `.symlinkRejected` without creating anything inside the target!
+        let noFollowParentTarget = root.appendingPathComponent("NoFollowParentTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: noFollowParentTarget, withIntermediateDirectories: true)
+        let noFollowParentLink = root.appendingPathComponent("NoFollowParentLink")
+        try FileManager.default.createSymbolicLink(atPath: noFollowParentLink.path, withDestinationPath: noFollowParentTarget.path)
+        let childUnderSymParent = noFollowParentLink.appendingPathComponent("NewMissingLeaf").path
+        do {
+            _ = try HeldDirectoryDescriptor(
+                directoryPath: childUnderSymParent,
+                rejectSymlinks: true,
+                createIfMissing: true
+            )
+            Issue.record("Expected symlinkRejected when parent component is a symlink with createIfMissing: true")
+        } catch DurableIOError.symlinkRejected {
+            // Expected
+        }
+        #expect(!FileManager.default.fileExists(atPath: noFollowParentTarget.appendingPathComponent("NewMissingLeaf").path))
+
         // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
         // with `.unapprovedSaveRoot` for createSnapshot, Restore, AND Undo before touching B!
         let staleLink = root.appendingPathComponent("StaleSymlinkRoot")

@@ -293,7 +293,7 @@ public enum DurableFileIO: Sendable {
         isTargetVolumeMountedImpl(forPath: rawPath, depth: 0)
     }
 
-    private static func lexicallyNormalizePath(_ rawPath: String) -> String {
+    internal static func lexicallyNormalizePath(_ rawPath: String) -> String {
         var stack: [Substring] = []
         for comp in rawPath.split(separator: "/") {
             if comp == "." || comp.isEmpty { continue }
@@ -483,42 +483,134 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
     private var isClosed = false
     private let lock = NSLock()
 
+    /// Opens (and optionally creates) `path` walking EVERY component strictly from `/`
+    /// via `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` + `mkdirat` + `F_FULLFSYNC`.
+    /// Kernel-enforces zero symlink traversal on EVERY parent AND leaf component, eliminating both
+    /// parent-symlink swap races and any gap between missing-directory creation and descriptor opening.
+    private static func openDirectoryNoFollow(
+        path: String,
+        createIfMissing: Bool,
+        mode: mode_t
+    ) throws -> (fd: Int32, didCreateDirectory: Bool) {
+        let normalized = DurableFileIO.lexicallyNormalizePath(path)
+        let components = normalized.split(separator: "/").map(String.init)
+        var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY)
+        guard curFD >= 0 else {
+            throw DurableIOError.openFailed(path: "/", errno: errno)
+        }
+        var didCreate = false
+        var createdParentsToSync: [(fd: Int32, path: String)] = []
+        var prefix = ""
+
+        do {
+            for comp in components {
+                let parentPath = prefix.isEmpty ? "/" : prefix
+                prefix += "/\(comp)"
+                let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if nextFD >= 0 {
+                    Darwin.close(curFD)
+                    curFD = nextFD
+                    continue
+                }
+                let openErr = errno
+                if openErr == ELOOP {
+                    throw DurableIOError.symlinkRejected(path: prefix)
+                }
+                if openErr == ENOTDIR {
+                    var st = stat()
+                    if Darwin.fstatat(curFD, comp, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                       (st.st_mode & S_IFMT) == S_IFLNK {
+                        throw DurableIOError.symlinkRejected(path: prefix)
+                    }
+                    throw DurableIOError.openFailed(path: prefix, errno: ENOTDIR)
+                }
+                if openErr == ENOENT && createIfMissing {
+                    if Darwin.mkdirat(curFD, comp, mode) != 0 && errno != EEXIST {
+                        throw DurableIOError.mkdirFailed(path: prefix, errno: errno)
+                    }
+                    didCreate = true
+                    let parentDup = Darwin.dup(curFD)
+                    if parentDup >= 0 {
+                        createdParentsToSync.append((parentDup, parentPath))
+                    }
+                    let createdFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard createdFD >= 0 else {
+                        let code = errno
+                        if code == ELOOP {
+                            throw DurableIOError.symlinkRejected(path: prefix)
+                        }
+                        if code == ENOTDIR {
+                            var st = stat()
+                            if Darwin.fstatat(curFD, comp, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                               (st.st_mode & S_IFMT) == S_IFLNK {
+                                throw DurableIOError.symlinkRejected(path: prefix)
+                            }
+                        }
+                        throw DurableIOError.openFailed(path: prefix, errno: code)
+                    }
+                    Darwin.close(curFD)
+                    curFD = createdFD
+                    continue
+                }
+                throw DurableIOError.openFailed(path: prefix, errno: openErr)
+            }
+
+            if didCreate {
+                try DurableFileIO.fullFsync(fd: curFD, pathForError: normalized)
+                for item in createdParentsToSync.reversed() {
+                    try DurableFileIO.fullFsync(fd: item.fd, pathForError: item.path)
+                }
+            }
+            for item in createdParentsToSync { Darwin.close(item.fd) }
+            return (curFD, didCreate)
+        } catch {
+            for item in createdParentsToSync { Darwin.close(item.fd) }
+            Darwin.close(curFD)
+            throw error
+        }
+    }
+
     public init(
         directoryPath: String,
         expectedVolumeUUID requiredUUID: String? = nil,
         expectedInode requiredInode: ino_t? = nil,
-        rejectSymlinks: Bool = false
+        rejectSymlinks: Bool = false,
+        createIfMissing: Bool = false,
+        mode: mode_t = 0o755
     ) throws {
         guard DurableFileIO.isTargetVolumeMounted(forPath: directoryPath) else {
             throw DurableIOError.volumeUnmounted(path: directoryPath)
         }
+        let openedFD: Int32
+        let didCreateDirectory: Bool
         if rejectSymlinks {
-            var leafStat = stat()
-            if Darwin.lstat(directoryPath, &leafStat) == 0,
-               (leafStat.st_mode & S_IFMT) == S_IFLNK {
-                throw DurableIOError.symlinkRejected(path: directoryPath)
+            let result = try Self.openDirectoryNoFollow(
+                path: directoryPath,
+                createIfMissing: createIfMissing,
+                mode: mode
+            )
+            openedFD = result.fd
+            didCreateDirectory = result.didCreateDirectory
+        } else {
+            let resolved = URL(fileURLWithPath: directoryPath).resolvingSymlinksInPath().standardizedFileURL.path
+            if createIfMissing && !FileManager.default.fileExists(atPath: resolved) {
+                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: resolved, isDirectory: true), mode: mode)
+                didCreateDirectory = true
+            } else {
+                didCreateDirectory = false
             }
-            if DurableFileIO.resolveSymlinkComponentsOnly(directoryPath) != directoryPath {
-                throw DurableIOError.symlinkRejected(path: directoryPath)
+            let fd = Darwin.open(resolved, O_RDONLY | O_DIRECTORY)
+            guard fd >= 0 else {
+                throw DurableIOError.openFailed(path: resolved, errno: errno)
             }
-        }
-        let resolved = rejectSymlinks
-            ? directoryPath
-            : URL(fileURLWithPath: directoryPath).resolvingSymlinksInPath().standardizedFileURL.path
-        let openFlags: Int32 = rejectSymlinks ? (O_RDONLY | O_DIRECTORY | O_NOFOLLOW) : (O_RDONLY | O_DIRECTORY)
-        let openedFD = Darwin.open(resolved, openFlags)
-        guard openedFD >= 0 else {
-            if rejectSymlinks && errno == ELOOP {
-                throw DurableIOError.symlinkRejected(path: resolved)
-            }
-            throw DurableIOError.openFailed(path: resolved, errno: errno)
+            openedFD = fd
         }
 
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         guard Darwin.fcntl(openedFD, F_GETPATH, &pathBuf) == 0 else {
             let code = errno
             Darwin.close(openedFD)
-            throw DurableIOError.openFailed(path: resolved, errno: code)
+            throw DurableIOError.openFailed(path: directoryPath, errno: code)
         }
         let actualPath = Self.decodePathBuffer(pathBuf)
 
@@ -531,7 +623,8 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
 
         // Cross-remount verification compares `volumeUUID` + `st_ino` (never `st_dev`, which macOS
         // reassigns dynamically whenever an external APFS/ExFAT volume remounts!).
-        if let requiredInode, st.st_ino != requiredInode {
+        // When `createIfMissing` freshly created a deleted root, skip the old-inode check.
+        if let requiredInode, !didCreateDirectory, st.st_ino != requiredInode {
             Darwin.close(openedFD)
             throw DurableIOError.directoryIdentityChanged(path: actualPath)
         }
@@ -599,6 +692,138 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)")
         }
         return FileSystemIdentity(dev: st.st_dev, ino: st.st_ino)
+    }
+
+    /// Enumerates regular files strictly relative to `self.fd` using `fdopendir` + `fstatat(..., AT_SYMLINK_NOFOLLOW)`
+    /// + `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` (never re-resolving paths or following symlinks),
+    /// rejecting evicted `.icloud` placeholders matching `globPatterns` before returning sorted relative paths.
+    public func enumerateSafeFiles(
+        globPatterns: [String],
+        globMatcher: (_ relativePath: String, _ pattern: String, _ caseInsensitive: Bool) -> Bool
+    ) throws -> [String] {
+        try verifyVolumeUnchanged()
+        let caseInsensitive = !DurableFileIO.isVolumeCaseSensitive(forPath: canonicalPath)
+        var out: [String] = []
+
+        func walk(dirFD: Int32, relPrefix: String) throws {
+            let dupFD = Darwin.dup(dirFD)
+            guard dupFD >= 0 else {
+                throw DurableIOError.openFailed(path: relPrefix.isEmpty ? canonicalPath : "\(canonicalPath)/\(relPrefix)", errno: errno)
+            }
+            guard let dir = Darwin.fdopendir(dupFD) else {
+                let code = errno
+                Darwin.close(dupFD)
+                throw DurableIOError.openFailed(path: relPrefix.isEmpty ? canonicalPath : "\(canonicalPath)/\(relPrefix)", errno: code)
+            }
+            defer { Darwin.closedir(dir) }
+
+            while let entryPtr = Darwin.readdir(dir) {
+                let nameLen = Int(entryPtr.pointee.d_namlen)
+                let name = withUnsafeBytes(of: &entryPtr.pointee.d_name) { raw in
+                    String(decoding: raw.prefix(nameLen), as: UTF8.self)
+                }
+                if name == "." || name == ".." || name == ".DS_Store"
+                    || name.hasPrefix(".lar-restore-tmp-") || name.hasPrefix(".lar-tmp-") {
+                    continue
+                }
+                let relPath = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+
+                // Detect evicted iCloud placeholder `.<logicalName>.icloud` BEFORE glob filtering!
+                if name.hasPrefix(".") && name.hasSuffix(".icloud") && name.count > 8 {
+                    let logicalName = String(name.dropFirst(1).dropLast(7))
+                    let logicalRel = relPrefix.isEmpty ? logicalName : "\(relPrefix)/\(logicalName)"
+                    if globPatterns.isEmpty || globPatterns.contains(where: { globMatcher(logicalRel, $0, caseInsensitive) }) {
+                        throw DurableIOError.iCloudNotDownloaded(path: "\(canonicalPath)/\(relPath)")
+                    }
+                    continue
+                }
+
+                var st = stat()
+                guard Darwin.fstatat(dirFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK {
+                    continue
+                }
+                if fileType == S_IFDIR {
+                    let subFD = Darwin.openat(dirFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard subFD >= 0 else {
+                        if errno == ELOOP { continue }
+                        throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relPath)", errno: errno)
+                    }
+                    defer { Darwin.close(subFD) }
+                    try walk(dirFD: subFD, relPrefix: relPath)
+                } else if fileType == S_IFREG {
+                    if !globPatterns.isEmpty,
+                       !globPatterns.contains(where: { globMatcher(relPath, $0, caseInsensitive) }) {
+                        continue
+                    }
+                    out.append(relPath)
+                }
+            }
+        }
+
+        try walk(dirFD: fd, relPrefix: "")
+        return out.sorted()
+    }
+
+    /// Reads a regular file strictly relative to `self.fd` via `openat(..., O_RDONLY | O_NOFOLLOW)`
+    /// (verifying volume identity, materialized local status, and `S_IFREG` via `fstat`).
+    public func readRegularFileData(relativePath: String) throws -> (data: Data, modifiedAt: Double, posixPermissions: UInt16) {
+        try verifyVolumeUnchanged()
+        let components = try DurableFileIO.validatedRelativeComponents(relativePath)
+        let dirComponents = Array(components.dropLast())
+        let fileName = components.last!
+        guard let parentFD = try openParentDirectory(dirComponents, createIfMissing: false) else {
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: ENOENT)
+        }
+        defer { if parentFD != fd { Darwin.close(parentFD) } }
+
+        var stubStat = stat()
+        if Darwin.fstatat(parentFD, ".\(fileName).icloud", &stubStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw DurableIOError.iCloudNotDownloaded(path: "\(canonicalPath)/\(relativePath)")
+        }
+
+        let fileFD = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW)
+        guard fileFD >= 0 else {
+            if errno == ELOOP { throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)") }
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
+        }
+        defer { Darwin.close(fileFD) }
+
+        var st = stat()
+        guard Darwin.fstat(fileFD, &st) == 0 else {
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
+        }
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: EINVAL)
+        }
+
+        var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        if Darwin.fcntl(fileFD, F_GETPATH, &pathBuf) == 0 {
+            let actualFilePath = Self.decodePathBuffer(pathBuf)
+            try DurableFileIO.assertLocalAndMaterialized(at: URL(fileURLWithPath: actualFilePath))
+        }
+
+        var data = Data()
+        if st.st_size > 0 && st.st_size < Int64(Int.max) {
+            data.reserveCapacity(Int(st.st_size))
+        }
+        var buf = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = Darwin.read(fileFD, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
+            }
+            if n == 0 { break }
+            data.append(contentsOf: buf[0..<n])
+        }
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        let perms = UInt16(st.st_mode & 0o777)
+        return (data, mtime, perms)
     }
 
     /// Reads SHA-256 of an existing file strictly relative to `self.fd` via `openat(..., O_NOFOLLOW)`.

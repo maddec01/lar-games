@@ -520,7 +520,6 @@ public actor SaveVaultManager {
             try await waitForWriteSettle(specs: savePlan.specs, settleMilliseconds: settleMilliseconds)
         }
 
-        let fm = FileManager.default
         var rootEntries: [SaveManifestRootEntry] = []
         var fileEntries: [SaveManifestFileEntry] = []
 
@@ -561,8 +560,12 @@ public actor SaveVaultManager {
                 throw SaveVaultError.unapprovedSaveRoot(rootID: spec.rootID)
             }
 
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: resolvedTarget, isDirectory: &isDir), isDir.boolValue else {
+            // Open the symlink-free approved target ONCE via component-wise `openat(..., O_NOFOLLOW)`
+            // so snapshot enumeration and file reading NEVER re-resolve paths or follow a swapped parent symlink!
+            let desc: HeldDirectoryDescriptor
+            do {
+                desc = try HeldDirectoryDescriptor(directoryPath: resolvedTarget, rejectSymlinks: true)
+            } catch DurableIOError.openFailed(_, errno: let code) where code == ENOENT || code == ENOTDIR {
                 rootEntries.append(SaveManifestRootEntry(
                     rootID: spec.rootID,
                     canonicalPath: resolvedTarget,
@@ -573,14 +576,10 @@ public actor SaveVaultManager {
                     globPatterns: spec.globPatterns
                 ))
                 continue
-            }
-
-            let canonicalRoot = URL(fileURLWithPath: resolvedTarget).resolvingSymlinksInPath().standardizedFileURL.path
-            // Also verify resolved canonical path is mounted!
-            if !DurableFileIO.isTargetVolumeMounted(forPath: canonicalRoot) {
+            } catch DurableIOError.volumeUnmounted {
                 rootEntries.append(SaveManifestRootEntry(
                     rootID: spec.rootID,
-                    canonicalPath: canonicalRoot,
+                    canonicalPath: resolvedTarget,
                     isolation: spec.isolation,
                     status: .unavailable,
                     fileCount: 0,
@@ -589,8 +588,10 @@ public actor SaveVaultManager {
                 ))
                 continue
             }
+            defer { desc.close() }
 
-            let discovered = try enumerateSafeFiles(inCanonicalRoot: canonicalRoot, globPatterns: spec.globPatterns)
+            let canonicalRoot = desc.canonicalPath
+            let discovered = try desc.enumerateSafeFiles(globPatterns: spec.globPatterns, globMatcher: Self.matchesGlob)
 
             if discovered.isEmpty {
                 rootEntries.append(SaveManifestRootEntry(
@@ -606,24 +607,20 @@ public actor SaveVaultManager {
             }
 
             var rootBytes: Int64 = 0
-            for item in discovered {
-                try DurableFileIO.assertLocalAndMaterialized(at: item.url)
-                let data = try Data(contentsOf: item.url)
-                let sha = DurableFileIO.sha256Data(data)
-                try storeBlobDurably(data: data, sha256: sha, inRoot: vaultRootURL)
-                let attrs = try fm.attributesOfItem(atPath: item.url.path)
-                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+            for relativePath in discovered {
+                let fileInfo = try desc.readRegularFileData(relativePath: relativePath)
+                let sha = DurableFileIO.sha256Data(fileInfo.data)
+                try storeBlobDurably(data: fileInfo.data, sha256: sha, inRoot: vaultRootURL)
                 let entry = SaveManifestFileEntry(
                     rootID: spec.rootID,
-                    relativePath: item.relativePath,
+                    relativePath: relativePath,
                     blobSHA256: sha,
-                    byteSize: Int64(data.count),
-                    modifiedAt: mtime,
-                    posixPermissions: perms
+                    byteSize: Int64(fileInfo.data.count),
+                    modifiedAt: fileInfo.modifiedAt,
+                    posixPermissions: fileInfo.posixPermissions
                 )
                 fileEntries.append(entry)
-                rootBytes += Int64(data.count)
+                rootBytes += Int64(fileInfo.data.count)
             }
 
             rootEntries.append(SaveManifestRootEntry(
@@ -917,8 +914,7 @@ public actor SaveVaultManager {
                     }
                 }
                 if fm.fileExists(atPath: resolvedTarget) {
-                    let resolved = URL(fileURLWithPath: resolvedTarget).resolvingSymlinksInPath().standardizedFileURL.path
-                    _ = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: resolved)
+                    _ = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: resolvedTarget)
                 }
             }
             if verifiedTargetBlobs[file.blobSHA256] == nil {
@@ -926,19 +922,21 @@ public actor SaveVaultManager {
             }
         }
 
-        // Step 2b: Now durably create any missing live root directories (`F_FULLFSYNC`ing their parents!)
-        // and open & hold `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` descriptors on the ALREADY-RESOLVED
-        // symlink-free target paths (never re-following live symlinks after pre-flight!).
+        // Step 2b: Atomically create any missing live root directories AND open & hold
+        // component-wise `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` descriptors from `/` on the
+        // ALREADY-RESOLVED symlink-free target paths (never following any parent or leaf symlink!).
         var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
         defer {
             for desc in heldDescriptors.values { desc.close() }
         }
         for root in approvedRoots {
             guard let resolvedTarget = resolvedTargetByRootID[root.rootID] else { continue }
-            if !fm.fileExists(atPath: resolvedTarget) {
-                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: resolvedTarget, isDirectory: true), mode: 0o755)
-            }
-            let desc = try HeldDirectoryDescriptor(directoryPath: resolvedTarget, rejectSymlinks: true)
+            let desc = try HeldDirectoryDescriptor(
+                directoryPath: resolvedTarget,
+                rejectSymlinks: true,
+                createIfMissing: true,
+                mode: 0o755
+            )
             heldDescriptors[root.rootID] = desc
         }
 
@@ -957,7 +955,7 @@ public actor SaveVaultManager {
 
         for root in approvedRoots {
             guard let desc = heldDescriptors[root.rootID] else { continue }
-            let liveFiles = try enumerateSafeFiles(inCanonicalRoot: desc.canonicalPath, globPatterns: root.globPatterns)
+            let liveFiles = try desc.enumerateSafeFiles(globPatterns: root.globPatterns, globMatcher: Self.matchesGlob)
             let rootTargetFiles = targetFiles.filter { $0.rootID == root.rootID }
 
             // Map every existing target path's filesystem `(st_dev, st_ino)` -> planned target SHA-256!
@@ -974,29 +972,25 @@ public actor SaveVaultManager {
             var rootLiveBytes: Int64 = 0
             var backedUpIdentities: Set<FileSystemIdentity> = []
 
-            for item in liveFiles {
-                let liveIdentity = try desc.fileIdentity(forRelativePath: item.relativePath)
-                let matchedTargetSHA: String? = targetRelToSHA[item.relativePath]
+            for relativePath in liveFiles {
+                let liveIdentity = try desc.fileIdentity(forRelativePath: relativePath)
+                let matchedTargetSHA: String? = targetRelToSHA[relativePath]
                     ?? liveIdentity.flatMap { targetIdentityToSHA[$0] }
                 let isOverwritten = matchedTargetSHA != nil
                 let isPruned = !isOverwritten && root.isolation == .gameScoped
                 guard isOverwritten || isPruned else { continue }
 
-                try DurableFileIO.assertLocalAndMaterialized(at: item.url)
-                let data = try Data(contentsOf: item.url)
-                let sha = DurableFileIO.sha256Data(data)
-                try storeBlobDurably(data: data, sha256: sha, inRoot: recoveryDir)
+                let fileInfo = try desc.readRegularFileData(relativePath: relativePath)
+                let sha = DurableFileIO.sha256Data(fileInfo.data)
+                try storeBlobDurably(data: fileInfo.data, sha256: sha, inRoot: recoveryDir)
 
-                let attrs = try fm.attributesOfItem(atPath: item.url.path)
-                let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
                 let entry = SaveManifestFileEntry(
                     rootID: root.rootID,
-                    relativePath: item.relativePath,
+                    relativePath: relativePath,
                     blobSHA256: sha,
-                    byteSize: Int64(data.count),
-                    modifiedAt: mtime,
-                    posixPermissions: perms,
+                    byteSize: Int64(fileInfo.data.count),
+                    modifiedAt: fileInfo.modifiedAt,
+                    posixPermissions: fileInfo.posixPermissions,
                     restoredSHA256: matchedTargetSHA
                 )
                 if isOverwritten {
@@ -1007,7 +1001,7 @@ public actor SaveVaultManager {
                 if let liveIdentity { backedUpIdentities.insert(liveIdentity) }
                 rootLiveEntries.append(entry)
                 preRestoreAllFiles.append(entry)
-                rootLiveBytes += Int64(data.count)
+                rootLiveBytes += Int64(fileInfo.data.count)
             }
 
             // Belt-and-suspenders: guarantee EVERY existing live file that ANY target write will touch
@@ -1015,14 +1009,12 @@ public actor SaveVaultManager {
             for tf in rootTargetFiles {
                 if let fid = try desc.fileIdentity(forRelativePath: tf.relativePath) {
                     if !backedUpIdentities.contains(fid) {
-                        let liveURL = try DurableFileIO.validatedFileURL(relativePath: tf.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                        try DurableFileIO.assertLocalAndMaterialized(at: liveURL)
-                        let data = try Data(contentsOf: liveURL)
-                        let sha = DurableFileIO.sha256Data(data)
-                        try storeBlobDurably(data: data, sha256: sha, inRoot: recoveryDir)
-                        let attrs = try fm.attributesOfItem(atPath: liveURL.path)
-                        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                        let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+                        let fileInfo = try desc.readRegularFileData(relativePath: tf.relativePath)
+                        let sha = DurableFileIO.sha256Data(fileInfo.data)
+                        try storeBlobDurably(data: fileInfo.data, sha256: sha, inRoot: recoveryDir)
+                        let data = fileInfo.data
+                        let mtime = fileInfo.modifiedAt
+                        let perms: UInt16? = fileInfo.posixPermissions
                         let entry = SaveManifestFileEntry(
                             rootID: root.rootID,
                             relativePath: tf.relativePath,
@@ -1552,21 +1544,19 @@ public actor SaveVaultManager {
         }
         for item in resolvedRoots {
             guard let effectiveTarget = effectiveTargetByRootID[item.root.rootID] else { continue }
-            let existedBeforeUndo = fm.fileExists(atPath: effectiveTarget)
-            if !existedBeforeUndo {
-                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: effectiveTarget, isDirectory: true), mode: 0o755)
-            }
-            // Enforce original `volumeUUID`, reject any symlink via `O_NOFOLLOW`, plus enforce `rootInode`
-            // when nil-plan Undo opens an existing directory (so replacing the folder with another directory
-            // or symlink on the same volume is ALWAYS rejected!).
-            let expectedInode: ino_t? = (!hasApprovedSavePlan && existedBeforeUndo)
+            // Atomically create any missing directories + open component-wise via `openat(..., O_NOFOLLOW)`
+            // from `/`, enforcing original `volumeUUID` and `rootInode` when nil-plan Undo opens an
+            // existing directory (never following any parent or leaf symlink!).
+            let expectedInode: ino_t? = !hasApprovedSavePlan
                 ? item.root.rootInode.map { ino_t($0) }
                 : nil
             heldDescriptors[item.root.rootID] = try HeldDirectoryDescriptor(
                 directoryPath: effectiveTarget,
                 expectedVolumeUUID: item.root.volumeUUID,
                 expectedInode: expectedInode,
-                rejectSymlinks: true
+                rejectSymlinks: true,
+                createIfMissing: true,
+                mode: 0o755
             )
         }
 
@@ -1592,18 +1582,16 @@ public actor SaveVaultManager {
                 continue
             }
             if liveSHA != nil {
-                let liveURL = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                let liveData = try Data(contentsOf: liveURL)
-                let sha = DurableFileIO.sha256Data(liveData)
-                try storeBlobDurably(data: liveData, sha256: sha, inRoot: undoRecoveryDir)
-                let attrs = try fm.attributesOfItem(atPath: liveURL.path)
+                let fileInfo = try desc.readRegularFileData(relativePath: entry.relativePath)
+                let sha = DurableFileIO.sha256Data(fileInfo.data)
+                try storeBlobDurably(data: fileInfo.data, sha256: sha, inRoot: undoRecoveryDir)
                 undoBackupOverwritten.append(SaveManifestFileEntry(
                     rootID: entry.rootID,
                     relativePath: entry.relativePath,
                     blobSHA256: sha,
-                    byteSize: Int64(liveData.count),
-                    modifiedAt: (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
-                    posixPermissions: (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+                    byteSize: Int64(fileInfo.data.count),
+                    modifiedAt: fileInfo.modifiedAt,
+                    posixPermissions: fileInfo.posixPermissions
                 ))
             } else {
                 undoCreated.append(SaveCreatedFileRecord(
@@ -1638,17 +1626,15 @@ public actor SaveVaultManager {
             guard let desc = heldDescriptors[created.rootID] else { continue }
             guard let currentHash = try desc.sha256OfFile(relativePath: created.relativePath) else { continue }
             if currentHash == created.restoredSHA256 {
-                let fileURL = try DurableFileIO.validatedFileURL(relativePath: created.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                let liveData = try Data(contentsOf: fileURL)
-                try storeBlobDurably(data: liveData, sha256: currentHash, inRoot: undoRecoveryDir)
-                let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+                let fileInfo = try desc.readRegularFileData(relativePath: created.relativePath)
+                try storeBlobDurably(data: fileInfo.data, sha256: currentHash, inRoot: undoRecoveryDir)
                 undoBackupPruned.append(SaveManifestFileEntry(
                     rootID: created.rootID,
                     relativePath: created.relativePath,
                     blobSHA256: currentHash,
-                    byteSize: Int64(liveData.count),
-                    modifiedAt: (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
-                    posixPermissions: (attrs[.posixPermissions] as? NSNumber)?.uint16Value
+                    byteSize: Int64(fileInfo.data.count),
+                    modifiedAt: fileInfo.modifiedAt,
+                    posixPermissions: fileInfo.posixPermissions
                 ))
                 eligibleDeletions.append(created)
             } else {
@@ -2397,7 +2383,8 @@ public actor SaveVaultManager {
             descriptors[root.rootID] = try HeldDirectoryDescriptor(
                 directoryPath: root.canonicalPath,
                 expectedVolumeUUID: root.volumeUUID,
-                expectedInode: expectedInode
+                expectedInode: expectedInode,
+                rejectSymlinks: true
             )
         }
 
