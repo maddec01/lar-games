@@ -503,10 +503,15 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         var prefix = ""
 
         do {
-            for comp in components {
+            for (idx, comp) in components.enumerated() {
+                let isFinalComponent = (idx == components.count - 1)
                 let parentPath = prefix.isEmpty ? "/" : prefix
                 prefix += "/\(comp)"
-                let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                var nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if nextFD < 0 && errno == EACCES && !isFinalComponent {
+                    // Allow traversing execute-only (`0111`) intermediate parent directories!
+                    nextFD = Darwin.openat(curFD, comp, O_SEARCH | O_DIRECTORY | O_NOFOLLOW)
+                }
                 if nextFD >= 0 {
                     Darwin.close(curFD)
                     curFD = nextFD
@@ -525,15 +530,23 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                     throw DurableIOError.openFailed(path: prefix, errno: ENOTDIR)
                 }
                 if openErr == ENOENT && createIfMissing {
-                    if Darwin.mkdirat(curFD, comp, mode) != 0 && errno != EEXIST {
+                    let mkdirRes = Darwin.mkdirat(curFD, comp, mode)
+                    if mkdirRes == 0 {
+                        // Only treat this root as newly created when OUR `mkdirat` created it;
+                        // if another process created it concurrently (`EEXIST`), keep `didCreate`
+                        // unchanged so `expectedInode` is still enforced!
+                        didCreate = true
+                        let parentDup = Darwin.dup(curFD)
+                        if parentDup >= 0 {
+                            createdParentsToSync.append((parentDup, parentPath))
+                        }
+                    } else if errno != EEXIST {
                         throw DurableIOError.mkdirFailed(path: prefix, errno: errno)
                     }
-                    didCreate = true
-                    let parentDup = Darwin.dup(curFD)
-                    if parentDup >= 0 {
-                        createdParentsToSync.append((parentDup, parentPath))
+                    var createdFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    if createdFD < 0 && errno == EACCES && !isFinalComponent {
+                        createdFD = Darwin.openat(curFD, comp, O_SEARCH | O_DIRECTORY | O_NOFOLLOW)
                     }
-                    let createdFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                     guard createdFD >= 0 else {
                         let code = errno
                         if code == ELOOP {
@@ -706,18 +719,30 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         var out: [String] = []
 
         func walk(dirFD: Int32, relPrefix: String) throws {
-            let dupFD = Darwin.dup(dirFD)
-            guard dupFD >= 0 else {
-                throw DurableIOError.openFailed(path: relPrefix.isEmpty ? canonicalPath : "\(canonicalPath)/\(relPrefix)", errno: errno)
+            let dirPath = relPrefix.isEmpty ? canonicalPath : "\(canonicalPath)/\(relPrefix)"
+            // Open an independent directory FD (`openat(dirFD, ".", ...)`) so repeated calls never
+            // share `self.fd`'s seek offset, and rewind explicitly before reading.
+            let streamFD = Darwin.openat(dirFD, ".", O_RDONLY | O_DIRECTORY)
+            guard streamFD >= 0 else {
+                throw DurableIOError.openFailed(path: dirPath, errno: errno)
             }
-            guard let dir = Darwin.fdopendir(dupFD) else {
+            guard let dir = Darwin.fdopendir(streamFD) else {
                 let code = errno
-                Darwin.close(dupFD)
-                throw DurableIOError.openFailed(path: relPrefix.isEmpty ? canonicalPath : "\(canonicalPath)/\(relPrefix)", errno: code)
+                Darwin.close(streamFD)
+                throw DurableIOError.openFailed(path: dirPath, errno: code)
             }
             defer { Darwin.closedir(dir) }
+            Darwin.rewinddir(dir)
 
-            while let entryPtr = Darwin.readdir(dir) {
+            while true {
+                errno = 0
+                guard let entryPtr = Darwin.readdir(dir) else {
+                    let readErr = errno
+                    if readErr != 0 {
+                        throw DurableIOError.openFailed(path: dirPath, errno: readErr)
+                    }
+                    break
+                }
                 let nameLen = Int(entryPtr.pointee.d_namlen)
                 let name = withUnsafeBytes(of: &entryPtr.pointee.d_name) { raw in
                     String(decoding: raw.prefix(nameLen), as: UTF8.self)
@@ -766,8 +791,27 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         return out.sorted()
     }
 
-    /// Reads a regular file strictly relative to `self.fd` via `openat(..., O_RDONLY | O_NOFOLLOW)`
-    /// (verifying volume identity, materialized local status, and `S_IFREG` via `fstat`).
+    /// Returns `(size, modifiedAt)` for a regular file strictly relative to `self.fd` via `fstatat(..., AT_SYMLINK_NOFOLLOW)`.
+    public func regularFileSizeAndMtime(relativePath: String) throws -> (size: Int64, modifiedAt: Double)? {
+        let components = try DurableFileIO.validatedRelativeComponents(relativePath)
+        let dirComponents = Array(components.dropLast())
+        let fileName = components.last!
+        guard let parentFD = try openParentDirectory(dirComponents, createIfMissing: false) else {
+            return nil
+        }
+        defer { if parentFD != fd { Darwin.close(parentFD) } }
+        var st = stat()
+        guard Darwin.fstatat(parentFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        let mtime = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        return (Int64(st.st_size), mtime)
+    }
+
+    /// Reads a regular file strictly relative to `self.fd` via `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`
+    /// (preventing FIFO open hangs before `fstat` verifies `S_IFREG`, verifying volume identity, and checking
+    /// sibling `.icloud` + materialized local status).
     public func readRegularFileData(relativePath: String) throws -> (data: Data, modifiedAt: Double, posixPermissions: UInt16) {
         try verifyVolumeUnchanged()
         let components = try DurableFileIO.validatedRelativeComponents(relativePath)
@@ -783,7 +827,7 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             throw DurableIOError.iCloudNotDownloaded(path: "\(canonicalPath)/\(relativePath)")
         }
 
-        let fileFD = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW)
+        let fileFD = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fileFD >= 0 else {
             if errno == ELOOP { throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)") }
             throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
@@ -800,6 +844,7 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: EINVAL)
         }
+        _ = Darwin.fcntl(fileFD, F_SETFL, 0)
 
         var pathBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
         if Darwin.fcntl(fileFD, F_GETPATH, &pathBuf) == 0 {
@@ -826,7 +871,7 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
         return (data, mtime, perms)
     }
 
-    /// Reads SHA-256 of an existing file strictly relative to `self.fd` via `openat(..., O_NOFOLLOW)`.
+    /// Reads SHA-256 of an existing regular file strictly relative to `self.fd` via `openat(..., O_NOFOLLOW | O_NONBLOCK)`.
     public func sha256OfFile(relativePath: String) throws -> String? {
         let components = try DurableFileIO.validatedRelativeComponents(relativePath)
         let dirComponents = Array(components.dropLast())
@@ -835,13 +880,24 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
             return nil
         }
         defer { if parentFD != fd { Darwin.close(parentFD) } }
-        let fileFD = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW)
+        let fileFD = Darwin.openat(parentFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fileFD >= 0 else {
             if errno == ENOENT { return nil }
             if errno == ELOOP { throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)") }
             throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
         }
         defer { Darwin.close(fileFD) }
+        var st = stat()
+        guard Darwin.fstat(fileFD, &st) == 0 else {
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: errno)
+        }
+        if (st.st_mode & S_IFMT) == S_IFLNK {
+            throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(relativePath)")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw DurableIOError.openFailed(path: "\(canonicalPath)/\(relativePath)", errno: EINVAL)
+        }
+        _ = Darwin.fcntl(fileFD, F_SETFL, 0)
         var hasher = SHA256()
         var buf = [UInt8](repeating: 0, count: 65_536)
         while true {
@@ -942,12 +998,13 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
     /// Recursively sweeps any leftover `.lar-restore-tmp-*` files strictly inside `self.fd` using `openat`/`unlinkat`.
     public func sweepTempFilesRecursively() {
         func sweep(dirFD: Int32) {
-            let dupFD = Darwin.dup(dirFD)
-            guard dupFD >= 0, let dir = Darwin.fdopendir(dupFD) else {
-                if dupFD >= 0 { Darwin.close(dupFD) }
+            let streamFD = Darwin.openat(dirFD, ".", O_RDONLY | O_DIRECTORY)
+            guard streamFD >= 0, let dir = Darwin.fdopendir(streamFD) else {
+                if streamFD >= 0 { Darwin.close(streamFD) }
                 return
             }
             defer { Darwin.closedir(dir) }
+            Darwin.rewinddir(dir)
             var modified = false
             while let entryPtr = Darwin.readdir(dir) {
                 let nameLen = Int(entryPtr.pointee.d_namlen)
@@ -989,6 +1046,16 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 if curFD != fd { Darwin.close(curFD) }
                 throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)")
             }
+            if code == ENOTDIR {
+                var st = stat()
+                let isLink = Darwin.fstatat(curFD, comp, &st, AT_SYMLINK_NOFOLLOW) == 0
+                    && (st.st_mode & S_IFMT) == S_IFLNK
+                if curFD != fd { Darwin.close(curFD) }
+                if isLink {
+                    throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)")
+                }
+                throw DurableIOError.openFailed(path: "\(canonicalPath)/\(comp)", errno: ENOTDIR)
+            }
             if code == ENOENT && !createIfMissing {
                 if curFD != fd { Darwin.close(curFD) }
                 return nil
@@ -1014,6 +1081,14 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                 if openErr == ELOOP {
                     throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)")
                 }
+                if openErr == ENOTDIR {
+                    var st = stat()
+                    if Darwin.fstatat(curFD, comp, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                       (st.st_mode & S_IFMT) == S_IFLNK {
+                        throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)")
+                    }
+                    throw DurableIOError.openFailed(path: "\(canonicalPath)/\(comp)", errno: ENOTDIR)
+                }
                 if openErr == ENOENT {
                     if Darwin.mkdirat(curFD, comp, 0o755) != 0 && errno != EEXIST {
                         throw DurableIOError.mkdirFailed(path: "\(canonicalPath)/\(comp)", errno: errno)
@@ -1025,6 +1100,13 @@ public final class HeldDirectoryDescriptor: @unchecked Sendable {
                     guard createdFD >= 0 else {
                         let code = errno
                         if code == ELOOP { throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)") }
+                        if code == ENOTDIR {
+                            var st = stat()
+                            if Darwin.fstatat(curFD, comp, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                               (st.st_mode & S_IFMT) == S_IFLNK {
+                                throw DurableIOError.symlinkRejected(path: "\(canonicalPath)/\(comp)")
+                            }
+                        }
                         throw DurableIOError.openFailed(path: "\(canonicalPath)/\(comp)", errno: code)
                     }
                     if curFD != fd { Darwin.close(curFD) }

@@ -1330,11 +1330,13 @@ struct AchievementsAndSaveVaultTests {
         #expect(await monitor.isSaveContainerLocked(lockSym.path) == false)
 
         // Component-by-component `openat(..., O_NOFOLLOW)` in `HeldDirectoryDescriptor`:
-        // even when a missing leaf is requested with `createIfMissing: true`, a symlinked PARENT
-        // component MUST be rejected with `.symlinkRejected` without creating anything inside the target!
-        let noFollowParentTarget = root.appendingPathComponent("NoFollowParentTarget", isDirectory: true)
+        // resolve `root` first so the test specifically hits `NoFollowParentLink` (not `/var`),
+        // verifying that a symlinked PARENT component with `createIfMissing: true` throws
+        // `.symlinkRejected` on `NoFollowParentLink` without creating anything inside the target!
+        let resolvedRoot = DurableFileIO.resolveSymlinkComponentsOnly(root.path)
+        let noFollowParentTarget = URL(fileURLWithPath: resolvedRoot).appendingPathComponent("NoFollowParentTarget", isDirectory: true)
         try FileManager.default.createDirectory(at: noFollowParentTarget, withIntermediateDirectories: true)
-        let noFollowParentLink = root.appendingPathComponent("NoFollowParentLink")
+        let noFollowParentLink = URL(fileURLWithPath: resolvedRoot).appendingPathComponent("NoFollowParentLink")
         try FileManager.default.createSymbolicLink(atPath: noFollowParentLink.path, withDestinationPath: noFollowParentTarget.path)
         let childUnderSymParent = noFollowParentLink.appendingPathComponent("NewMissingLeaf").path
         do {
@@ -1344,10 +1346,38 @@ struct AchievementsAndSaveVaultTests {
                 createIfMissing: true
             )
             Issue.record("Expected symlinkRejected when parent component is a symlink with createIfMissing: true")
-        } catch DurableIOError.symlinkRejected {
-            // Expected
+        } catch DurableIOError.symlinkRejected(let rejectedPath) {
+            #expect(rejectedPath.hasSuffix("/NoFollowParentLink"))
         }
         #expect(!FileManager.default.fileExists(atPath: noFollowParentTarget.appendingPathComponent("NewMissingLeaf").path))
+
+        // Repeated `enumerateSafeFiles` on the same `HeldDirectoryDescriptor` returns identical results
+        // every time, AND opening a FIFO via `readRegularFileData`/`sha256OfFile` rejects immediately
+        // without blocking (thanks to `O_NONBLOCK` before `fstat` `S_IFREG` verification)!
+        let repeatEnumDir = URL(fileURLWithPath: resolvedRoot).appendingPathComponent("RepeatEnumAndFIFO", isDirectory: true)
+        try FileManager.default.createDirectory(at: repeatEnumDir, withIntermediateDirectories: true)
+        try Data("file-1".utf8).write(to: repeatEnumDir.appendingPathComponent("one.sav"))
+        try Data("file-2".utf8).write(to: repeatEnumDir.appendingPathComponent("two.sav"))
+        let fifoPath = repeatEnumDir.appendingPathComponent("trap.fifo").path
+        #expect(Darwin.mkfifo(fifoPath, 0o600) == 0)
+        let repeatDesc = try HeldDirectoryDescriptor(directoryPath: repeatEnumDir.path, rejectSymlinks: true)
+        defer { repeatDesc.close() }
+        let firstPass = try repeatDesc.enumerateSafeFiles(globPatterns: []) { _, _, _ in true }
+        let secondPass = try repeatDesc.enumerateSafeFiles(globPatterns: []) { _, _, _ in true }
+        #expect(firstPass == ["one.sav", "two.sav"])
+        #expect(secondPass == ["one.sav", "two.sav"])
+        do {
+            _ = try repeatDesc.readRegularFileData(relativePath: "trap.fifo")
+            Issue.record("Expected openFailed(EINVAL) reading FIFO via readRegularFileData")
+        } catch DurableIOError.openFailed(_, errno: let code) {
+            #expect(code == EINVAL)
+        }
+        do {
+            _ = try repeatDesc.sha256OfFile(relativePath: "trap.fifo")
+            Issue.record("Expected openFailed(EINVAL) hashing FIFO via sha256OfFile")
+        } catch DurableIOError.openFailed(_, errno: let code) {
+            #expect(code == EINVAL)
+        }
 
         // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
         // with `.unapprovedSaveRoot` for createSnapshot, Restore, AND Undo before touching B!

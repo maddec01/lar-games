@@ -2435,17 +2435,17 @@ public actor SaveVaultManager {
     private func waitForWriteSettle(specs: [SavePathSpec], settleMilliseconds: UInt64) async throws {
         func fingerprint() -> [String: (Int64, Double)] {
             var map: [String: (Int64, Double)] = [:]
-            let fm = FileManager.default
-            for spec in specs where DurableFileIO.isTargetVolumeMounted(forPath: spec.path) {
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: spec.path, isDirectory: &isDir), isDir.boolValue else { continue }
-                let canonical = URL(fileURLWithPath: spec.path).resolvingSymlinksInPath().standardizedFileURL.path
-                if let files = try? enumerateSafeFiles(inCanonicalRoot: canonical, globPatterns: spec.globPatterns) {
-                    for f in files {
-                        if let attrs = try? fm.attributesOfItem(atPath: f.url.path) {
-                            let sz = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                            let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                            map[f.url.path] = (sz, mt)
+            for spec in specs where Self.isRootTargetMounted(path: spec.path, availabilityCheckPaths: spec.availabilityCheckPaths) {
+                let resolvedTarget = DurableFileIO.resolveSymlinkComponentsOnly(spec.path)
+                if let expected = spec.expectedResolvedPath, resolvedTarget != expected { continue }
+                guard let desc = try? HeldDirectoryDescriptor(directoryPath: resolvedTarget, rejectSymlinks: true) else {
+                    continue
+                }
+                defer { desc.close() }
+                if let files = try? desc.enumerateSafeFiles(globPatterns: spec.globPatterns, globMatcher: Self.matchesGlob) {
+                    for relPath in files {
+                        if let meta = try? desc.regularFileSizeAndMtime(relativePath: relPath) {
+                            map["\(spec.rootID):\(relPath)"] = (meta.size, meta.modifiedAt)
                         }
                     }
                 }
@@ -2462,54 +2462,6 @@ public actor SaveVaultManager {
             }
             prev = next
         }
-    }
-
-    private func enumerateSafeFiles(
-        inCanonicalRoot canonicalRoot: String,
-        globPatterns: [String]
-    ) throws -> [(relativePath: String, url: URL)] {
-        let fm = FileManager.default
-        let caseInsensitive = !DurableFileIO.isVolumeCaseSensitive(forPath: canonicalRoot)
-        var out: [(String, URL)] = []
-
-        func walk(dirPath: String, relPrefix: String) throws {
-            let names = try fm.contentsOfDirectory(atPath: dirPath)
-            for name in names {
-                if name == ".DS_Store" || name.hasPrefix(".lar-restore-tmp-") || name.hasPrefix(".lar-tmp-") {
-                    continue
-                }
-                let childPath = dirPath.hasSuffix("/") ? "\(dirPath)\(name)" : "\(dirPath)/\(name)"
-
-                // Detect evicted iCloud placeholder `.<logicalName>.icloud` BEFORE glob filtering!
-                if name.hasPrefix(".") && name.hasSuffix(".icloud") && name.count > 8 {
-                    let logicalName = String(name.dropFirst(1).dropLast(7))
-                    let logicalRel = relPrefix.isEmpty ? logicalName : "\(relPrefix)/\(logicalName)"
-                    if globPatterns.isEmpty || globPatterns.contains(where: { Self.matchesGlob(logicalRel, pattern: $0, caseInsensitive: caseInsensitive) }) {
-                        throw DurableIOError.iCloudNotDownloaded(path: childPath)
-                    }
-                    continue
-                }
-
-                let relPath = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
-                var st = stat()
-                guard Darwin.lstat(childPath, &st) == 0 else { continue }
-                let fileType = st.st_mode & S_IFMT
-                if fileType == S_IFLNK {
-                    continue
-                }
-                if fileType == S_IFDIR {
-                    try walk(dirPath: childPath, relPrefix: relPath)
-                } else if fileType == S_IFREG {
-                    if !globPatterns.isEmpty, !globPatterns.contains(where: { Self.matchesGlob(relPath, pattern: $0, caseInsensitive: caseInsensitive) }) {
-                        continue
-                    }
-                    out.append((relPath, URL(fileURLWithPath: childPath)))
-                }
-            }
-        }
-
-        try walk(dirPath: canonicalRoot, relPrefix: "")
-        return out.sorted { $0.0 < $1.0 }
     }
 
     private static func matchesGlob(_ value: String, pattern: String, caseInsensitive: Bool = false) -> Bool {
