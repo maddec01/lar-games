@@ -1,10 +1,14 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 const {
     nightlyDate,
     parseInfoPlistVersion,
     parseRemoteTags,
     hasCompleteReleaseAssets,
+    loadReleasesMap,
     planRelease,
     outputLines,
 } = require('./release-plan.cjs');
@@ -12,7 +16,12 @@ const {
 const HEAD = 'a'.repeat(40);
 const COMPLETE_RELEASE = {
     draft: false,
-    assets: ['lar-games-0.1.0-arm64.dmg', 'lar-games-0.1.0-arm64.zip', 'appcast.xml', 'SHA256SUMS'],
+    assets: [
+        { name: 'lar-games-0.1.0-arm64.dmg', state: 'uploaded', size: 1800000 },
+        { name: 'lar-games-0.1.0-arm64.zip', state: 'uploaded', size: 1400000 },
+        { name: 'appcast.xml', state: 'uploaded', size: 1200 },
+        { name: 'SHA256SUMS', state: 'uploaded', size: 220 },
+    ],
 };
 
 function ciRun(overrides = {}) {
@@ -110,7 +119,7 @@ test('skips a head that already has a complete synced Nightly', () => {
     assert.match(plan.reason, /already has Nightly v0\.1\.0-nightly\.20261023\.56/);
 });
 
-test('refreshes nightly-feed when a Nightly release is complete but the rolling feed was stranded', () => {
+test('refreshes nightly-feed when the latest Nightly is complete but the rolling feed was stranded', () => {
     const plan = nightly(
         ciRun(),
         [{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }],
@@ -125,6 +134,70 @@ test('refreshes nightly-feed when a Nightly release is complete but the rolling 
     assert.equal(plan.refreshFeed, true);
     assert.equal(plan.tag, 'v0.1.0-nightly.20261023.56');
     assert.equal(plan.sha, HEAD);
+});
+
+test('retrying an older Nightly never rolls back nightly-feed', () => {
+    const newerSha = 'b'.repeat(40);
+    const plan = nightly(
+        ciRun(),
+        [
+            { name: 'v0.1.0-nightly.20261023.56', sha: HEAD },
+            { name: 'v0.1.0-nightly.20261024.58', sha: newerSha },
+        ],
+        undefined,
+        {
+            releasesByTag: {
+                'v0.1.0-nightly.20261023.56': COMPLETE_RELEASE,
+                'v0.1.0-nightly.20261024.58': COMPLETE_RELEASE,
+            },
+            nightlyFeedSynced: false,
+        },
+    );
+
+    assert.equal(plan.publish, false);
+    assert.equal(plan.refreshFeed, false);
+});
+
+test('rejects starter or zero-byte assets as incomplete releases', () => {
+    const starterZip = {
+        draft: false,
+        assets: [
+            { name: 'lar-games-0.1.0-arm64.dmg', state: 'uploaded', size: 1800000 },
+            { name: 'lar-games-0.1.0-arm64.zip', state: 'starter', size: 0 },
+            { name: 'appcast.xml', state: 'uploaded', size: 1200 },
+            { name: 'SHA256SUMS', state: 'uploaded', size: 220 },
+        ],
+    };
+    const zeroByteDmg = {
+        draft: false,
+        assets: [
+            { name: 'lar-games-0.1.0-arm64.dmg', state: 'uploaded', size: 0 },
+            { name: 'lar-games-0.1.0-arm64.zip', state: 'uploaded', size: 1400000 },
+            { name: 'appcast.xml', state: 'uploaded', size: 1200 },
+            { name: 'SHA256SUMS', state: 'uploaded', size: 220 },
+        ],
+    };
+    assert.equal(hasCompleteReleaseAssets(starterZip), false);
+    assert.equal(hasCompleteReleaseAssets(zeroByteDmg), false);
+    assert.throws(
+        () =>
+            stable([{ name: 'v0.1.0-nightly.20261023.56', sha: HEAD }], undefined, {
+                releasesByTag: { 'v0.1.0-nightly.20261023.56': starterZip },
+            }),
+        /does not have a complete GitHub Release/,
+    );
+});
+
+test('loads releases map cleanly from RELEASES_JSON_PATH file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'release-plan-'));
+    try {
+        const file = path.join(dir, 'releases.json');
+        fs.writeFileSync(file, JSON.stringify({ 'v0.1.0-nightly.20261023.56': COMPLETE_RELEASE }, null, 2));
+        const loaded = loadReleasesMap({ RELEASES_JSON_PATH: file }, fs);
+        assert.deepEqual(loaded, { 'v0.1.0-nightly.20261023.56': COMPLETE_RELEASE });
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test('fails a Nightly retry when an existing tag has incomplete release assets', () => {

@@ -5,7 +5,7 @@ set -euo pipefail
 WIZARD="$(cd "$(dirname "$0")" && pwd)/release-secrets.sh"
 REPO_PATH=repos/maddec01/lar-games/environments/release
 TMP_DIRS=()
-trap 'rm -rf "${TMP_DIRS[@]}"' EXIT
+trap '((${#TMP_DIRS[@]})) && rm -rf "${TMP_DIRS[@]}"' EXIT
 
 failures=0
 pass() { printf 'ok   %s\n' "$1"; }

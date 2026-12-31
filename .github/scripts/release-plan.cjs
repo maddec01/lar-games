@@ -38,9 +38,19 @@ function parseRemoteTags(text) {
     return [...tags].map(([name, sha]) => ({ name, sha }));
 }
 
+function isUploadedAsset(asset) {
+    if (typeof asset === 'string') return asset.length > 0;
+    if (!asset || typeof asset.name !== 'string' || asset.name.length === 0) return false;
+    if (asset.state !== undefined && asset.state !== 'uploaded') return false;
+    if (asset.size !== undefined && Number(asset.size) <= 0) return false;
+    return true;
+}
+
 function hasCompleteReleaseAssets(release) {
     if (!release || release.draft) return false;
-    const names = (release.assets || []).map((a) => (typeof a === 'string' ? a : a.name));
+    const names = (release.assets || [])
+        .filter(isUploadedAsset)
+        .map((a) => (typeof a === 'string' ? a : a.name));
     return (
         names.some((n) => n.endsWith('.dmg')) &&
         names.some((n) => n.endsWith('.zip')) &&
@@ -81,11 +91,12 @@ function releaseVersion(sha, { isOnMain, versionAt }) {
 }
 
 // ciRun is CI's latest run for headSha on a push to main, or null when there is none.
-// releasesByTag (optional): Map/object of tag -> { draft, assets: string[] }
+// releasesByTag (optional): Map/object of tag -> { draft, assets: (string | { name, state, size })[] }
 // nightlyFeedSynced (optional): boolean indicating whether nightly-feed already matches existing Nightly's appcast.
 function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, versionAt, releasesByTag, nightlyFeedSynced }) {
     const short = sha.slice(0, 12);
-    const existing = tags.find((tag) => tag.sha === sha && NIGHTLY_TAG.test(tag.name));
+    const nightlies = sortedNightlies(tags);
+    const existing = nightlies.find((tag) => tag.sha === sha);
 
     if (existing) {
         if (releasesByTag) {
@@ -95,13 +106,14 @@ function planNightly({ headSha: sha, ciRun, runNumber, date, tags, isOnMain, ver
                     `Nightly tag ${existing.name} on ${short} exists but its GitHub Release assets are incomplete; delete or repair ${existing.name} before retrying.`,
                 );
             }
-            if (nightlyFeedSynced === false) {
+            const isNewestNightly = nightlies[0]?.name === existing.name;
+            if (nightlyFeedSynced === false && isNewestNightly) {
                 return {
                     publish: false,
                     refreshFeed: true,
                     tag: existing.name,
                     sha,
-                    reason: `commit ${short} already has complete Nightly ${existing.name}, refreshing nightly-feed`,
+                    reason: `commit ${short} already has latest Nightly ${existing.name}, refreshing nightly-feed`,
                 };
             }
         }
@@ -201,11 +213,23 @@ function outputLines(plan) {
     return entries.map(([key, value]) => `${key}=${value}\n`).join('');
 }
 
+function loadReleasesMap(env, fs) {
+    if (env.RELEASES_JSON_PATH) {
+        return JSON.parse(fs.readFileSync(env.RELEASES_JSON_PATH, 'utf8'));
+    }
+    if (env.RELEASES_JSON) {
+        return JSON.parse(env.RELEASES_JSON);
+    }
+    return undefined;
+}
+
 module.exports = {
     nightlyDate,
     parseInfoPlistVersion,
     parseRemoteTags,
     hasCompleteReleaseAssets,
+    sortedNightlies,
+    loadReleasesMap,
     planRelease,
     outputLines,
 };
@@ -217,7 +241,7 @@ if (require.main === module) {
     let plan;
 
     try {
-        const releasesByTag = env.RELEASES_JSON ? JSON.parse(env.RELEASES_JSON) : undefined;
+        const releasesByTag = loadReleasesMap(env, fs);
         const nightlyFeedSynced =
             env.NIGHTLY_FEED_SYNCED === undefined || env.NIGHTLY_FEED_SYNCED === ''
                 ? undefined

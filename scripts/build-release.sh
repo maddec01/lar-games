@@ -127,9 +127,15 @@ BUILT_APP="$DERIVED_DATA/Build/Products/Release/${APP_NAME}.app"
 STAGE_APP="$WORK_DIR/${APP_NAME}.app"
 cp -R "$BUILT_APP" "$STAGE_APP"
 
-echo "==> Embedding third-party notices (including Sparkle license)..."
+echo "==> Embedding third-party notices (including verbatim Sparkle LICENSE)..."
 mkdir -p "$STAGE_APP/Contents/Resources"
 cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE_APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
+SPARKLE_LICENSE="$DERIVED_DATA/SourcePackages/artifacts/sparkle/Sparkle/LICENSE"
+if [[ ! -f "$SPARKLE_LICENSE" ]]; then
+  echo "build-release: expected Sparkle LICENSE at $SPARKLE_LICENSE" >&2
+  exit 1
+fi
+cp "$SPARKLE_LICENSE" "$STAGE_APP/Contents/Resources/Sparkle-LICENSE.txt"
 
 echo "==> Updating bundle version metadata..."
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGE_APP/Contents/Info.plist"
@@ -180,7 +186,7 @@ if [[ "$UNSIGNED" -eq 0 ]]; then
     codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$IDENTITY" "$@"
   }
 
-  # Sign Sparkle nested components inside-out, preserving XPC sandbox entitlements.
+  # Sign Sparkle nested components inside-out, preserving any upstream XPC entitlements.
   SPARKLE_FW="$STAGE_APP/Contents/Frameworks/Sparkle.framework"
   if [[ -d "$SPARKLE_FW/Versions/B/XPCServices" ]]; then
     for xpc in "$SPARKLE_FW"/Versions/B/XPCServices/*.xpc; do

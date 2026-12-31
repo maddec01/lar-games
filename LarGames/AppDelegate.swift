@@ -16,7 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// a single source of truth without desyncing across restarts.
     var automaticallyChecksForUpdates: Bool {
         get {
-            updaterController?.updater.automaticallyChecksForUpdates ?? false
+            guard hasConfiguredUpdaterKey else { return false }
+            return updaterController?.updater.automaticallyChecksForUpdates ?? false
         }
         set {
             guard hasConfiguredUpdaterKey else { return }
