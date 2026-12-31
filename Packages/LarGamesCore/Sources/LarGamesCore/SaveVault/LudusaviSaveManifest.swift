@@ -102,7 +102,20 @@ public struct LudusaviManifestStore: Sendable {
             prefixPath = nil
         }
 
-        let userRoot = prefixPath.map { "\($0)/drive_c/users/steamuser" } ?? homeDirectory.path
+        let userRoot: String
+        if let prefixPath {
+            let steamUserDir = "\(prefixPath)/drive_c/users/steamuser"
+            let macUserDir = "\(prefixPath)/drive_c/users/\(NSUserName())"
+            if FileManager.default.fileExists(atPath: steamUserDir) {
+                userRoot = steamUserDir
+            } else if FileManager.default.fileExists(atPath: macUserDir) {
+                userRoot = macUserDir
+            } else {
+                userRoot = steamUserDir
+            }
+        } else {
+            userRoot = homeDirectory.path
+        }
         let appData = prefixPath != nil
             ? "\(userRoot)/AppData/Roaming"
             : homeDirectory.appendingPathComponent("Library/Application Support").path
@@ -120,7 +133,7 @@ public struct LudusaviManifestStore: Sendable {
                 .replacingOccurrences(of: "<winAppData>", with: appData)
                 .replacingOccurrences(of: "<winLocalAppData>", with: localAppData)
                 .replacingOccurrences(of: "<winDocuments>", with: documents)
-                .replacingOccurrences(of: "<home>", with: homeDirectory.path)
+                .replacingOccurrences(of: "<home>", with: userRoot)
                 .replacingOccurrences(of: "<game>", with: installation.installPath)
                 .replacingOccurrences(of: "<xdgConfig>", with: xdgConfig)
             expanded = URL(fileURLWithPath: expanded).standardizedFileURL.path
@@ -254,9 +267,23 @@ public struct SavePathResolver: Sendable {
         var unsupportedRegistry: [String] = []
         var usesSteamCloud = false
 
+        func pathsOverlap(_ a: String, _ b: String) -> Bool {
+            if a == b { return true }
+            let ap = a.hasSuffix("/") ? a : a + "/"
+            let bp = b.hasSuffix("/") ? b : b + "/"
+            return a.hasPrefix(bp) || b.hasPrefix(ap)
+        }
+
         func appendUnique(_ spec: SavePathSpec) {
             let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
             guard !norm.isEmpty, !seenPaths.contains(norm) else { return }
+            // Prevent overlapping nested `.gameScoped` roots (e.g. broad `drive_c/users` + specific Ludusavi subdir)
+            // so the same physical file is NEVER snapshotted/restored/pruned twice under competing roots!
+            if spec.isolation == .gameScoped {
+                if specs.contains(where: { $0.isolation == .gameScoped && pathsOverlap($0.path, norm) }) {
+                    return
+                }
+            }
             seenPaths.insert(norm)
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
@@ -268,18 +295,7 @@ public struct SavePathResolver: Sendable {
         }
 
         if let installation {
-            if let runner = runnerRegistry.resolveRunner(
-                for: game,
-                installation: installation,
-                override: override,
-                profile: profile
-            ),
-            let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
-                for s in runnerSpecs {
-                    appendUnique(s)
-                }
-            }
-
+            // Prefer specific Ludusavi paths BEFORE broad catch-all Wine prefix `drive_c/users` root!
             let ludusavi = manifestStore.expandPaths(
                 for: game,
                 installation: installation,
@@ -291,6 +307,18 @@ public struct SavePathResolver: Sendable {
             }
             unsupportedRegistry = ludusavi.unsupportedRegistryPaths
             usesSteamCloud = ludusavi.usesSteamCloud
+
+            if let runner = runnerRegistry.resolveRunner(
+                for: game,
+                installation: installation,
+                override: override,
+                profile: profile
+            ),
+            let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
+                for s in runnerSpecs {
+                    appendUnique(s)
+                }
+            }
         } else {
             // Even without a local installation, include any explicit custom save paths & registry notices.
             for (idx, custom) in (override?.customSavePaths ?? []).enumerated()

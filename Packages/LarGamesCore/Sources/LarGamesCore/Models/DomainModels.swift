@@ -600,6 +600,7 @@ public struct AchievementRecord: Codable, Sendable, Equatable, Identifiable {
     public init(
         id: String = UUID().uuidString.lowercased(),
         syncID: String? = nil,
+        gameSyncID: String? = nil,
         gameID: String,
         provider: AchievementProvider,
         accountID: String,
@@ -616,7 +617,8 @@ public struct AchievementRecord: Codable, Sendable, Equatable, Identifiable {
         deviceID: String = "local"
     ) {
         self.id = id
-        self.syncID = syncID ?? SyncIDGenerator.uuidV5(for: "ach:\(gameID):\(provider.rawValue):\(accountID):\(externalID)")
+        let stableGameKey = gameSyncID ?? gameID
+        self.syncID = syncID ?? SyncIDGenerator.uuidV5(for: "ach:\(stableGameKey):\(provider.rawValue):\(accountID):\(externalID)")
         self.gameID = gameID
         self.provider = provider
         self.accountID = accountID
@@ -672,6 +674,20 @@ public struct AchievementSummary: Sendable, Equatable {
     }
 }
 
+public struct AchievementKPIs: Sendable, Equatable {
+    public let totalTracked: Int
+    public let unlockedCount: Int
+    public let hardcoreCount: Int
+    public let earnedPoints: Int
+
+    public init(totalTracked: Int = 0, unlockedCount: Int = 0, hardcoreCount: Int = 0, earnedPoints: Int = 0) {
+        self.totalTracked = totalTracked
+        self.unlockedCount = unlockedCount
+        self.hardcoreCount = hardcoreCount
+        self.earnedPoints = earnedPoints
+    }
+}
+
 public struct UnifiedAchievementFeedItem: Sendable, Equatable, Identifiable {
     public var id: String { achievement.id }
     public let achievement: AchievementRecord
@@ -716,6 +732,9 @@ public struct SaveManifestFileEntry: Codable, Sendable, Equatable {
     public let byteSize: Int64
     public let modifiedAt: Double
     public let posixPermissions: UInt16?
+    /// When stored inside `SaveUndoWriteSet.overwrittenPaths`, records the SHA-256 that the restore
+    /// wrote to disk so Undo can detect if the user modified the file after restoring.
+    public let restoredSHA256: String?
 
     public init(
         rootID: String,
@@ -723,7 +742,8 @@ public struct SaveManifestFileEntry: Codable, Sendable, Equatable {
         blobSHA256: String,
         byteSize: Int64,
         modifiedAt: Double,
-        posixPermissions: UInt16? = nil
+        posixPermissions: UInt16? = nil,
+        restoredSHA256: String? = nil
     ) {
         self.rootID = rootID
         self.relativePath = relativePath
@@ -731,6 +751,7 @@ public struct SaveManifestFileEntry: Codable, Sendable, Equatable {
         self.byteSize = byteSize
         self.modifiedAt = modifiedAt
         self.posixPermissions = posixPermissions
+        self.restoredSHA256 = restoredSHA256
     }
 }
 
@@ -777,12 +798,20 @@ public struct SaveCreatedFileRecord: Codable, Sendable, Equatable {
 public struct SaveUndoRootInfo: Codable, Sendable, Equatable {
     public let rootID: String
     public let canonicalPath: String
+    public let volumeUUID: String?
     public let isolation: SaveIsolationMode
     public let hadPreExistingFiles: Bool
 
-    public init(rootID: String, canonicalPath: String, isolation: SaveIsolationMode, hadPreExistingFiles: Bool) {
+    public init(
+        rootID: String,
+        canonicalPath: String,
+        volumeUUID: String? = nil,
+        isolation: SaveIsolationMode,
+        hadPreExistingFiles: Bool
+    ) {
         self.rootID = rootID
         self.canonicalPath = canonicalPath
+        self.volumeUUID = volumeUUID
         self.isolation = isolation
         self.hadPreExistingFiles = hadPreExistingFiles
     }
@@ -826,6 +855,8 @@ public struct SaveSnapshotManifest: Codable, Sendable, Equatable {
     public let unsupportedRegistryPaths: [String]
     public let usesSteamCloud: Bool
     public let undoWriteSet: SaveUndoWriteSet?
+    /// For `.undo` snapshots: records the `sourceRestoreID` that was durably consumed by this Undo.
+    public let undidRestoreID: String?
 
     public init(
         schemaVersion: Int = 1,
@@ -836,7 +867,8 @@ public struct SaveSnapshotManifest: Codable, Sendable, Equatable {
         files: [SaveManifestFileEntry],
         unsupportedRegistryPaths: [String] = [],
         usesSteamCloud: Bool = false,
-        undoWriteSet: SaveUndoWriteSet? = nil
+        undoWriteSet: SaveUndoWriteSet? = nil,
+        undidRestoreID: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.gameID = gameID
@@ -847,6 +879,7 @@ public struct SaveSnapshotManifest: Codable, Sendable, Equatable {
         self.unsupportedRegistryPaths = unsupportedRegistryPaths
         self.usesSteamCloud = usesSteamCloud
         self.undoWriteSet = undoWriteSet
+        self.undidRestoreID = undidRestoreID
     }
 }
 

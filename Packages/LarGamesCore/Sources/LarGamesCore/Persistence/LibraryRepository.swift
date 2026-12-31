@@ -1966,17 +1966,47 @@ public actor LibraryRepository {
         return rows.compactMap(Self.parseAchievement)
     }
 
-    public func fetchUnifiedAchievementFeed(limit: Int = 500) async throws -> [UnifiedAchievementFeedItem] {
+    private static func buildAccountScopeClause(
+        alias: String,
+        steamAccountID: String?,
+        raAccountID: String?
+    ) -> (clause: String, params: [SQLiteValue]) {
+        let trimmedSteam = steamAccountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRA = raAccountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasSteam = (trimmedSteam?.isEmpty == false)
+        let hasRA = (trimmedRA?.isEmpty == false)
+        guard hasSteam || hasRA else {
+            return ("", [])
+        }
+        var parts: [String] = []
+        var params: [SQLiteValue] = []
+        if let s = trimmedSteam, !s.isEmpty {
+            parts.append("(\(alias)provider = 'steam' AND \(alias)account_id = ?)")
+            params.append(.text(s))
+        }
+        if let r = trimmedRA, !r.isEmpty {
+            parts.append("(\(alias)provider = 'retroachievements' AND \(alias)account_id = ?)")
+            params.append(.text(r))
+        }
+        return (" AND (" + parts.joined(separator: " OR ") + ")", params)
+    }
+
+    public func fetchUnifiedAchievementFeed(
+        limit: Int = 500,
+        steamAccountID: String? = nil,
+        raAccountID: String? = nil
+    ) async throws -> [UnifiedAchievementFeedItem] {
+        let scope = Self.buildAccountScopeClause(alias: "a.", steamAccountID: steamAccountID, raAccountID: raAccountID)
         let rows = try await database.query(
             """
             SELECT a.*, g.title AS game_title, g.platform_system AS game_platform
             FROM achievements a
             JOIN games g ON g.id = a.game_id
-            WHERE a.deleted_at IS NULL AND g.deleted_at IS NULL
-            ORDER BY COALESCE(a.hardcore_unlocked_at, a.unlocked_at, 0) DESC, g.title ASC, a.title ASC
+            WHERE a.deleted_at IS NULL AND g.deleted_at IS NULL\(scope.clause)
+            ORDER BY MAX(COALESCE(a.hardcore_unlocked_at, 0), COALESCE(a.unlocked_at, 0)) DESC, g.title ASC, a.title ASC
             LIMIT ?;
             """,
-            parameters: [.integer(Int64(max(1, limit)))]
+            parameters: scope.params + [.integer(Int64(max(1, limit)))]
         )
         return rows.compactMap { row in
             guard let ach = Self.parseAchievement(row),
@@ -1988,7 +2018,37 @@ public actor LibraryRepository {
         }
     }
 
-    public func fetchAchievementSummariesByGameID() async throws -> [String: AchievementSummary] {
+    public func fetchAchievementKPIs(
+        steamAccountID: String? = nil,
+        raAccountID: String? = nil
+    ) async throws -> AchievementKPIs {
+        let scope = Self.buildAccountScopeClause(alias: "a.", steamAccountID: steamAccountID, raAccountID: raAccountID)
+        let rows = try await database.query(
+            """
+            SELECT COUNT(*) AS total_count,
+                   SUM(CASE WHEN a.unlocked_at IS NOT NULL OR a.hardcore_unlocked_at IS NOT NULL THEN 1 ELSE 0 END) AS unlocked_count,
+                   SUM(CASE WHEN a.hardcore_unlocked_at IS NOT NULL THEN 1 ELSE 0 END) AS hardcore_count,
+                   SUM(CASE WHEN a.unlocked_at IS NOT NULL OR a.hardcore_unlocked_at IS NOT NULL THEN a.points ELSE 0 END) AS earned_points
+            FROM achievements a
+            JOIN games g ON g.id = a.game_id
+            WHERE a.deleted_at IS NULL AND g.deleted_at IS NULL\(scope.clause);
+            """,
+            parameters: scope.params
+        )
+        guard let row = rows.first else { return AchievementKPIs() }
+        return AchievementKPIs(
+            totalTracked: row.int("total_count") ?? 0,
+            unlockedCount: row.int("unlocked_count") ?? 0,
+            hardcoreCount: row.int("hardcore_count") ?? 0,
+            earnedPoints: row.int("earned_points") ?? 0
+        )
+    }
+
+    public func fetchAchievementSummariesByGameID(
+        steamAccountID: String? = nil,
+        raAccountID: String? = nil
+    ) async throws -> [String: AchievementSummary] {
+        let scope = Self.buildAccountScopeClause(alias: "", steamAccountID: steamAccountID, raAccountID: raAccountID)
         let rows = try await database.query(
             """
             SELECT game_id,
@@ -1998,9 +2058,10 @@ public actor LibraryRepository {
                    SUM(CASE WHEN unlocked_at IS NOT NULL OR hardcore_unlocked_at IS NOT NULL THEN points ELSE 0 END) AS earned_points,
                    SUM(points) AS total_points
             FROM achievements
-            WHERE deleted_at IS NULL
+            WHERE deleted_at IS NULL\(scope.clause)
             GROUP BY game_id;
-            """
+            """,
+            parameters: scope.params
         )
         var out: [String: AchievementSummary] = [:]
         for row in rows {

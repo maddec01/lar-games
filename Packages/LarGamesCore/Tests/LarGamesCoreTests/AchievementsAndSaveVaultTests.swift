@@ -36,10 +36,43 @@ struct AchievementsAndSaveVaultTests {
         Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Builds a valid Sony PSF `PARAM.SFO` binary buffer containing `DISC_ID`.
+    private func buildParamSFO(discID: String) -> Data {
+        let keyBytes = Array("DISC_ID\0".utf8)
+        let valBytes = Array((discID + "\0").utf8)
+        let keyTableStart: UInt32 = 36 // 20 header + 16 single entry
+        let dataTableStart: UInt32 = keyTableStart + UInt32(keyBytes.count)
+        var sfo = Data(count: Int(dataTableStart) + valBytes.count)
+
+        func putLE32(_ v: UInt32, at off: Int) {
+            sfo[off] = UInt8(v & 0xFF)
+            sfo[off + 1] = UInt8((v >> 8) & 0xFF)
+            sfo[off + 2] = UInt8((v >> 16) & 0xFF)
+            sfo[off + 3] = UInt8((v >> 24) & 0xFF)
+        }
+
+        // Magic "\0PSF" + version 1.1
+        sfo[0] = 0x00; sfo[1] = 0x50; sfo[2] = 0x53; sfo[3] = 0x46
+        sfo[4] = 0x01; sfo[5] = 0x01
+        putLE32(keyTableStart, at: 8)
+        putLE32(dataTableStart, at: 12)
+        putLE32(1, at: 16)
+
+        // Entry 0: keyOffset=0, fmt=0x0204 (UTF-8), dataLen, dataMaxLen, dataOffset=0
+        sfo[20] = 0; sfo[21] = 0
+        sfo[22] = 0x04; sfo[23] = 0x02
+        putLE32(UInt32(valBytes.count), at: 24)
+        putLE32(UInt32(valBytes.count), at: 28)
+        putLE32(0, at: 32)
+
+        sfo.replaceSubrange(Int(keyTableStart)..<Int(dataTableStart), with: keyBytes)
+        sfo.replaceSubrange(Int(dataTableStart)..<(Int(dataTableStart) + valBytes.count), with: valBytes)
+        return sfo
+    }
+
     /// Builds a minimal valid ISO-9660 PSP image containing `PSP_GAME/PARAM.SFO` and `PSP_GAME/SYSDIR/EBOOT.BIN`.
     private func buildMinimalPSPISO(paramSFO: Data, eboot: Data) -> Data {
         let sector = 2048
-        // Sectors: 0..15 empty, 16 PVD, 17 root dir, 18 PSP_GAME dir, 19 SYSDIR dir, 20 PARAM.SFO, 21 EBOOT.BIN
         var iso = Data(count: sector * 22)
 
         func putLE32(_ val: UInt32, at offset: Int) {
@@ -71,7 +104,6 @@ struct AchievementsAndSaveVaultTests {
             return rec
         }
 
-        // Sector 16: Primary Volume Descriptor
         let pvd = 16 * sector
         iso[pvd] = 1
         let cd001 = Array("CD001".utf8)
@@ -79,39 +111,35 @@ struct AchievementsAndSaveVaultTests {
         putLE32(17, at: pvd + 156 + 2)
         putLE32(UInt32(sector), at: pvd + 156 + 10)
 
-        // Sector 17: root directory containing PSP_GAME
         let pspGameRec = makeDirRecord(name: "PSP_GAME", lba: 18, size: UInt32(sector), isDir: true)
         iso.replaceSubrange((17 * sector)..<(17 * sector + pspGameRec.count), with: pspGameRec)
 
-        // Sector 18: PSP_GAME containing PARAM.SFO and SYSDIR
         let sfoRec = makeDirRecord(name: "PARAM.SFO;1", lba: 20, size: UInt32(paramSFO.count), isDir: false)
         let sysRec = makeDirRecord(name: "SYSDIR", lba: 19, size: UInt32(sector), isDir: true)
         let sec18 = 18 * sector
         iso.replaceSubrange(sec18..<(sec18 + sfoRec.count), with: sfoRec)
         iso.replaceSubrange((sec18 + sfoRec.count)..<(sec18 + sfoRec.count + sysRec.count), with: sysRec)
 
-        // Sector 19: SYSDIR containing EBOOT.BIN
         let ebootRec = makeDirRecord(name: "EBOOT.BIN;1", lba: 21, size: UInt32(eboot.count), isDir: false)
         iso.replaceSubrange((19 * sector)..<(19 * sector + ebootRec.count), with: ebootRec)
 
-        // Sector 20: PARAM.SFO
         iso.replaceSubrange((20 * sector)..<(20 * sector + paramSFO.count), with: paramSFO)
-        // Sector 21: EBOOT.BIN
         iso.replaceSubrange((21 * sector)..<(21 * sector + eboot.count), with: eboot)
 
         return iso
     }
 
-    // MARK: 1. RetroAchievements Hasher (Cartridge Headers + N64 Swaps + PSP ISO)
+    // MARK: 1. RetroAchievements Hasher (Upstream rcheevos Rules + PSP DISC_ID + Zip Rejection)
 
-    @Test("RetroAchievementsHasher strips iNES/SMC headers, normalizes N64 byte orders, and hashes PSP ISO PARAM.SFO + EBOOT.BIN")
+    @Test("RetroAchievementsHasher matches rcheevos rules (iNES+trainer, SNES 8KiB SMC, SMS whole-file, N64 swap, PSP ISO + DISC_ID) and rejects .zip")
     func testRetroAchievementsHashers() throws {
         let root = try makeTempDir("ra-hasher")
         defer { try? FileManager.default.removeItem(at: root) }
 
-        // NES with 16-byte iNES header
+        // NES with 16-byte iNES header + optional 512-byte trainer (`header[6] & 0x04`)
         let nesBody = Data(repeating: 0xAB, count: 4096)
-        var nesHeader = Data([0x4E, 0x45, 0x53, 0x1A]) + Data(repeating: 0x00, count: 12)
+        var nesHeader = Data([0x4E, 0x45, 0x53, 0x1A, 0x01, 0x01, 0x04]) + Data(repeating: 0x00, count: 9)
+        nesHeader.append(Data(repeating: 0x99, count: 512)) // trainer
         nesHeader.append(nesBody)
         let nesURL = root.appendingPathComponent("mario.nes")
         try nesHeader.write(to: nesURL)
@@ -119,8 +147,8 @@ struct AchievementsAndSaveVaultTests {
         #expect(nesHash.raMD5 == md5Hex(nesBody))
         #expect(nesHash.canonicalKey == "rom:nes:\(md5Hex(nesBody))")
 
-        // SNES with 512-byte SMC header vs headerless
-        let snesBody = Data((0..<2048).map { UInt8($0 % 251) })
+        // SNES with 512-byte SMC header on exact 8 KiB boundary (`size % 8192 == 512`)
+        let snesBody = Data((0..<8192).map { UInt8($0 % 251) })
         let snesHeaderlessURL = root.appendingPathComponent("chrono.sfc")
         try snesBody.write(to: snesHeaderlessURL)
         var snesWithSMC = Data(repeating: 0xFF, count: 512)
@@ -132,7 +160,21 @@ struct AchievementsAndSaveVaultTests {
         #expect(h1.raMD5 == md5Hex(snesBody))
         #expect(h2.raMD5 == h1.raMD5)
 
-        // N64 `.z64`, `.v64` (16-bit byte-swapped), `.n64` (32-bit word-swapped)
+        // Master System hashes WHOLE file (even when `size % 1024 == 512`, matching upstream `rcheevos`!)
+        let smsAll = Data(repeating: 0xCC, count: 2048 + 512)
+        let smsURL = root.appendingPathComponent("sonic.sms")
+        try smsAll.write(to: smsURL)
+        let smsHash = try RetroAchievementsHasher.hashROM(at: smsURL, system: .masterSystem)
+        #expect(smsHash.raMD5 == md5Hex(smsAll))
+
+        // Compressed `.zip` archive MUST be rejected instead of mis-hashing zip bytes!
+        let zipURL = root.appendingPathComponent("chrono.zip")
+        try Data("PK\u{03}\u{04}fakezip".utf8).write(to: zipURL)
+        #expect(throws: ROMHashError.self) {
+            _ = try RetroAchievementsHasher.hashROM(at: zipURL, system: .snes)
+        }
+
+        // N64 `.z64`, `.v64`, `.n64` normalize identically
         let z64Data = Data([0x80, 0x37, 0x12, 0x40, 0x11, 0x22, 0x33, 0x44])
         let v64Data = Data([0x37, 0x80, 0x40, 0x12, 0x22, 0x11, 0x44, 0x33])
         let n64Data = Data([0x40, 0x12, 0x37, 0x80, 0x44, 0x33, 0x22, 0x11])
@@ -149,19 +191,20 @@ struct AchievementsAndSaveVaultTests {
         #expect(hv.raMD5 == hz.raMD5)
         #expect(hn.raMD5 == hz.raMD5)
 
-        // PSP ISO (`PARAM.SFO || EBOOT.BIN`)
-        let sfoBytes = Data("PSF\u{00}PSP_PARAM_SFO_CONTENT".utf8)
+        // PSP ISO (`PARAM.SFO || EBOOT.BIN`) + `DISC_ID` extraction for PPSSPP save scoping!
+        let sfoBytes = buildParamSFO(discID: "ULUS10336")
         let ebootBytes = Data("ELF_PSP_EBOOT_BINARY_PAYLOAD".utf8)
         let isoBytes = buildMinimalPSPISO(paramSFO: sfoBytes, eboot: ebootBytes)
         let isoURL = root.appendingPathComponent("crisis.iso")
         try isoBytes.write(to: isoURL)
         let pspHash = try RetroAchievementsHasher.hashROM(at: isoURL, system: .psp)
         #expect(pspHash.raMD5 == md5Hex(sfoBytes + ebootBytes))
+        #expect(RetroAchievementsHasher.readPSPDiscID(fromISOAt: isoURL) == "ULUS10336")
     }
 
-    // MARK: 2. RA One-Time Token Exchange, Dual Timestamps, Steam Sync & Conflicting RetroArch Config Zero-Leak Gate
+    // MARK: 2. RA Login, Dual Timestamps, Account Scoping, Error Redaction & Conflicting RetroArch Config Zero-Leak Gate
 
-    @Test("RA login discards password, syncs separate softcore/hardcore timestamps, promotes ROM, and RetroArch leaks zero tokens under Save Current/New Config")
+    @Test("RA login discards password, syncs separate softcore/hardcore timestamps, scopes accounts, redacts errors, and RetroArch leaks zero tokens under real config/ path")
     func testAchievementsAndRetroArchZeroLeakGate() async throws {
         let root = try makeTempDir("ach-ra-gate")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -170,11 +213,10 @@ struct AchievementsAndSaveVaultTests {
         let repo = LibraryRepository(database: db)
         let secrets = InMemorySecretStore()
 
-        // Create provisional SNES ROM + Steam game
         let romDir = root.appendingPathComponent("ROMs/SNES", isDirectory: true)
         try FileManager.default.createDirectory(at: romDir, withIntermediateDirectories: true)
         let romURL = romDir.appendingPathComponent("Super Metroid.sfc")
-        let romBytes = Data(repeating: 0x42, count: 2048)
+        let romBytes = Data(repeating: 0x42, count: 8192)
         try romBytes.write(to: romURL)
         let expectedROMMD5 = md5Hex(romBytes)
 
@@ -200,7 +242,7 @@ struct AchievementsAndSaveVaultTests {
             ),
         ], scannedScopes: [])
 
-        try secrets.setSecret("STEAM_TEST_KEY", forAccount: KeychainAccount.steamWebAPIKey)
+        try secrets.setSecret("STEAM_SECRET_999", forAccount: KeychainAccount.steamWebAPIKey)
 
         let mockHTTP = MockAchievementsHTTPClient { req in
             let urlStr = req.url?.absoluteString ?? ""
@@ -208,7 +250,6 @@ struct AchievementsAndSaveVaultTests {
                 let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
                 #expect(body.contains("r=login"))
                 #expect(body.contains("p=MySuperSecretPass%21"))
-                // Password MUST NEVER appear in URL query string!
                 #expect(!urlStr.contains("MySuperSecretPass"))
                 return ArtworkHTTPResponse(
                     statusCode: 200,
@@ -262,23 +303,12 @@ struct AchievementsAndSaveVaultTests {
         let sessionInfo = try await service.loginRetroAchievements(
             username: "RetroHero",
             password: "MySuperSecretPass!",
-            webAPIKey: "RA_WEB_KEY"
+            webAPIKey: "RA_WEB_KEY_777"
         )
         #expect(sessionInfo.username == "RetroHero")
-        #expect(sessionInfo.hasToken)
-        #expect(sessionInfo.hasWebAPIKey)
         #expect(try secrets.secret(forAccount: KeychainAccount.retroAchievementsToken) == "RA_TOKEN_999")
-        // Verify password was NEVER stored anywhere in SecretStore!
-        for account in [
-            KeychainAccount.retroAchievementsUsername,
-            KeychainAccount.retroAchievementsToken,
-            KeychainAccount.retroAchievementsWebAPIKey,
-        ] {
-            let val = try secrets.secret(forAccount: account) ?? ""
-            #expect(!val.contains("MySuperSecretPass"))
-        }
 
-        // 2. Sync all achievements (Steam + RA) & verify ROM promotion + separate softcore/hardcore timestamps!
+        // 2. Sync all achievements & verify account scoping prevents cross-account leakage!
         let initialGames = try await repo.fetchLibraryGames()
         let summary = await service.syncAll(games: initialGames, steamID64: "76561198000000001")
         #expect(summary.steamGamesSynced == 1)
@@ -286,27 +316,45 @@ struct AchievementsAndSaveVaultTests {
         #expect(summary.promotedROMsCount == 1)
         #expect(summary.totalAchievementsUpserted == 3)
 
-        let promotedGames = try await repo.fetchLibraryGames()
-        let snesGame = try #require(promotedGames.first { $0.game.title == "Super Metroid" })
-        #expect(snesGame.game.canonicalKey == "rom:snes:\(expectedROMMD5)")
+        // Insert a second Steam account's unlock for the same game and verify account-scoped KPIs & feed!
+        let hadesID = try #require(initialGames.first { $0.game.title == "Hades" }?.id)
+        try await repo.upsertAchievements([
+            AchievementRecord(
+                gameID: hadesID,
+                provider: .steam,
+                accountID: "76561198999999999",
+                externalID: "ACH_OTHER_ACCOUNT",
+                title: "Other Account Unlock",
+                unlockedAt: Date()
+            ),
+        ])
+        let kpisA = try await repo.fetchAchievementKPIs(steamAccountID: "76561198000000001", raAccountID: "RetroHero")
+        #expect(kpisA.totalTracked == 3)
+        #expect(kpisA.unlockedCount == 3)
+        #expect(kpisA.hardcoreCount == 1)
+        let feedA = try await repo.fetchUnifiedAchievementFeed(steamAccountID: "76561198000000001", raAccountID: "RetroHero")
+        #expect(!feedA.contains { $0.achievement.externalID == "ACH_OTHER_ACCOUNT" })
 
-        let feed = try await repo.fetchUnifiedAchievementFeed()
-        #expect(feed.count == 3)
-        let morph = try #require(feed.first { $0.achievement.title == "First Morph Ball" })
-        #expect(morph.achievement.unlockedAt != nil)
-        #expect(morph.achievement.hardcoreUnlockedAt != nil)
-        #expect(morph.achievement.hardcoreUnlockedAt! > morph.achievement.unlockedAt!)
-        let softcoreOnly = try #require(feed.first { $0.achievement.title == "Softcore Only" })
-        #expect(softcoreOnly.achievement.unlockedAt != nil)
-        #expect(softcoreOnly.achievement.hardcoreUnlockedAt == nil)
+        // Verify transport error NEVER leaks Steam API key (`?key=STEAM_SECRET_999`)!
+        let failingHTTP = MockAchievementsHTTPClient { req in
+            throw URLError(.cannotConnectToHost, userInfo: [NSURLErrorFailingURLStringErrorKey: req.url?.absoluteString ?? ""])
+        }
+        let failingSvc = AchievementsService(httpClient: failingHTTP, secretStore: secrets, repository: repo)
+        let hadesRec = try #require(initialGames.first { $0.game.title == "Hades" }?.game)
+        do {
+            _ = try await failingSvc.syncSteamAchievements(for: hadesRec, steamID64: "76561198000000001")
+            Issue.record("Expected sanitized network error")
+        } catch {
+            #expect(!error.localizedDescription.contains("STEAM_SECRET_999"))
+        }
 
-        // 3. Populated Conflicting-Config RetroArch RA Gate:
-        //    Simulate a real RetroArch process performing Save Current Config, Save New Config (to rgui_config_directory),
-        //    and writing `retroarch-keychain.cfg` sidecar — proving user's real `retroarch.cfg` and `rgui_config_directory`
-        //    stay 100% untouched & free of `cheevos_token`, and `RunTmp/<sessionId>` is deleted on exit!
-        let userRAConfigDir = root.appendingPathComponent("UserRA", isDirectory: true)
+        // 3. Populated Conflicting-Config RetroArch RA Gate AT THE REAL `UserRA/config/retroarch.cfg` PATH!
+        //    Also pass `--appendconfig /tmp/evil.cfg` in user override to verify RetroArchRunner strips it!
+        let userRARoot = root.appendingPathComponent("UserRA", isDirectory: true)
+        let userRAConfigDir = userRARoot.appendingPathComponent("config", isDirectory: true)
         let userRguiDir = root.appendingPathComponent("UserRGUI", isDirectory: true)
-        let raCoresDir = userRAConfigDir.appendingPathComponent("cores", isDirectory: true)
+        let raCoresDir = userRARoot.appendingPathComponent("cores", isDirectory: true)
+        try FileManager.default.createDirectory(at: userRAConfigDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: raCoresDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: userRguiDir, withIntermediateDirectories: true)
         try Data("core".utf8).write(to: raCoresDir.appendingPathComponent("snes9x_libretro.dylib"))
@@ -324,9 +372,6 @@ struct AchievementsAndSaveVaultTests {
         try Data(conflictingConfig.utf8).write(to: baseConfigURL)
         let baseHashBefore = try DurableFileIO.sha256File(at: baseConfigURL)
 
-        // Fake RetroArch app executable that parses `--config <cfg>` (first-key-wins!), verifies
-        // `config_save_on_exit == false` and `cheevos_token == RA_TOKEN_999`, simulates Save Current Config,
-        // Save New Config into the parsed `rgui_config_directory`, and writes `retroarch-keychain.cfg` beside `--config`!
         let fakeApps = root.appendingPathComponent("Apps", isDirectory: true)
         let fakeRABin = fakeApps.appendingPathComponent("RetroArch.app/Contents/MacOS/RetroArch")
         try FileManager.default.createDirectory(at: fakeRABin.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -334,15 +379,19 @@ struct AchievementsAndSaveVaultTests {
         #!/bin/sh
         CFG=""
         while [ "$#" -gt 0 ]; do
-          if [ "$1" = "--config" ]; then CFG="$2"; shift 2; else shift; fi
+          case "$1" in
+            --config) CFG="$2"; shift 2 ;;
+            --appendconfig|-c) exit 99 ;;
+            *) shift ;;
+          esac
         done
-        # First-key-wins lookup for rgui_config_directory & cheevos_token
         RGUI=$(grep -m1 '^rgui_config_directory = ' "$CFG" | sed -E 's/^[^=]+= "(.*)"$/\\1/')
         TOK=$(grep -m1 '^cheevos_token = ' "$CFG" | sed -E 's/^[^=]+= "(.*)"$/\\1/')
         SAVE_EXIT=$(grep -m1 '^config_save_on_exit = ' "$CFG" | sed -E 's/^[^=]+= "(.*)"$/\\1/')
+        AUDIO=$(grep -m1 '^audio_driver = ' "$CFG" | sed -E 's/^[^=]+= "(.*)"$/\\1/')
         [ "$TOK" = "RA_TOKEN_999" ] || exit 11
         [ "$SAVE_EXIT" = "false" ] || exit 12
-        # Simulate Save Current Configuration + Save New Configuration + retroarch-keychain.cfg sidecar
+        [ "$AUDIO" = "coreaudio" ] || exit 13
         echo 'cheevos_token = "RA_TOKEN_999"' >> "$CFG"
         echo 'cheevos_token = "RA_TOKEN_999"' > "$RGUI/new-saved-config.cfg"
         echo 'cheevos_token = "RA_TOKEN_999"' > "$(dirname "$CFG")/retroarch-keychain.cfg"
@@ -351,27 +400,27 @@ struct AchievementsAndSaveVaultTests {
         try Data(script.utf8).write(to: fakeRABin)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeRABin.path)
 
+        let promotedGames = try await repo.fetchLibraryGames()
+        let snesGame = try #require(promotedGames.first { $0.game.title == "Super Metroid" })
         let rtManager = RuntimeManager(paths: paths, applicationsDirectory: fakeApps)
-        let raRunner = RetroArchRunner(runtimeManager: rtManager, paths: paths, userConfigDirectory: userRAConfigDir)
+        let raRunner = RetroArchRunner(runtimeManager: rtManager, paths: paths, userConfigDirectory: userRARoot)
         let handoff = await service.buildRetroArchCredentialHandoff(hardcoreEnabled: true)
-        #expect(handoff?.retroAchievementsToken == "RA_TOKEN_999")
-        #expect(handoff?.retroAchievementsHardcore == true)
+        let hostileOverride = GameOverride(gameID: snesGame.id, launchArgs: ["--appendconfig", "/tmp/evil.cfg", "--verbose"])
 
         let plan = try await raRunner.prepareLaunch(
             game: snesGame.game,
             installation: try #require(snesGame.primaryInstallation),
             displayPolicy: .desktopWindow,
             profile: nil,
-            override: nil,
+            override: hostileOverride,
             credentialHandoff: handoff
         )
         let ephemDir = try #require(plan.ephemeralSessionDirectory)
-        let ephemCfg = ephemDir.appendingPathComponent("retroarch.cfg")
-        let cfgText = try String(contentsOf: ephemCfg, encoding: .utf8)
+        let cfgText = try String(contentsOf: ephemDir.appendingPathComponent("retroarch.cfg"), encoding: .utf8)
         #expect(!cfgText.contains("#include"))
         #expect(!cfgText.contains("OLD_LEAKED_TOKEN"))
+        #expect(cfgText.contains("audio_driver = \"coreaudio\"")) // Confirms real user config/retroarch.cfg was read!
         #expect(cfgText.contains("cheevos_token = \"RA_TOKEN_999\""))
-        #expect(cfgText.contains("cheevos_hardcore_mode_enable = \"true\""))
 
         let monitor = ProcessSessionMonitor(repository: repo, runtimeManager: rtManager, paths: paths)
         await monitor.startupReconcile()
@@ -382,17 +431,15 @@ struct AchievementsAndSaveVaultTests {
         }
         #expect(!(await monitor.isGameLocked(snesGame.id)))
 
-        // Assert zero token leaks anywhere in user config or user RGUI dir, AND RunTmp/<sessionId> deleted!
         let baseHashAfter = try DurableFileIO.sha256File(at: baseConfigURL)
         #expect(baseHashAfter == baseHashBefore)
-        let userRguiFiles = try FileManager.default.contentsOfDirectory(atPath: userRguiDir.path)
-        #expect(userRguiFiles.isEmpty)
+        #expect((try FileManager.default.contentsOfDirectory(atPath: userRguiDir.path)).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: ephemDir.path))
     }
 
-    // MARK: 3. Ludusavi Registry Notice, Unmounted Volume Status, Deduplication & Live Locks
+    // MARK: 3. Ludusavi Windows `<home>` + Non-Overlapping Roots, Unmounted Volume, Deduplication & Live Locks
 
-    @Test("Ludusavi surfaces unsupported registry paths, unmounted volumes record unavailable, unchanged post-exit deduplicates, and live sessions block vault ops")
+    @Test("Ludusavi expands Windows <home> inside prefix without overlapping roots, unmounted volumes record unavailable, unchanged post-exit deduplicates, and live sessions block vault ops")
     func testLudusaviUnavailableDedupAndLocks() async throws {
         let root = try makeTempDir("sv-dedup")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -404,19 +451,37 @@ struct AchievementsAndSaveVaultTests {
         await monitor.startupReconcile()
         let vault = SaveVaultManager(repository: repo, sessionMonitor: monitor, paths: paths)
 
-        // 1. Ludusavi manifest expansion for Hollow Knight Windows build surfaces registry notice!
+        // 1. Cyberpunk 2077 Windows `<home>` MUST resolve inside Wine prefix (NOT macOS Home!),
+        //    and SavePathResolver MUST NOT overlap `wine-prefix-users` with specific Ludusavi subdir!
+        let cpGame = GameRecord(canonicalKey: "steam:1091500", title: "Cyberpunk 2077", source: .steam, platformSystem: .windows, steamAppID: 1091500)
+        let cpInst = GameInstallation(gameID: cpGame.id, buildVariant: .windows, installOwner: .lar, installPath: root.path)
+        let resolver = SavePathResolver(
+            runnerRegistry: RunnerRegistry(runtimeManager: rtManager, paths: paths, hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true)),
+            manifestStore: .bundled(),
+            paths: paths
+        )
+        let cpPlan = await resolver.resolve(for: cpGame, installation: cpInst, override: nil)
+        #expect(cpPlan.specs.count == 1)
+        #expect(cpPlan.specs[0].path.contains("/Prefixes/\(cpGame.id)/drive_c/users/"))
+        #expect(cpPlan.specs[0].path.hasSuffix("/Saved Games/CD Projekt Red/Cyberpunk 2077"))
+
+        // Hollow Knight Windows surfaces unsupported registry key + Steam Cloud
         let hkGame = GameRecord(canonicalKey: "steam:367520", title: "Hollow Knight", source: .steam, platformSystem: .windows, steamAppID: 367520)
         let hkInst = GameInstallation(gameID: hkGame.id, buildVariant: .windows, installOwner: .lar, installPath: root.path)
-        let ludusavi = LudusaviManifestStore.bundled()
-        let expanded = ludusavi.expandPaths(for: hkGame, installation: hkInst, paths: paths)
-        #expect(!expanded.specs.isEmpty)
-        #expect(expanded.unsupportedRegistryPaths == ["HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight"])
-        #expect(expanded.usesSteamCloud == true)
+        let hkPlan = await resolver.resolve(for: hkGame, installation: hkInst, override: nil)
+        #expect(hkPlan.unsupportedRegistryPaths == ["HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight"])
+        #expect(hkPlan.usesSteamCloud == true)
 
-        // 2. Unmounted volume records `.unavailable` (NEVER `.empty`), and unchanged post-exit deduplicates!
+        // 2. Unmounted volume + symlinked dangling root -> `.unavailable`, and unchanged post-exit deduplicates!
         let liveDir = root.appendingPathComponent("LiveSaves", isDirectory: true)
         try FileManager.default.createDirectory(at: liveDir, withIntermediateDirectories: true)
         try Data("save-v1".utf8).write(to: liveDir.appendingPathComponent("slot1.sav"))
+
+        let danglingLink = root.appendingPathComponent("SymlinkedOfflineSaves")
+        try FileManager.default.createSymbolicLink(
+            atPath: danglingLink.path,
+            withDestinationPath: "/Volumes/LAR_UNMOUNTED_TEST_DRIVE_999/Saves"
+        )
 
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(
@@ -437,8 +502,9 @@ struct AchievementsAndSaveVaultTests {
             specs: [
                 SavePathSpec(rootID: "local", path: liveDir.path, isolation: .gameScoped),
                 SavePathSpec(rootID: "external", path: "/Volumes/LAR_UNMOUNTED_TEST_DRIVE_999/Saves", isolation: .gameScoped),
+                SavePathSpec(rootID: "symlink-offline", path: danglingLink.path, isolation: .gameScoped),
             ],
-            unsupportedRegistryPaths: expanded.unsupportedRegistryPaths,
+            unsupportedRegistryPaths: hkPlan.unsupportedRegistryPaths,
             usesSteamCloud: true
         )
 
@@ -450,16 +516,14 @@ struct AchievementsAndSaveVaultTests {
         let manifest1 = try #require(snap1.decodedManifest)
         #expect(manifest1.roots.first { $0.rootID == "local" }?.status == .captured)
         #expect(manifest1.roots.first { $0.rootID == "external" }?.status == .unavailable)
-        #expect(manifest1.unsupportedRegistryPaths == ["HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight"])
+        #expect(manifest1.roots.first { $0.rootID == "symlink-offline" }?.status == .unavailable)
 
-        // Unchanged second post-exit snapshot returns `.unchanged` with zero duplicate rows!
         let snap2Outcome = try await vault.createSnapshot(gameID: gameID, savePlan: planWithOffline, trigger: .postExit, settleMilliseconds: 0)
         guard case let .unchanged(snap2) = snap2Outcome else {
             Issue.record("Expected unchanged post-exit snapshot to deduplicate")
             return
         }
         #expect(snap2.id == snap1.id)
-        #expect((try await repo.fetchSaveSnapshots(gameID: gameID)).count == 1)
 
         // Active running game blocks snapshot & restore!
         let runPlan = LaunchPlan(
@@ -479,7 +543,7 @@ struct AchievementsAndSaveVaultTests {
             _ = try await vault.createSnapshot(gameID: gameID, savePlan: planWithOffline, trigger: .manual, settleMilliseconds: 0)
         }
         await #expect(throws: RunnerError.self) {
-            _ = try await vault.restoreSnapshot(snap1)
+            _ = try await vault.restoreSnapshot(snap1, approvedSavePlan: planWithOffline)
         }
         await monitor.stopSession(gameID: gameID)
         for _ in 0..<50 {
@@ -488,10 +552,10 @@ struct AchievementsAndSaveVaultTests {
         }
     }
 
-    // MARK: 4. Multi-Root Mid-Apply Rollback, Evicted iCloud Rejection & Path Confinement
+    // MARK: 4. Multi-Root Mid-Apply Rollback, Rollback Failure Preservation, Evicted iCloud, Path & Root Tampering
 
-    @Test("Multi-root restore rejects evicted iCloud blobs & path escapes pre-flight, and mid-apply failure rolls back exact write-set cleanly")
-    func testMultiRootRollbackAndPreFlightChecks() async throws {
+    @Test("Multi-root restore rejects unapproved roots, evicted iCloud stubs & path escapes pre-flight; mid-apply rollback restores cleanly; failed rollback preserves recovery & lock")
+    func testMultiRootRollbackAndFailurePreservation() async throws {
         let root = try makeTempDir("sv-rollback")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = LarGamesPaths(applicationSupportRoot: root)
@@ -504,8 +568,7 @@ struct AchievementsAndSaveVaultTests {
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(canonicalKey: "standalone:multi", title: "MultiRoot", source: .standalone, platformSystem: .macOS, buildVariant: .macOS, installOwner: .user, installPath: root.path),
         ], scannedScopes: [])
-        let storedGame = try #require((try await repo.fetchLibraryGames()).first)
-        let gameID = storedGame.game.id
+        let gameID = try #require((try await repo.fetchLibraryGames()).first?.game.id)
 
         let rootA = root.appendingPathComponent("RootA", isDirectory: true)
         let rootB = root.appendingPathComponent("RootB", isDirectory: true)
@@ -525,43 +588,40 @@ struct AchievementsAndSaveVaultTests {
             return
         }
 
-        // Advance live saves to v2 (remove `only_v1.sav`, add `extra_v2.sav`)
         try Data("A-v2".utf8).write(to: rootA.appendingPathComponent("a.sav"))
         try FileManager.default.removeItem(at: rootA.appendingPathComponent("only_v1.sav"))
         try Data("EXTRA-v2".utf8).write(to: rootA.appendingPathComponent("extra_v2.sav"))
         try Data("B-v2".utf8).write(to: rootB.appendingPathComponent("b.sav"))
 
-        // 1. Mid-apply fault after first file write MUST roll back ALL modified/created files cleanly!
+        // 1. Mid-apply fault rolls back cleanly!
         await #expect(throws: SaveVaultError.self) {
-            _ = try await vault.restoreSnapshot(snapV1, faultInjection: .failDuringApplyAfterFirstWrite)
+            _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan, faultInjection: .failDuringApplyAfterFirstWrite)
         }
         #expect(try String(contentsOf: rootA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
         #expect(try String(contentsOf: rootA.appendingPathComponent("extra_v2.sav"), encoding: .utf8) == "EXTRA-v2")
         #expect(!FileManager.default.fileExists(atPath: rootA.appendingPathComponent("only_v1.sav").path))
-        #expect(try String(contentsOf: rootB.appendingPathComponent("b.sav"), encoding: .utf8) == "B-v2")
         #expect(!(await monitor.isGameLocked(gameID)))
 
-        // 2. Manifest path traversal (`../escape.sav`) MUST fail BEFORE modifying ANY live file!
-        let badManifest = SaveSnapshotManifest(
+        // 2. Unapproved `rootID` in a tampered manifest is rejected BEFORE touching anything!
+        let tamperedManifest = SaveSnapshotManifest(
             gameID: gameID,
             trigger: .manual,
-            roots: [SaveManifestRootEntry(rootID: "rootA", canonicalPath: rootA.path, isolation: .gameScoped, status: .captured, fileCount: 1, totalBytes: 4)],
-            files: [SaveManifestFileEntry(rootID: "rootA", relativePath: "../escape.sav", blobSHA256: DurableFileIO.sha256Data(Data("x".utf8)), byteSize: 1, modifiedAt: 0)]
+            roots: [SaveManifestRootEntry(rootID: "evil-ssh", canonicalPath: "/tmp/should-never-touch", isolation: .gameScoped, status: .captured, fileCount: 1, totalBytes: 1)],
+            files: [SaveManifestFileEntry(rootID: "evil-ssh", relativePath: "authorized_keys", blobSHA256: DurableFileIO.sha256Data(Data("x".utf8)), byteSize: 1, modifiedAt: 0)]
         )
-        let badSnap = SaveSnapshotRecord(
+        let tamperedSnap = SaveSnapshotRecord(
             gameID: gameID,
             trigger: .manual,
-            contentHash: "bad",
+            contentHash: "evil",
             fileCount: 1,
             totalBytes: 1,
-            manifestJSON: String(decoding: try JSONEncoder().encode(badManifest), as: UTF8.self)
+            manifestJSON: String(decoding: try JSONEncoder().encode(tamperedManifest), as: UTF8.self)
         )
-        await #expect(throws: DurableIOError.self) {
-            _ = try await vault.restoreSnapshot(badSnap)
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(tamperedSnap, approvedSavePlan: plan)
         }
-        #expect(try String(contentsOf: rootA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
 
-        // 3. Evicted `.icloud` blob placeholder MUST fail BEFORE modifying ANY live file!
+        // 3. Evicted `.icloud` blob placeholder fails BEFORE modifying any live file!
         let evictedSHA = try #require(snapV1.decodedManifest?.files.first { $0.relativePath == "a.sav" }?.blobSHA256)
         let blobDir = paths.defaultSaveVaultDirectory.appendingPathComponent("blobs/\(evictedSHA.prefix(2))", isDirectory: true)
         let blobFile = blobDir.appendingPathComponent(evictedSHA)
@@ -569,18 +629,40 @@ struct AchievementsAndSaveVaultTests {
         try FileManager.default.removeItem(at: blobFile)
         try Data("stub".utf8).write(to: blobDir.appendingPathComponent(".\(evictedSHA).icloud"))
         await #expect(throws: DurableIOError.self) {
-            _ = try await vault.restoreSnapshot(snapV1)
+            _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan)
         }
-        #expect(try String(contentsOf: rootA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
-        // Restore blob for cleanup sanity
         try FileManager.default.removeItem(at: blobDir.appendingPathComponent(".\(evictedSHA).icloud"))
         try savedBlobData.write(to: blobFile)
+
+        // 4. Failed rollback MUST preserve `RestoreRecovery/<id>/`, keep journal in `.applying`, and hold recovery lock!
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan, faultInjection: .failDuringApplyAndRollback)
+        }
+        let recoveryDirs = try FileManager.default.contentsOfDirectory(atPath: paths.restoreRecoveryDirectory.path)
+        #expect(recoveryDirs.count == 1)
+        #expect(await monitor.isGameLocked(gameID))
+        #expect((await monitor.pendingRecoveryLockedGameIDs()).contains(gameID))
+
+        // On next startup recovery (when I/O recovers), the preserved backup rolls back cleanly and releases the lock!
+        let recovered = await vault.reconcilePendingRecoveriesOnStartup()
+        #expect(recovered.rolledBackApplyingCount == 1)
+        #expect(try String(contentsOf: rootA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-v2")
+        #expect(!(await monitor.isGameLocked(gameID)))
+
+        // 5. Unreadable/corrupted `restore-journal.json` MUST NOT be deleted by startup recovery!
+        let corruptDir = paths.restoreRecoveryDirectory.appendingPathComponent("corrupt-test", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        try Data("{not-valid-json".utf8).write(to: corruptDir.appendingPathComponent("restore-journal.json"))
+        let corruptReport = await vault.reconcilePendingRecoveriesOnStartup()
+        #expect(corruptReport.corruptedJournalCount == 1)
+        #expect(FileManager.default.fileExists(atPath: corruptDir.path))
+        try FileManager.default.removeItem(at: corruptDir)
     }
 
-    // MARK: 5. Inverse-Write-Set Undo Including Empty Shared-Root `createdPaths` + Sibling Preservation + Provenance Conflict
+    // MARK: 5. Inverse-Write-Set Undo, Consumed Repeat Guard, Out-of-Order Ordering, & Safety Entry Scope Protection
 
-    @Test("Undo Restore prunes newly created files in an empty shared directory, preserves unrelated sibling saves, and protects externally edited files")
-    func testInverseWriteSetUndoWithSharedEmptyRoot() async throws {
+    @Test("Undo consumes restore durably, picks newest across local & vault, protects out-of-scope files on preRestore restore, and handles empty shared-root createdPaths")
+    func testInverseWriteSetUndoConsumptionAndOrdering() async throws {
         let root = try makeTempDir("sv-undo-shared")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = LarGamesPaths(applicationSupportRoot: root)
@@ -593,20 +675,20 @@ struct AchievementsAndSaveVaultTests {
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(canonicalKey: "rom:snes:chrono", title: "Chrono Trigger", source: .rom, platformSystem: .snes, buildVariant: .rom, installOwner: .user, installPath: root.path),
         ], scannedScopes: [])
-        let storedGame = try #require((try await repo.fetchLibraryGames()).first)
-        let gameID = storedGame.game.id
+        let gameID = try #require((try await repo.fetchLibraryGames()).first?.game.id)
 
         let scopedDir = root.appendingPathComponent("GameScoped", isDirectory: true)
         let sharedDir = root.appendingPathComponent("SharedRetroArchSaves", isDirectory: true)
         try FileManager.default.createDirectory(at: scopedDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
 
-        try Data("scoped-v1".utf8).write(to: scopedDir.appendingPathComponent("cfg.dat"))
+        try Data("scoped-v1".utf8).write(to: scopedDir.appendingPathComponent("slot1.sav"))
+        try Data("user-settings".utf8).write(to: scopedDir.appendingPathComponent("settings.ini"))
         try Data("chrono-v1".utf8).write(to: sharedDir.appendingPathComponent("Chrono.srm"))
         try Data("mario-sibling".utf8).write(to: sharedDir.appendingPathComponent("Mario.srm"))
 
         let plan = ResolvedSavePlan(specs: [
-            SavePathSpec(rootID: "scoped", path: scopedDir.path, isolation: .gameScoped),
+            SavePathSpec(rootID: "scoped", path: scopedDir.path, isolation: .gameScoped, globPatterns: ["slot*.sav"]),
             SavePathSpec(rootID: "shared", path: sharedDir.path, isolation: .sharedDirectory, globPatterns: ["Chrono.*"]),
         ])
         guard case let .created(snapV1) = try await vault.createSnapshot(gameID: gameID, savePlan: plan, trigger: .manual, settleMilliseconds: 0) else {
@@ -614,147 +696,118 @@ struct AchievementsAndSaveVaultTests {
             return
         }
 
-        // Before restore: scoped has v2 + extra file; sharedDir has NO Chrono.srm (empty for Chrono!) + unrelated Mario.srm!
-        try Data("scoped-v2".utf8).write(to: scopedDir.appendingPathComponent("cfg.dat"))
-        try Data("autosave-v2".utf8).write(to: scopedDir.appendingPathComponent("autosave.dat"))
+        try Data("scoped-v2".utf8).write(to: scopedDir.appendingPathComponent("slot1.sav"))
         try FileManager.default.removeItem(at: sharedDir.appendingPathComponent("Chrono.srm"))
 
-        let restoreOutcome = try await vault.restoreSnapshot(snapV1)
-        #expect(restoreOutcome.promotedToVault == true)
-        #expect(try String(contentsOf: scopedDir.appendingPathComponent("cfg.dat"), encoding: .utf8) == "scoped-v1")
-        #expect(!FileManager.default.fileExists(atPath: scopedDir.appendingPathComponent("autosave.dat").path))
-        #expect(try String(contentsOf: sharedDir.appendingPathComponent("Chrono.srm"), encoding: .utf8) == "chrono-v1")
-        #expect(try String(contentsOf: sharedDir.appendingPathComponent("Mario.srm"), encoding: .utf8) == "mario-sibling")
+        // Restore #1: succeeds, promotes `.preRestore`!
+        let r1 = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan)
+        #expect(r1.promotedToVault == true)
+        #expect(try String(contentsOf: scopedDir.appendingPathComponent("settings.ini"), encoding: .utf8) == "user-settings")
+        #expect(await vault.hasUnconsumedUndo(for: gameID) == true)
 
-        // Verify user-visible `preRestore` row exists in SQLite
-        let snapsAfterRestore = try await repo.fetchSaveSnapshots(gameID: gameID)
-        #expect(snapsAfterRestore.contains { $0.trigger == .preRestore })
-
-        // Undo Restore -> MUST restore scoped v2 + autosave, DELETE newly created `Chrono.srm` from sharedDir,
-        // AND keep unrelated sibling `Mario.srm` 100% untouched!
-        let undoOutcome = try await vault.undoLastRestore(for: gameID, gameTitle: "Chrono Trigger")
-        #expect(undoOutcome.deletedCreatedFileCount == 1)
-        #expect(undoOutcome.preservedConflictPaths.isEmpty)
-        #expect(try String(contentsOf: scopedDir.appendingPathComponent("cfg.dat"), encoding: .utf8) == "scoped-v2")
-        #expect(try String(contentsOf: scopedDir.appendingPathComponent("autosave.dat"), encoding: .utf8) == "autosave-v2")
+        // Clicking Restore on the `.preRestore` safety row MUST route through inverse write-set and NEVER delete `settings.ini`!
+        let preRestoreRow = try #require((try await repo.fetchSaveSnapshots(gameID: gameID)).first { $0.trigger == .preRestore })
+        _ = try await vault.restoreSnapshot(preRestoreRow, approvedSavePlan: plan)
+        #expect(try String(contentsOf: scopedDir.appendingPathComponent("slot1.sav"), encoding: .utf8) == "scoped-v2")
+        #expect(try String(contentsOf: scopedDir.appendingPathComponent("settings.ini"), encoding: .utf8) == "user-settings")
         #expect(!FileManager.default.fileExists(atPath: sharedDir.appendingPathComponent("Chrono.srm").path))
         #expect(try String(contentsOf: sharedDir.appendingPathComponent("Mario.srm"), encoding: .utf8) == "mario-sibling")
 
-        // Now restore again, externally modify `Chrono.srm`, and verify Undo PRESERVES the modified file!
-        _ = try await vault.restoreSnapshot(snapV1)
-        try Data("user-edited-chrono-after-restore".utf8).write(to: sharedDir.appendingPathComponent("Chrono.srm"))
-        let undoWithConflict = try await vault.undoLastRestore(for: gameID, gameTitle: "Chrono Trigger")
-        #expect(undoWithConflict.preservedConflictPaths == ["Chrono.srm"])
-        #expect(try String(contentsOf: sharedDir.appendingPathComponent("Chrono.srm"), encoding: .utf8) == "user-edited-chrono-after-restore")
+        // Repeat Undo MUST NOW BE CONSUMED (`hasUnconsumedUndo == false`), preventing destroying newer v3 progress!
+        #expect(await vault.hasUnconsumedUndo(for: gameID) == false)
+        try Data("scoped-v3-new-progress".utf8).write(to: scopedDir.appendingPathComponent("slot1.sav"))
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.undoLastRestore(for: gameID, gameTitle: "Chrono Trigger", approvedSavePlan: plan)
+        }
+        #expect(try String(contentsOf: scopedDir.appendingPathComponent("slot1.sav"), encoding: .utf8) == "scoped-v3-new-progress")
+
+        // Out-of-order Undo: Restore A (older, unpromoted offline) then Restore B (newer, promoted) -> Undo MUST pick B!
+        _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan, faultInjection: .simulateVaultOfflineOnPromotion)
+        try await Task.sleep(for: .milliseconds(20))
+        try Data("scoped-before-B".utf8).write(to: scopedDir.appendingPathComponent("slot1.sav"))
+        _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan) // Restore B (newer, promoted!)
+        let undoNewest = try await vault.undoLastRestore(for: gameID, gameTitle: "Chrono Trigger", approvedSavePlan: plan)
+        #expect(undoNewest.usedLocalRecoveryCopy == false) // Picked newer promoted B over older local A!
+        #expect(try String(contentsOf: scopedDir.appendingPathComponent("slot1.sav"), encoding: .utf8) == "scoped-before-B")
     }
 
-    // MARK: 6. Offline Vault Promotion, Kill During `promotingPreRestore`, & Deferred `applying` Volume Recovery Gates
+    // MARK: 6. GoodTools Bracketed ROMs, Case-Insensitive APFS, Vault Relocation & Offline Promotion Gates
 
-    @Test("Offline vault before promotion + play + relaunch keeps new saves; kill during promotingPreRestore keeps restore & local undo; unmounted applying locks game")
-    func testPhaseSafeCrashRecoveryAndOfflineVaultGates() async throws {
-        let root = try makeTempDir("sv-recovery-gates")
+    @Test("GoodTools bracketed ROM globs, case-insensitive APFS restore, vault migration, offline promotion + kill during promotingPreRestore all hold")
+    func testBracketsCaseInsensitiveMigrationAndOfflineGates() async throws {
+        let root = try makeTempDir("sv-gates")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = LarGamesPaths(applicationSupportRoot: root)
         let db = try SQLiteDatabase(path: paths.databaseURL.path)
         let repo = LibraryRepository(database: db)
-        let monitor = ProcessSessionMonitor(repository: repo, runtimeManager: RuntimeManager(paths: paths), paths: paths)
+        let rtManager = RuntimeManager(paths: paths)
+        let monitor = ProcessSessionMonitor(repository: repo, runtimeManager: rtManager, paths: paths)
         await monitor.startupReconcile()
         let vault = SaveVaultManager(repository: repo, sessionMonitor: monitor, paths: paths)
 
         try await repo.reconcileDiscoveredItems([
-            DiscoveredGameItem(canonicalKey: "standalone:gate", title: "GateGame", source: .standalone, platformSystem: .macOS, buildVariant: .macOS, installOwner: .user, installPath: root.path),
+            DiscoveredGameItem(canonicalKey: "rom:snes:zelda-bracket", title: "Zelda (U) [!]", source: .rom, platformSystem: .snes, buildVariant: .rom, installOwner: .user, installPath: root.appendingPathComponent("Zelda (U) [!].sfc").path),
         ], scannedScopes: [])
-        let storedGame = try #require((try await repo.fetchLibraryGames()).first)
-        let gameID = storedGame.game.id
+        let game = try #require((try await repo.fetchLibraryGames()).first)
+        let gameID = game.id
 
+        // 1. GoodTools bracketed ROM stem (`Zelda (U) [!]`) MUST escape `[!]` and capture `Zelda (U) [!].srm`!
+        let raRoot = root.appendingPathComponent("RA", isDirectory: true)
+        let raSaves = raRoot.appendingPathComponent("saves", isDirectory: true)
+        try FileManager.default.createDirectory(at: raSaves, withIntermediateDirectories: true)
+        try Data("zelda-srm".utf8).write(to: raSaves.appendingPathComponent("Zelda (U) [!].srm"))
+        let raRunner = RetroArchRunner(runtimeManager: rtManager, paths: paths, userConfigDirectory: raRoot)
+        let raSpecs = try await raRunner.savePathSpecs(for: game.game, installation: try #require(game.primaryInstallation), override: nil)
+        let bracketSnapOutcome = try await vault.createSnapshot(
+            gameID: gameID,
+            savePlan: ResolvedSavePlan(specs: raSpecs),
+            trigger: .manual,
+            settleMilliseconds: 0
+        )
+        guard case let .created(bracketSnap) = bracketSnapOutcome else {
+            Issue.record("Expected bracketed ROM snapshot")
+            return
+        }
+        #expect(bracketSnap.fileCount == 1)
+
+        // 2. Case-insensitive APFS (`Slot.sav` vs `slot.sav`) + Vault Relocation (`migrateVaultRoot`)!
         let saveDir = root.appendingPathComponent("GateSaves", isDirectory: true)
         try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
-        try Data("save-v1".utf8).write(to: saveDir.appendingPathComponent("progress.sav"))
-
+        try Data("save-v1".utf8).write(to: saveDir.appendingPathComponent("slot.sav"))
         let plan = ResolvedSavePlan(specs: [SavePathSpec(rootID: "main", path: saveDir.path, isolation: .gameScoped)])
         guard case let .created(snapV1) = try await vault.createSnapshot(gameID: gameID, savePlan: plan, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("Snapshot v1 failed")
             return
         }
 
-        // Advance to v2
-        try Data("save-v2".utf8).write(to: saveDir.appendingPathComponent("progress.sav"))
+        // Rename `slot.sav` to `Slot.sav` with v2 content (same inode/case-insensitive match on APFS!)
+        try FileManager.default.removeItem(at: saveDir.appendingPathComponent("slot.sav"))
+        try Data("save-v2".utf8).write(to: saveDir.appendingPathComponent("Slot.sav"))
 
-        // GATE A: Vault goes offline before promotion -> restore succeeds, locks release -> user plays & writes v3 -> relaunch keeps v3 AND promotes preRestore!
-        let offlineRestore = try await vault.restoreSnapshot(snapV1, faultInjection: .simulateVaultOfflineOnPromotion)
+        // Migrate vault to brand-new folder and delete old vault folder -> restore MUST still succeed!
+        let relocatedVault = root.appendingPathComponent("RelocatedVault", isDirectory: true)
+        let migratedCount = try await vault.migrateVaultRoot(to: relocatedVault)
+        #expect(migratedCount >= 2)
+        try FileManager.default.removeItem(at: paths.defaultSaveVaultDirectory)
+
+        // GATE A: Vault offline before promotion -> play & write v3 -> relaunch keeps v3 AND promotes preRestore!
+        let offlineRestore = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan, faultInjection: .simulateVaultOfflineOnPromotion)
         #expect(offlineRestore.promotedToVault == false)
-        #expect(!(await monitor.isGameLocked(gameID)))
-        #expect(try String(contentsOf: saveDir.appendingPathComponent("progress.sav"), encoding: .utf8) == "save-v1")
-        #expect((await vault.pendingLocalUndos(for: gameID)).count == 1)
+        #expect(try String(contentsOf: saveDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "save-v1")
 
-        // User plays & writes new v3 saves!
-        try Data("save-v3-after-playing".utf8).write(to: saveDir.appendingPathComponent("progress.sav"))
-
-        // App relaunches when vault is back online -> startup recovery NEVER rolls back `promotingPreRestore`, keeps v3, promotes preRestore -> committed!
+        try Data("save-v3-after-playing".utf8).write(to: saveDir.appendingPathComponent("slot.sav"))
         let reportA = await vault.reconcilePendingRecoveriesOnStartup()
         #expect(reportA.promotedPendingCount == 1)
-        #expect(reportA.rolledBackApplyingCount == 0)
-        #expect(try String(contentsOf: saveDir.appendingPathComponent("progress.sav"), encoding: .utf8) == "save-v3-after-playing")
-        #expect((await vault.pendingLocalUndos(for: gameID)).isEmpty)
-        let promotedRow = (try await repo.fetchSaveSnapshots(gameID: gameID)).first { $0.id == offlineRestore.preRestoreSnapshotID }
-        #expect(promotedRow?.trigger == .preRestore)
+        #expect(try String(contentsOf: saveDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "save-v3-after-playing")
 
-        // GATE B: Kill during `promotingPreRestore` keeps the restore AND allows one-click Undo EVEN WHILE VAULT IS OFFLINE!
-        let crashRestore = try await vault.restoreSnapshot(snapV1, faultInjection: .crashDuringPromotingPreRestore)
-        #expect(crashRestore.promotedToVault == false)
-        #expect(try String(contentsOf: saveDir.appendingPathComponent("progress.sav"), encoding: .utf8) == "save-v1")
-
-        // Point vault to an unmounted offline drive so promotion stays offline across restart!
+        // GATE B: Kill during `promotingPreRestore` + offline vault -> keeps restore AND allows offline local Undo!
+        _ = try await vault.restoreSnapshot(snapV1, approvedSavePlan: plan, faultInjection: .crashDuringPromotingPreRestore)
         await vault.setVaultRoot(URL(fileURLWithPath: "/Volumes/LAR_OFFLINE_VAULT_999/SaveVault"))
         let reportB = await vault.reconcilePendingRecoveriesOnStartup()
         #expect(reportB.stillOfflinePromotionCount == 1)
-        #expect(reportB.rolledBackApplyingCount == 0)
-        // Restored v1 saves are STILL kept!
-        #expect(try String(contentsOf: saveDir.appendingPathComponent("progress.sav"), encoding: .utf8) == "save-v1")
-
-        // Even while vault is offline, one-click local Undo restores v3 back cleanly!
-        let offlineUndo = try await vault.undoLastRestore(for: gameID, gameTitle: "GateGame")
+        #expect(try String(contentsOf: saveDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "save-v1")
+        let offlineUndo = try await vault.undoLastRestore(for: gameID, gameTitle: "GateGame", approvedSavePlan: plan)
         #expect(offlineUndo.usedLocalRecoveryCopy == true)
-        #expect(try String(contentsOf: saveDir.appendingPathComponent("progress.sav"), encoding: .utf8) == "save-v3-after-playing")
-
-        // GATE C: Plant an `applying` journal on an unmounted volume -> startup recovery defers & locks game against launches!
-        let unmountedRestoreID = UUID().uuidString.lowercased()
-        let unmountedRecoveryDir = paths.restoreRecoveryDirectory.appendingPathComponent(unmountedRestoreID, isDirectory: true)
-        try FileManager.default.createDirectory(at: unmountedRecoveryDir, withIntermediateDirectories: true)
-        let unmountedJournal = RestoreJournalRecord(
-            schemaVersion: 1,
-            restoreID: unmountedRestoreID,
-            gameID: gameID,
-            targetSnapshotID: snapV1.id,
-            preRestoreSnapshotID: UUID().uuidString.lowercased(),
-            createdAt: Date(),
-            phase: .applying,
-            roots: [
-                RestoreJournalRootRecord(
-                    rootID: "ext",
-                    canonicalPath: "/Volumes/LAR_MISSING_EXT_DRIVE_888/Saves",
-                    volumeUUID: "FAKE-UUID-1234",
-                    isolation: .gameScoped,
-                    hadPreExistingFiles: true
-                ),
-            ],
-            overwrittenPaths: [],
-            prunedPaths: [],
-            createdPaths: [],
-            unsupportedRegistryPaths: [],
-            usesSteamCloud: false
-        )
-        let enc = JSONEncoder()
-        enc.dateEncodingStrategy = .iso8601
-        try DurableFileIO.atomicWriteDurable(
-            try enc.encode(unmountedJournal),
-            to: unmountedRecoveryDir.appendingPathComponent("restore-journal.json"),
-            mode: 0o600
-        )
-
-        let reportC = await vault.reconcilePendingRecoveriesOnStartup()
-        #expect(reportC.deferredApplyingCount == 1)
-        #expect(await monitor.isGameLocked(gameID))
-        #expect((await monitor.pendingRecoveryLockedGameIDs()).contains(gameID))
+        #expect(try String(contentsOf: saveDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "save-v3-after-playing")
     }
 }

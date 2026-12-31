@@ -4,26 +4,32 @@ import Foundation
 public enum SaveVaultError: Error, LocalizedError, Sendable {
     case gameLocked(String)
     case noSaveRootsConfigured
+    case unapprovedSaveRoot(rootID: String)
     case missingManifest(String)
     case missingBlob(sha256: String)
     case corruptedBlob(sha256: String, actual: String)
     case noUndoAvailable(String)
     case vaultUnavailable(String)
     case restoreFailedAndRolledBack(underlying: String)
+    case rollbackIncompleteRecoveryPending(restoreID: String, reason: String)
     case restoreDeferredVolumeMismatch(restoreID: String, reason: String)
+    case vaultMigrationFailed(String)
     case injectedFault(String)
 
     public var errorDescription: String? {
         switch self {
         case let .gameLocked(msg): return msg
         case .noSaveRootsConfigured: return "No save locations are configured for this game."
+        case let .unapprovedSaveRoot(rootID): return "Refusing to restore unapproved save root '\(rootID)' not present in this Mac's declared save locations."
         case let .missingManifest(id): return "Snapshot manifest could not be decoded for snapshot \(id)."
         case let .missingBlob(sha): return "Missing save data blob (\(sha.prefix(12))…) in Save Vault."
         case let .corruptedBlob(sha, actual): return "Save Vault integrity check failed: expected \(sha.prefix(12))…, got \(actual.prefix(12))…."
-        case let .noUndoAvailable(title): return "No restore history is available to undo for \(title)."
+        case let .noUndoAvailable(title): return "No unconsumed restore history is available to undo for \(title)."
         case let .vaultUnavailable(path): return "Save Vault location is currently unavailable: \(path)."
         case let .restoreFailedAndRolledBack(reason): return "Restore failed and was safely rolled back: \(reason)"
+        case let .rollbackIncompleteRecoveryPending(_, reason): return "Restore rollback could not finish cleanly; your backup is preserved and launches are paused until recovery succeeds: \(reason)"
         case let .restoreDeferredVolumeMismatch(_, reason): return "Restore recovery paused because the save volume is unavailable or changed: \(reason)"
+        case let .vaultMigrationFailed(reason): return "Could not migrate Save Vault to the new location: \(reason)"
         case let .injectedFault(msg): return "Injected restore fault: \(msg)"
         }
     }
@@ -61,17 +67,20 @@ public struct UndoRestoreOutcome: Sendable, Equatable {
     public let deletedCreatedFileCount: Int
     public let preservedConflictPaths: [String]
     public let usedLocalRecoveryCopy: Bool
+    public let undoSnapshotID: String?
 
     public init(
         restoredFileCount: Int,
         deletedCreatedFileCount: Int,
         preservedConflictPaths: [String],
-        usedLocalRecoveryCopy: Bool
+        usedLocalRecoveryCopy: Bool,
+        undoSnapshotID: String? = nil
     ) {
         self.restoredFileCount = restoredFileCount
         self.deletedCreatedFileCount = deletedCreatedFileCount
         self.preservedConflictPaths = preservedConflictPaths
         self.usedLocalRecoveryCopy = usedLocalRecoveryCopy
+        self.undoSnapshotID = undoSnapshotID
     }
 }
 
@@ -112,10 +121,11 @@ public struct SaveVaultStats: Sendable, Equatable {
     }
 }
 
-/// Deterministic fault injection hooks for automated crash-recovery & offline-vault verification tests.
+/// Deterministic fault injection hooks for automated crash-recovery, rollback-failure & offline-vault tests.
 public enum RestoreFaultInjection: Sendable, Equatable {
     case none
     case failDuringApplyAfterFirstWrite
+    case failDuringApplyAndRollback
     case crashDuringPromotingPreRestore
     case simulateVaultOfflineOnPromotion
 }
@@ -152,17 +162,7 @@ public struct RestoreJournalRecord: Codable, Sendable, Equatable {
     public let usesSteamCloud: Bool
 }
 
-/// Safe, crash-recoverable, content-addressed Unified Save Vault (`docs/ARCHITECTURE.md` §7).
-///
-/// Key safety invariants:
-/// - **Strictly local recovery:** `RestoreRecovery/<restoreId>/` NEVER lives in iCloud Drive.
-/// - **Held-FD + non-nil `volumeUUID` binding** on every target root before & during writes.
-/// - **Durable flush order (`F_FULLFSYNC`, fallback `fsync`)**: live files -> ALL modified & pruned
-///   directories -> local `preRestore` undo manifest -> `restore-journal.json` (`promotingPreRestore`).
-/// - **Phase-safe startup recovery:** `preparing` discards; `applying` verifies volumes & rolls back
-///   ONLY the journaled write-set with `createdPaths` SHA-256 provenance checks (or holds recovery
-///   locks if volume is unmounted/swapped); `promotingPreRestore` NEVER rolls back and idempotently
-///   promotes `preRestore` to `<vaultRoot>` while keeping local Undo usable offline.
+/// Safe, crash-recoverable, descriptor-bound, content-addressed Unified Save Vault (`docs/ARCHITECTURE.md` §7).
 public actor SaveVaultManager {
     private let repository: LibraryRepository
     private let sessionMonitor: ProcessSessionMonitor
@@ -170,6 +170,10 @@ public actor SaveVaultManager {
     private var vaultRootURL: URL
     private let deviceID: String
     private let nowProvider: @Sendable () -> Date
+
+    private var startupRecoveryCompleted = false
+    private var startupRecoveryRunning = false
+    private var startupRecoveryWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         repository: LibraryRepository,
@@ -191,8 +195,68 @@ public actor SaveVaultManager {
         vaultRootURL
     }
 
+    /// Directly sets the vault root (for tests simulating offline vault transitions without migration).
     public func setVaultRoot(_ newURL: URL) {
         vaultRootURL = newURL
+    }
+
+    /// Safely migrates ALL existing blobs and manifests from the current vault root to `newURL`
+    /// (with `F_FULLFSYNC` durability and SHA-256 verification) BEFORE switching `vaultRootURL`
+    /// so every existing snapshot stays 100% restorable after changing vault location.
+    public func migrateVaultRoot(to newURL: URL) async throws -> Int {
+        await ensureStartupRecoveryCompleted()
+        let oldRoot = vaultRootURL
+        let oldNorm = oldRoot.standardizedFileURL.path
+        let newNorm = newURL.standardizedFileURL.path
+        if oldNorm == newNorm { return 0 }
+
+        guard DurableFileIO.isTargetVolumeMounted(forPath: newNorm) else {
+            throw SaveVaultError.vaultUnavailable(newNorm)
+        }
+
+        let fm = FileManager.default
+        try DurableFileIO.createDirectoryDurably(at: newURL, mode: 0o755)
+        var migratedCount = 0
+
+        // 1. Copy and SHA-256 verify all blobs
+        let oldBlobs = oldRoot.appendingPathComponent("blobs", isDirectory: true)
+        if fm.fileExists(atPath: oldBlobs.path),
+           let enumerator = fm.enumerator(at: oldBlobs, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            while let item = enumerator.nextObject() as? URL {
+                guard let vals = try? item.resourceValues(forKeys: [.isRegularFileKey]),
+                      vals.isRegularFile == true else { continue }
+                let sha = item.lastPathComponent
+                let data = try Data(contentsOf: item)
+                let actual = DurableFileIO.sha256Data(data)
+                guard actual == sha else {
+                    throw SaveVaultError.corruptedBlob(sha256: sha, actual: actual)
+                }
+                try storeBlobDurably(data: data, sha256: sha, inRoot: newURL)
+                _ = try loadAndVerifyBlob(sha256: sha, fromRoot: newURL)
+                migratedCount += 1
+            }
+        }
+
+        // 2. Copy all manifests durably
+        let oldManifests = oldRoot.appendingPathComponent("manifests", isDirectory: true)
+        if fm.fileExists(atPath: oldManifests.path),
+           let enumerator = fm.enumerator(at: oldManifests, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) {
+            let basePrefix = oldManifests.standardizedFileURL.path + "/"
+            while let item = enumerator.nextObject() as? URL {
+                guard let vals = try? item.resourceValues(forKeys: [.isRegularFileKey]),
+                      vals.isRegularFile == true else { continue }
+                let itemPath = item.standardizedFileURL.path
+                guard itemPath.hasPrefix(basePrefix) else { continue }
+                let rel = String(itemPath.dropFirst(basePrefix.count))
+                let dest = newURL.appendingPathComponent("manifests/\(rel)", isDirectory: false)
+                let data = try Data(contentsOf: item)
+                try DurableFileIO.atomicWriteDurable(data, to: dest, mode: 0o644)
+                migratedCount += 1
+            }
+        }
+
+        vaultRootURL = newURL
+        return migratedCount
     }
 
     public func vaultStats() -> SaveVaultStats {
@@ -222,6 +286,17 @@ public actor SaveVaultManager {
         return SaveVaultStats(vaultPath: vaultRootURL.path, isAvailable: true, blobCount: count, totalBytes: bytes)
     }
 
+    public func ensureStartupRecoveryCompleted() async {
+        if startupRecoveryCompleted { return }
+        if startupRecoveryRunning {
+            await withCheckedContinuation { continuation in
+                startupRecoveryWaiters.append(continuation)
+            }
+            return
+        }
+        _ = await reconcilePendingRecoveriesOnStartup()
+    }
+
     // MARK: - Snapshot Creation (Write Settling + Content-Addressed Deduplication)
 
     public func createSnapshot(
@@ -231,6 +306,7 @@ public actor SaveVaultManager {
         note: String? = nil,
         settleMilliseconds: UInt64 = 500
     ) async throws -> SnapshotOutcome {
+        await ensureStartupRecoveryCompleted()
         guard !savePlan.specs.isEmpty else {
             throw SaveVaultError.noSaveRootsConfigured
         }
@@ -265,7 +341,6 @@ public actor SaveVaultManager {
         note: String?,
         settleMilliseconds: UInt64
     ) async throws -> SnapshotOutcome {
-
         guard DurableFileIO.isTargetVolumeMounted(forPath: vaultRootURL.path) else {
             throw SaveVaultError.vaultUnavailable(vaultRootURL.path)
         }
@@ -279,6 +354,7 @@ public actor SaveVaultManager {
         var fileEntries: [SaveManifestFileEntry] = []
 
         for spec in savePlan.specs {
+            // Symlink-resolved mount & dangling-symlink check: unmounted external drive OR dangling symlink -> `.unavailable`!
             if !DurableFileIO.isTargetVolumeMounted(forPath: spec.path) {
                 rootEntries.append(SaveManifestRootEntry(
                     rootID: spec.rootID,
@@ -307,6 +383,20 @@ public actor SaveVaultManager {
             }
 
             let canonicalRoot = URL(fileURLWithPath: spec.path).resolvingSymlinksInPath().standardizedFileURL.path
+            // Also verify resolved canonical path is mounted!
+            if !DurableFileIO.isTargetVolumeMounted(forPath: canonicalRoot) {
+                rootEntries.append(SaveManifestRootEntry(
+                    rootID: spec.rootID,
+                    canonicalPath: canonicalRoot,
+                    isolation: spec.isolation,
+                    status: .unavailable,
+                    fileCount: 0,
+                    totalBytes: 0,
+                    globPatterns: spec.globPatterns
+                ))
+                continue
+            }
+
             let discovered = try enumerateSafeFiles(inCanonicalRoot: canonicalRoot, globPatterns: spec.globPatterns)
 
             if discovered.isEmpty {
@@ -379,7 +469,6 @@ public actor SaveVaultManager {
         let manifestData = try Self.encodeManifest(manifest)
         let manifestJSON = String(decoding: manifestData, as: UTF8.self)
 
-        // Write manifest durably to `<vaultRoot>/manifests/<gameID>/<snapshotID>.json`
         let manifestURL = vaultManifestURL(gameID: gameID, snapshotID: snapshotID, inRoot: vaultRootURL)
         try DurableFileIO.atomicWriteDurable(manifestData, to: manifestURL, mode: 0o644)
 
@@ -401,55 +490,113 @@ public actor SaveVaultManager {
         return .created(record)
     }
 
-    // MARK: - Journaled Multi-Root Restore (Exact 10-Step Protocol)
+    // MARK: - Journaled Multi-Root Restore (Approved-Root Bound, Descriptor-Bound, 10-Step Protocol)
+
+    private struct ApprovedRestoreRoot {
+        let rootID: String
+        let approvedPath: String
+        let isolation: SaveIsolationMode
+        let globPatterns: [String]
+        let snapshotStatus: SaveRootStatus
+    }
 
     public func restoreSnapshot(
         _ snapshot: SaveSnapshotRecord,
+        approvedSavePlan: ResolvedSavePlan,
         faultInjection: RestoreFaultInjection = .none
     ) async throws -> RestoreOutcome {
+        await ensureStartupRecoveryCompleted()
         guard let manifest = snapshot.decodedManifest else {
             throw SaveVaultError.missingManifest(snapshot.id)
         }
 
-        // Step 2 (pre-filter): restore ONLY `.captured` roots and `.gameScoped` `.empty` roots;
-        // SKIP any root with snapshot `status == .unavailable`!
-        let eligibleRoots = manifest.roots.filter { root in
-            switch root.status {
-            case .captured: return true
-            case .empty: return root.isolation == .gameScoped
-            case .unavailable: return false
-            }
+        // Safety snapshots (`.preRestore`) hold ONLY the original inverse write-set, NOT a full-root snapshot!
+        // Route them through the inverse write-set undo path so ordinary full-root pruning can NEVER delete
+        // out-of-scope files!
+        if snapshot.trigger == .preRestore, let undoSet = manifest.undoWriteSet {
+            let undoRes = try await executeInverseWriteSetUndo(
+                gameID: snapshot.gameID,
+                undoSet: undoSet,
+                approvedSavePlan: approvedSavePlan,
+                blobSourceRoot: vaultRootURL,
+                usedLocalRecoveryCopy: false,
+                faultInjection: faultInjection
+            )
+            return RestoreOutcome(
+                restoreID: undoSet.sourceRestoreID,
+                preRestoreSnapshotID: undoRes.undoSnapshotID ?? snapshot.id,
+                restoredFileCount: undoRes.restoredFileCount,
+                prunedFileCount: undoRes.deletedCreatedFileCount,
+                promotedToVault: true
+            )
         }
-        guard !eligibleRoots.isEmpty else {
+
+        // Bind EVERY eligible manifest `rootID` strictly to its approved machine-local `SavePathSpec`!
+        // (Guarantees cross-Mac iCloud Vault portability AND blocks tampered manifest paths like `~/.ssh`!)
+        let specByRootID = Dictionary(uniqueKeysWithValues: approvedSavePlan.specs.map { ($0.rootID, $0) })
+        var approvedRoots: [ApprovedRestoreRoot] = []
+        for root in manifest.roots {
+            if root.status == .unavailable { continue }
+            guard let spec = specByRootID[root.rootID] else {
+                throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
+            }
+            if root.status == .empty && spec.isolation != .gameScoped {
+                continue
+            }
+            approvedRoots.append(ApprovedRestoreRoot(
+                rootID: spec.rootID,
+                approvedPath: spec.path,
+                isolation: spec.isolation,
+                globPatterns: spec.globPatterns,
+                snapshotStatus: root.status
+            ))
+        }
+        guard !approvedRoots.isEmpty else {
             throw SaveVaultError.noSaveRootsConfigured
         }
 
         let restoreID = UUID().uuidString.lowercased()
         let lockOwner = "restore-\(restoreID)"
 
-        // Step 1: Acquire game + shared-container locks!
+        // Step 1: Acquire game + shared-container locks on approved local roots!
         try await sessionMonitor.acquireExternalLock(
             ownerID: lockOwner,
             gameID: snapshot.gameID,
-            protectedSaveRoots: eligibleRoots.map(\.canonicalPath)
+            protectedSaveRoots: approvedRoots.map(\.approvedPath)
         )
-        var lockHeld = true
+        var lockOwnerActive: String? = lockOwner
+
         func releaseRestoreLockIfHeld() async {
-            if lockHeld {
-                lockHeld = false
-                await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
+            if let owner = lockOwnerActive {
+                lockOwnerActive = nil
+                await sessionMonitor.releaseExternalLock(ownerID: owner)
+            }
+        }
+
+        func upgradeRestoreLockToPendingRecovery(roots: [String]) async {
+            if let owner = lockOwnerActive {
+                lockOwnerActive = nil
+                await sessionMonitor.upgradeExternalLockToPendingRecovery(
+                    fromOwnerID: owner,
+                    toOwnerID: "recovery-\(restoreID)",
+                    gameID: snapshot.gameID,
+                    protectedSaveRoots: roots
+                )
             }
         }
 
         do {
-            return try await performRestoreSnapshot(
+            let outcome = try await performRestoreSnapshot(
                 snapshot: snapshot,
                 manifest: manifest,
-                eligibleRoots: eligibleRoots,
+                approvedRoots: approvedRoots,
                 restoreID: restoreID,
                 faultInjection: faultInjection,
-                releaseLockNow: releaseRestoreLockIfHeld
+                releaseLockNow: releaseRestoreLockIfHeld,
+                upgradeLockToRecovery: upgradeRestoreLockToPendingRecovery
             )
+            await releaseRestoreLockIfHeld()
+            return outcome
         } catch {
             await releaseRestoreLockIfHeld()
             throw error
@@ -459,44 +606,55 @@ public actor SaveVaultManager {
     private func performRestoreSnapshot(
         snapshot: SaveSnapshotRecord,
         manifest: SaveSnapshotManifest,
-        eligibleRoots: [SaveManifestRootEntry],
+        approvedRoots: [ApprovedRestoreRoot],
         restoreID: String,
         faultInjection: RestoreFaultInjection,
-        releaseLockNow: () async -> Void
+        releaseLockNow: () async -> Void,
+        upgradeLockToRecovery: ([String]) async -> Void
     ) async throws -> RestoreOutcome {
-
-        // Step 2: Verify every target root is mounted, create dir if needed, open held FD + non-nil volumeUUID!
         let fm = FileManager.default
+
+        // Step 2a (PRE-FLIGHT BEFORE creating ANY missing root directories!):
+        // Verify all target volumes are mounted, validate EVERY manifest relative path & symlink safety,
+        // and verify EVERY referenced blob exists locally (not evicted `.icloud`) and passes SHA-256!
+        let eligibleRootIDs = Set(approvedRoots.map(\.rootID))
+        let targetFiles = manifest.files.filter { eligibleRootIDs.contains($0.rootID) }
+        var verifiedTargetBlobs: [String: Data] = [:]
+
+        for root in approvedRoots {
+            guard DurableFileIO.isTargetVolumeMounted(forPath: root.approvedPath) else {
+                throw DurableIOError.volumeUnmounted(path: root.approvedPath)
+            }
+        }
+        let rootByID = Dictionary(uniqueKeysWithValues: approvedRoots.map { ($0.rootID, $0) })
+        for file in targetFiles {
+            _ = try DurableFileIO.validatedRelativeComponents(file.relativePath)
+            if let root = rootByID[file.rootID], fm.fileExists(atPath: root.approvedPath) {
+                let resolved = URL(fileURLWithPath: root.approvedPath).resolvingSymlinksInPath().standardizedFileURL.path
+                _ = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: resolved)
+            }
+            if verifiedTargetBlobs[file.blobSHA256] == nil {
+                verifiedTargetBlobs[file.blobSHA256] = try loadAndVerifyBlob(sha256: file.blobSHA256, fromRoot: vaultRootURL)
+            }
+        }
+
+        // Step 2b: Now durably create any missing live root directories (`F_FULLFSYNC`ing their parents!)
+        // and open & hold `O_RDONLY | O_DIRECTORY` descriptors pinned to non-nil `volumeUUID`s!
         var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
         defer {
             for desc in heldDescriptors.values { desc.close() }
         }
-        for root in eligibleRoots {
-            guard DurableFileIO.isTargetVolumeMounted(forPath: root.canonicalPath) else {
-                throw DurableIOError.volumeUnmounted(path: root.canonicalPath)
+        for root in approvedRoots {
+            if !fm.fileExists(atPath: root.approvedPath) {
+                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: root.approvedPath, isDirectory: true), mode: 0o755)
             }
-            try fm.createDirectory(atPath: root.canonicalPath, withIntermediateDirectories: true)
-            let desc = try HeldDirectoryDescriptor(directoryPath: root.canonicalPath)
+            let desc = try HeldDirectoryDescriptor(directoryPath: root.approvedPath)
             heldDescriptors[root.rootID] = desc
         }
 
-        // Step 3 & Step 4: Validate EVERY manifest entry path confinement AND verify EVERY referenced blob
-        // exists locally (not evicted `.icloud`) and passes SHA-256 BEFORE modifying any live file!
-        let eligibleRootIDs = Set(eligibleRoots.map(\.rootID))
-        let targetFiles = manifest.files.filter { eligibleRootIDs.contains($0.rootID) }
-        var verifiedTargetBlobs: [String: Data] = [:]
-
-        for file in targetFiles {
-            guard let desc = heldDescriptors[file.rootID] else { continue }
-            _ = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: desc.canonicalPath)
-            if verifiedTargetBlobs[file.blobSHA256] == nil {
-                let blobData = try loadAndVerifyBlob(sha256: file.blobSHA256, fromRoot: vaultRootURL)
-                verifiedTargetBlobs[file.blobSHA256] = blobData
-            }
-        }
-
-        // Step 5: Compute exact planned write-set (`overwrittenPaths`, `prunedPaths`, `createdPaths`)
-        // and store durable local `preRestore` safety blobs inside strictly local `RestoreRecovery/<restoreId>/`!
+        // Step 5: Compute exact planned write-set using FILESYSTEM IDENTITY `(st_dev, st_ino)` (so case-insensitive
+        // APFS `Slot.sav` vs `slot.sav` is NEVER misclassified as overwrite + prune!), and durably store
+        // local `preRestore` safety blobs in strictly local `RestoreRecovery/<restoreId>/` (`0700`)!
         let recoveryDir = paths.restoreRecoveryDirectory.appendingPathComponent(restoreID, isDirectory: true)
         try ensureRecoveryDirectory0700(recoveryDir)
 
@@ -507,37 +665,48 @@ public actor SaveVaultManager {
         var preRestoreRootEntries: [SaveManifestRootEntry] = []
         var preRestoreAllFiles: [SaveManifestFileEntry] = []
 
-        for root in eligibleRoots {
+        for root in approvedRoots {
             guard let desc = heldDescriptors[root.rootID] else { continue }
             let liveFiles = try enumerateSafeFiles(inCanonicalRoot: desc.canonicalPath, globPatterns: root.globPatterns)
-            let liveByRel = Dictionary(uniqueKeysWithValues: liveFiles.map { ($0.relativePath, $0.url) })
             let rootTargetFiles = targetFiles.filter { $0.rootID == root.rootID }
-            let targetRelSet = Set(rootTargetFiles.map(\.relativePath))
+
+            // Map every existing target path's filesystem `(st_dev, st_ino)` -> planned target SHA-256!
+            var targetIdentityToSHA: [FileSystemIdentity: String] = [:]
+            var targetRelToSHA: [String: String] = [:]
+            for tf in rootTargetFiles {
+                targetRelToSHA[tf.relativePath] = tf.blobSHA256
+                if let fid = try desc.fileIdentity(forRelativePath: tf.relativePath) {
+                    targetIdentityToSHA[fid] = tf.blobSHA256
+                }
+            }
 
             var rootLiveEntries: [SaveManifestFileEntry] = []
             var rootLiveBytes: Int64 = 0
 
-            // Backup every live file that will be overwritten OR pruned into local recovery storage!
-            for (relPath, fileURL) in liveByRel.sorted(by: { $0.key < $1.key }) {
-                let isOverwritten = targetRelSet.contains(relPath)
+            for item in liveFiles {
+                let liveIdentity = try desc.fileIdentity(forRelativePath: item.relativePath)
+                let matchedTargetSHA: String? = targetRelToSHA[item.relativePath]
+                    ?? liveIdentity.flatMap { targetIdentityToSHA[$0] }
+                let isOverwritten = matchedTargetSHA != nil
                 let isPruned = !isOverwritten && root.isolation == .gameScoped
                 guard isOverwritten || isPruned else { continue }
 
-                try DurableFileIO.assertLocalAndMaterialized(at: fileURL)
-                let data = try Data(contentsOf: fileURL)
+                try DurableFileIO.assertLocalAndMaterialized(at: item.url)
+                let data = try Data(contentsOf: item.url)
                 let sha = DurableFileIO.sha256Data(data)
                 try storeBlobDurably(data: data, sha256: sha, inRoot: recoveryDir)
 
-                let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+                let attrs = try fm.attributesOfItem(atPath: item.url.path)
                 let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
                 let perms = (attrs[.posixPermissions] as? NSNumber)?.uint16Value
                 let entry = SaveManifestFileEntry(
                     rootID: root.rootID,
-                    relativePath: relPath,
+                    relativePath: item.relativePath,
                     blobSHA256: sha,
                     byteSize: Int64(data.count),
                     modifiedAt: mtime,
-                    posixPermissions: perms
+                    posixPermissions: perms,
+                    restoredSHA256: matchedTargetSHA
                 )
                 if isOverwritten {
                     overwrittenPaths.append(entry)
@@ -549,13 +718,16 @@ public actor SaveVaultManager {
                 rootLiveBytes += Int64(data.count)
             }
 
-            // Record every file that will be newly created by this restore!
-            for targetFile in rootTargetFiles where liveByRel[targetFile.relativePath] == nil {
-                createdPaths.append(SaveCreatedFileRecord(
-                    rootID: root.rootID,
-                    relativePath: targetFile.relativePath,
-                    restoredSHA256: targetFile.blobSHA256
-                ))
+            // Record every target file that does NOT currently exist (checking filesystem identity for APFS case-insensitivity!)
+            for tf in rootTargetFiles {
+                let existsLive = (try desc.fileIdentity(forRelativePath: tf.relativePath)) != nil
+                if !existsLive {
+                    createdPaths.append(SaveCreatedFileRecord(
+                        rootID: root.rootID,
+                        relativePath: tf.relativePath,
+                        restoredSHA256: tf.blobSHA256
+                    ))
+                }
             }
 
             journalRoots.append(RestoreJournalRootRecord(
@@ -572,12 +744,13 @@ public actor SaveVaultManager {
                 isolation: root.isolation,
                 status: rootLiveEntries.isEmpty ? .empty : .captured,
                 fileCount: rootLiveEntries.count,
-                totalBytes: rootLiveBytes
+                totalBytes: rootLiveBytes,
+                globPatterns: root.globPatterns
             ))
         }
 
-        // Flush `RestoreRecovery/<restoreId>/blobs` dir hierarchy
-        try DurableFileIO.syncDirectory(atPath: recoveryDir.path)
+        // Flush `RestoreRecovery/<restoreId>` and its `blobs/` hierarchy durably!
+        try syncRecoveryBlobHierarchy(in: recoveryDir)
 
         let now = nowProvider()
         let preRestoreSnapshotID = UUID().uuidString.lowercased()
@@ -601,67 +774,43 @@ public actor SaveVaultManager {
         )
         try writeJournalDurably(journal, to: journalURL)
 
-        // Step 7: Transition journal to `applying` (`F_FULLFSYNC`), re-verify every held FD's volumeUUID,
-        // and apply writes & gameScoped prunes!
+        // Step 7: Transition journal to `applying` (`F_FULLFSYNC`), re-verify every held FD's volumeUUID + inode,
+        // and apply ALL writes & `.gameScoped` prunes strictly through the held directory descriptors!
         journal.phase = .applying
         try writeJournalDurably(journal, to: journalURL)
 
-        var writtenLiveFilePaths: [String] = []
-        var modifiedDirectories: Set<String> = []
-
+        var appliedCount = 0
         do {
             for desc in heldDescriptors.values {
                 try desc.verifyVolumeUnchanged()
             }
 
-            var writeIndex = 0
             for file in targetFiles {
                 guard let desc = heldDescriptors[file.rootID],
                       let blobData = verifiedTargetBlobs[file.blobSHA256] else { continue }
-                try desc.verifyVolumeUnchanged()
-
-                let destURL = try DurableFileIO.validatedFileURL(relativePath: file.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                let parentURL = destURL.deletingLastPathComponent()
-                let createdParents = try createConfinedIntermediateDirectories(from: desc.canonicalPath, to: parentURL.path)
-                for dir in createdParents { modifiedDirectories.insert(dir) }
-                modifiedDirectories.insert(parentURL.path)
-
                 let mode: mode_t = file.posixPermissions.map { mode_t($0) } ?? 0o644
-                try writeTempAndRenameWithoutFinalSync(data: blobData, to: destURL, mode: mode)
-                writtenLiveFilePaths.append(destURL.path)
-                writeIndex += 1
+                try desc.writeFileAtomicallyDurable(relativePath: file.relativePath, data: blobData, mode: mode)
+                appliedCount += 1
 
-                if faultInjection == .failDuringApplyAfterFirstWrite && writeIndex == 1 {
+                if (faultInjection == .failDuringApplyAfterFirstWrite || faultInjection == .failDuringApplyAndRollback) && appliedCount == 1 {
                     throw SaveVaultError.injectedFault("Simulated I/O failure mid-apply after first file write.")
                 }
             }
 
-            // Prune extra post-snapshot files strictly inside `.gameScoped` roots
+            // Prune extra post-snapshot files strictly inside `.gameScoped` roots via `unlinkat` + parent dir F_FULLFSYNC!
             for pruned in prunedPaths {
                 guard let desc = heldDescriptors[pruned.rootID] else { continue }
-                try desc.verifyVolumeUnchanged()
-                let targetURL = try DurableFileIO.validatedFileURL(relativePath: pruned.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                let parentPath = targetURL.deletingLastPathComponent().path
-                if fm.fileExists(atPath: targetURL.path) {
-                    try fm.removeItem(at: targetURL)
-                    modifiedDirectories.insert(parentPath)
-                }
+                _ = try desc.unlinkFileDurable(relativePath: pruned.relativePath)
             }
 
             // Step 8 (DURABLE FLUSH ORDER & COMMIT POINT — `applying` -> `promotingPreRestore`):
-            // 8a. Flush EVERY restored live file (`F_FULLFSYNC`, fallback `fsync`).
-            for liveFilePath in writtenLiveFilePaths {
-                try DurableFileIO.syncFile(atPath: liveFilePath)
-            }
-            // 8b. Flush EVERY directory whose entries changed — INCLUDING parent directories affected ONLY by unlinks!
-            for dirPath in modifiedDirectories.sorted() {
-                try DurableFileIO.syncDirectory(atPath: dirPath)
-            }
+            // Every written file and every modified/pruned parent directory was F_FULLFSYNC'd above;
+            // also F_FULLFSYNC every held root directory descriptor now.
             for desc in heldDescriptors.values {
                 try desc.fullFsync()
             }
 
-            // 8c. Write & flush the local `preRestore` undo manifest recording the exact inverse write-set!
+            // Write & flush the local `preRestore` undo manifest recording exact inverse write-set + original volumeUUIDs!
             let undoWriteSet = SaveUndoWriteSet(
                 sourceRestoreID: restoreID,
                 restoredFromSnapshotID: snapshot.id,
@@ -669,6 +818,7 @@ public actor SaveVaultManager {
                     SaveUndoRootInfo(
                         rootID: $0.rootID,
                         canonicalPath: $0.canonicalPath,
+                        volumeUUID: $0.volumeUUID,
                         isolation: $0.isolation,
                         hadPreExistingFiles: $0.hadPreExistingFiles
                     )
@@ -691,7 +841,7 @@ public actor SaveVaultManager {
             let localUndoManifestURL = recoveryDir.appendingPathComponent("pre-restore-manifest.json")
             try DurableFileIO.atomicWriteDurable(preRestoreManifestData, to: localUndoManifestURL, mode: 0o600)
 
-            // 8d. Atomically replace + flush `restore-journal.json` to `promotingPreRestore`!
+            // Atomically replace + flush `restore-journal.json` to `promotingPreRestore`!
             // THIS IS THE DURABLE COMMIT POINT OF THE RESTORE!
             journal.phase = .promotingPreRestore
             try writeJournalDurably(journal, to: journalURL)
@@ -701,12 +851,11 @@ public actor SaveVaultManager {
             heldDescriptors.removeAll()
             await releaseLockNow()
 
-            // Fault injection: simulate hard process kill right after commit point before vault promotion!
             if faultInjection == .crashDuringPromotingPreRestore {
                 return RestoreOutcome(
                     restoreID: restoreID,
                     preRestoreSnapshotID: preRestoreSnapshotID,
-                    restoredFileCount: writtenLiveFilePaths.count,
+                    restoredFileCount: appliedCount,
                     prunedFileCount: prunedPaths.count,
                     promotedToVault: false
                 )
@@ -728,29 +877,56 @@ public actor SaveVaultManager {
             return RestoreOutcome(
                 restoreID: restoreID,
                 preRestoreSnapshotID: preRestoreSnapshotID,
-                restoredFileCount: writtenLiveFilePaths.count,
+                restoredFileCount: appliedCount,
                 prunedFileCount: prunedPaths.count,
                 promotedToVault: promoted
             )
         } catch {
-            // Mid-apply failure -> check if ALL roots still match their journaled `volumeUUID`!
-            let volumesMatch = verifyAllJournalVolumesMatch(journal: journal)
-            if volumesMatch {
-                // Safe to roll back ONLY the exact journaled write-set with `createdPaths` SHA-256 check!
-                _ = try? rollbackApplyingJournal(journal: journal, recoveryDir: recoveryDir)
-                journal.phase = .rolledBack
-                try? writeJournalDurably(journal, to: journalURL)
-                try? fm.removeItem(at: recoveryDir)
+            // Guard: if the journal rename to `promotingPreRestore` already landed on disk before a post-rename
+            // sync error, NEVER roll back a committed restore!
+            if let diskData = try? Data(contentsOf: journalURL),
+               let diskJournal = try? Self.decodeJournal(diskData),
+               diskJournal.phase == .promotingPreRestore {
+                for desc in heldDescriptors.values { desc.close() }
+                heldDescriptors.removeAll()
+                await releaseLockNow()
+                return RestoreOutcome(
+                    restoreID: restoreID,
+                    preRestoreSnapshotID: preRestoreSnapshotID,
+                    restoredFileCount: appliedCount,
+                    prunedFileCount: prunedPaths.count,
+                    promotedToVault: false
+                )
+            }
+
+            for desc in heldDescriptors.values { desc.close() }
+            heldDescriptors.removeAll()
+
+            // Mid-apply failure -> ONLY roll back if ALL journaled volumes still match, AND ONLY delete
+            // `recoveryDir` if BOTH rollback AND writing `.rolledBack` succeed with ZERO errors!
+            if verifyAllJournalVolumesMatch(journal: journal) {
+                do {
+                    try rollbackApplyingJournal(
+                        journal: journal,
+                        recoveryDir: recoveryDir,
+                        injectFailure: faultInjection == .failDuringApplyAndRollback
+                    )
+                    journal.phase = .rolledBack
+                    try writeJournalDurably(journal, to: journalURL)
+                    try? fm.removeItem(at: recoveryDir)
+                } catch let rollbackErr {
+                    // Rollback OR terminal journal write failed!
+                    // PRESERVE `recoveryDir`, KEEP journal in `.applying`, and ATOMICALLY upgrade lock to pending recovery!
+                    await upgradeLockToRecovery(journalRoots.map(\.canonicalPath))
+                    throw SaveVaultError.rollbackIncompleteRecoveryPending(
+                        restoreID: restoreID,
+                        reason: rollbackErr.localizedDescription
+                    )
+                }
                 throw SaveVaultError.restoreFailedAndRolledBack(underlying: error.localizedDescription)
             } else {
-                // Volume unmounted/swapped mid-restore -> leave journal in `applying` AND keep recovery lock held!
-                await releaseLockNow()
-                try? await sessionMonitor.acquireExternalLock(
-                    ownerID: "recovery-\(restoreID)",
-                    gameID: snapshot.gameID,
-                    protectedSaveRoots: journalRoots.map(\.canonicalPath),
-                    isPendingRecovery: true
-                )
+                // Volume unmounted/swapped mid-restore -> leave journal in `.applying` & ATOMICALLY upgrade lock!
+                await upgradeLockToRecovery(journalRoots.map(\.canonicalPath))
                 throw SaveVaultError.restoreDeferredVolumeMismatch(
                     restoreID: restoreID,
                     reason: error.localizedDescription
@@ -759,75 +935,173 @@ public actor SaveVaultManager {
         }
     }
 
-    // MARK: - One-Click Inverse-Write-Set Undo Restore (Works Even Offline!)
+    // MARK: - One-Click Inverse-Write-Set Undo Restore (Consumed Durably, Newest Across Local & Vault!)
 
-    public func undoLastRestore(for gameID: String, gameTitle: String = "Game") async throws -> UndoRestoreOutcome {
-        // 1. Prefer any unpromoted local `promotingPreRestore` copy first (works even when `<vaultRoot>` is offline!)
-        let localPending = pendingLocalUndosInternal(for: gameID).sorted { $0.journal.createdAt > $1.journal.createdAt }
-        if let local = localPending.first,
-           let undoSet = local.manifest.undoWriteSet {
+    /// Returns true if `gameID` has at least one unconsumed `preRestore` (local offline OR promoted in SQLite).
+    public func hasUnconsumedUndo(for gameID: String) async -> Bool {
+        (try? await selectNewestUnconsumedUndoCandidate(for: gameID)) != nil
+    }
+
+    private enum UndoCandidateSource {
+        case localRecovery(LocalUndoBundle)
+        case promotedVault(SaveSnapshotRecord, SaveUndoWriteSet)
+    }
+
+    private struct UndoCandidate {
+        let createdAt: Date
+        let sourceRestoreID: String
+        let source: UndoCandidateSource
+    }
+
+    private func consumedRestoreIDs(for gameID: String) async throws -> Set<String> {
+        let snapshots = try await repository.fetchSaveSnapshots(gameID: gameID)
+        var consumed: Set<String> = []
+        for snap in snapshots where snap.trigger == .undo {
+            if let id = snap.decodedManifest?.undidRestoreID {
+                consumed.insert(id)
+            }
+        }
+        return consumed
+    }
+
+    private func selectNewestUnconsumedUndoCandidate(for gameID: String) async throws -> UndoCandidate? {
+        let consumed = try await consumedRestoreIDs(for: gameID)
+        var candidates: [UndoCandidate] = []
+
+        for local in pendingLocalUndosInternal(for: gameID) {
+            guard let undoSet = local.manifest.undoWriteSet,
+                  !consumed.contains(undoSet.sourceRestoreID) else { continue }
+            candidates.append(UndoCandidate(
+                createdAt: local.journal.createdAt,
+                sourceRestoreID: undoSet.sourceRestoreID,
+                source: .localRecovery(local)
+            ))
+        }
+
+        let snapshots = try await repository.fetchSaveSnapshots(gameID: gameID)
+        for snap in snapshots where snap.trigger == .preRestore {
+            guard let undoSet = snap.decodedManifest?.undoWriteSet,
+                  !consumed.contains(undoSet.sourceRestoreID) else { continue }
+            candidates.append(UndoCandidate(
+                createdAt: snap.createdAt,
+                sourceRestoreID: undoSet.sourceRestoreID,
+                source: .promotedVault(snap, undoSet)
+            ))
+        }
+
+        return candidates.max(by: { $0.createdAt < $1.createdAt })
+    }
+
+    public func undoLastRestore(
+        for gameID: String,
+        gameTitle: String = "Game",
+        approvedSavePlan: ResolvedSavePlan? = nil,
+        faultInjection: RestoreFaultInjection = .none
+    ) async throws -> UndoRestoreOutcome {
+        await ensureStartupRecoveryCompleted()
+        guard let candidate = try await selectNewestUnconsumedUndoCandidate(for: gameID) else {
+            throw SaveVaultError.noUndoAvailable(gameTitle)
+        }
+
+        switch candidate.source {
+        case let .localRecovery(local):
+            guard let undoSet = local.manifest.undoWriteSet else {
+                throw SaveVaultError.noUndoAvailable(gameTitle)
+            }
             let outcome = try await executeInverseWriteSetUndo(
                 gameID: gameID,
                 undoSet: undoSet,
+                approvedSavePlan: approvedSavePlan,
                 blobSourceRoot: local.recoveryDir,
-                usedLocalRecoveryCopy: true
+                usedLocalRecoveryCopy: true,
+                faultInjection: faultInjection
             )
-            // After a successful local undo, mark the local recovery dir committed and remove it so it isn't re-applied.
+            // Durably retire the local `promotingPreRestore` directory so it cannot be replayed!
             var finishedJournal = local.journal
             finishedJournal.phase = .committed
             try? writeJournalDurably(finishedJournal, to: local.recoveryDir.appendingPathComponent("restore-journal.json"))
             try? FileManager.default.removeItem(at: local.recoveryDir)
             return outcome
-        }
 
-        // 2. Otherwise use the latest user-visible `.preRestore` snapshot promoted into SQLite + `<vaultRoot>`
-        let snapshots = try await repository.fetchSaveSnapshots(gameID: gameID)
-        guard let latestPreRestore = snapshots.first(where: { $0.trigger == .preRestore }),
-              let manifest = latestPreRestore.decodedManifest,
-              let undoSet = manifest.undoWriteSet else {
-            throw SaveVaultError.noUndoAvailable(gameTitle)
+        case let .promotedVault(_, undoSet):
+            guard DurableFileIO.isTargetVolumeMounted(forPath: vaultRootURL.path) else {
+                throw SaveVaultError.vaultUnavailable(vaultRootURL.path)
+            }
+            return try await executeInverseWriteSetUndo(
+                gameID: gameID,
+                undoSet: undoSet,
+                approvedSavePlan: approvedSavePlan,
+                blobSourceRoot: vaultRootURL,
+                usedLocalRecoveryCopy: false,
+                faultInjection: faultInjection
+            )
         }
-
-        guard DurableFileIO.isTargetVolumeMounted(forPath: vaultRootURL.path) else {
-            throw SaveVaultError.vaultUnavailable(vaultRootURL.path)
-        }
-
-        return try await executeInverseWriteSetUndo(
-            gameID: gameID,
-            undoSet: undoSet,
-            blobSourceRoot: vaultRootURL,
-            usedLocalRecoveryCopy: false
-        )
     }
 
     private func executeInverseWriteSetUndo(
         gameID: String,
         undoSet: SaveUndoWriteSet,
+        approvedSavePlan: ResolvedSavePlan?,
         blobSourceRoot: URL,
-        usedLocalRecoveryCopy: Bool
+        usedLocalRecoveryCopy: Bool,
+        faultInjection: RestoreFaultInjection
     ) async throws -> UndoRestoreOutcome {
         let undoID = UUID().uuidString.lowercased()
         let lockOwner = "undo-\(undoID)"
 
-        // Include ALL roots in `undoSet.roots` (even `.sharedDirectory` roots that were empty before the restore!)
+        // Bind undo roots to approvedSavePlan if provided (preserving portability + preventing arbitrary writes)
+        let approvedByID = Dictionary(uniqueKeysWithValues: (approvedSavePlan?.specs ?? []).map { ($0.rootID, $0) })
+        let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String)] = try undoSet.roots.map { root in
+            if approvedSavePlan != nil {
+                guard let spec = approvedByID[root.rootID] else {
+                    throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
+                }
+                return (root, spec.path)
+            }
+            return (root, root.canonicalPath)
+        }
+
         try await sessionMonitor.acquireExternalLock(
             ownerID: lockOwner,
             gameID: gameID,
-            protectedSaveRoots: undoSet.roots.map(\.canonicalPath)
+            protectedSaveRoots: resolvedRoots.map(\.targetPath)
         )
+        var lockOwnerActive: String? = lockOwner
+
+        func releaseUndoLockIfHeld() async {
+            if let owner = lockOwnerActive {
+                lockOwnerActive = nil
+                await sessionMonitor.releaseExternalLock(ownerID: owner)
+            }
+        }
+
+        func upgradeUndoLockToPendingRecovery(roots: [String]) async {
+            if let owner = lockOwnerActive {
+                lockOwnerActive = nil
+                await sessionMonitor.upgradeExternalLockToPendingRecovery(
+                    fromOwnerID: owner,
+                    toOwnerID: "recovery-\(undoID)",
+                    gameID: gameID,
+                    protectedSaveRoots: roots
+                )
+            }
+        }
 
         do {
             let outcome = try await performInverseWriteSetUndo(
                 undoID: undoID,
                 gameID: gameID,
                 undoSet: undoSet,
+                resolvedRoots: resolvedRoots,
                 blobSourceRoot: blobSourceRoot,
-                usedLocalRecoveryCopy: usedLocalRecoveryCopy
+                usedLocalRecoveryCopy: usedLocalRecoveryCopy,
+                faultInjection: faultInjection,
+                upgradeLockToRecovery: upgradeUndoLockToPendingRecovery
             )
-            await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
+            await releaseUndoLockIfHeld()
             return outcome
         } catch {
-            await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
+            await releaseUndoLockIfHeld()
             throw error
         }
     }
@@ -836,57 +1110,78 @@ public actor SaveVaultManager {
         undoID: String,
         gameID: String,
         undoSet: SaveUndoWriteSet,
+        resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String)],
         blobSourceRoot: URL,
-        usedLocalRecoveryCopy: Bool
+        usedLocalRecoveryCopy: Bool,
+        faultInjection: RestoreFaultInjection,
+        upgradeLockToRecovery: ([String]) async -> Void
     ) async throws -> UndoRestoreOutcome {
         let fm = FileManager.default
-        var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
-        defer {
-            for desc in heldDescriptors.values { desc.close() }
-        }
-
-        for root in undoSet.roots {
-            guard DurableFileIO.isTargetVolumeMounted(forPath: root.canonicalPath) else {
-                throw DurableIOError.volumeUnmounted(path: root.canonicalPath)
-            }
-            try fm.createDirectory(atPath: root.canonicalPath, withIntermediateDirectories: true)
-            heldDescriptors[root.rootID] = try HeldDirectoryDescriptor(directoryPath: root.canonicalPath)
-        }
-
-        // Pre-verify EVERY blob needed for `overwrittenPaths` + `prunedPaths` BEFORE touching any live file!
         let filesToRestore = undoSet.overwrittenPaths + undoSet.prunedPaths
+
+        // Pre-flight BEFORE creating directories: validate volumes, paths, and verify ALL blobs!
+        for item in resolvedRoots {
+            guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
+                throw DurableIOError.volumeUnmounted(path: item.targetPath)
+            }
+        }
         var verifiedBlobs: [String: Data] = [:]
         for entry in filesToRestore {
-            guard let desc = heldDescriptors[entry.rootID] else { continue }
-            _ = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: desc.canonicalPath)
+            _ = try DurableFileIO.validatedRelativeComponents(entry.relativePath)
             if verifiedBlobs[entry.blobSHA256] == nil {
                 verifiedBlobs[entry.blobSHA256] = try loadAndVerifyBlob(sha256: entry.blobSHA256, fromRoot: blobSourceRoot)
             }
         }
         for created in undoSet.createdPaths {
-            guard let desc = heldDescriptors[created.rootID] else { continue }
-            _ = try DurableFileIO.validatedFileURL(relativePath: created.relativePath, insideCanonicalRoot: desc.canonicalPath)
+            _ = try DurableFileIO.validatedRelativeComponents(created.relativePath)
         }
 
-        // Journal the Undo operation locally (`RestoreRecovery/<undoID>/`) so Undo itself is crash-safe!
+        var heldDescriptors: [String: HeldDirectoryDescriptor] = [:]
+        defer {
+            for desc in heldDescriptors.values { desc.close() }
+        }
+        for item in resolvedRoots {
+            if !fm.fileExists(atPath: item.targetPath) {
+                try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: item.targetPath, isDirectory: true), mode: 0o755)
+            }
+            // Enforce original volumeUUID when recorded on the undo root!
+            heldDescriptors[item.root.rootID] = try HeldDirectoryDescriptor(
+                directoryPath: item.targetPath,
+                expectedVolumeUUID: item.root.volumeUUID
+            )
+        }
+
+        // Journal Undo locally (`RestoreRecovery/<undoID>/`) AND back up current pre-undo state for `.undo` snapshot!
         let undoRecoveryDir = paths.restoreRecoveryDirectory.appendingPathComponent(undoID, isDirectory: true)
         try ensureRecoveryDirectory0700(undoRecoveryDir)
+
         var undoBackupOverwritten: [SaveManifestFileEntry] = []
         var undoBackupPruned: [SaveManifestFileEntry] = []
         var undoCreated: [SaveCreatedFileRecord] = []
+        var eligibleOverwrittenRestores: [SaveManifestFileEntry] = []
+        var eligiblePrunedRestores: [SaveManifestFileEntry] = []
+        var eligibleDeletions: [SaveCreatedFileRecord] = []
+        var preservedConflicts: [String] = []
 
-        for entry in filesToRestore {
+        // 1. Check overwritten files: compare current live SHA-256 against `restoredSHA256` so user edits
+        //    made AFTER the restore are preserved (not silently overwritten)!
+        for entry in undoSet.overwrittenPaths {
             guard let desc = heldDescriptors[entry.rootID] else { continue }
-            let liveURL = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: desc.canonicalPath)
-            if fm.fileExists(atPath: liveURL.path) {
+            let liveSHA = try desc.sha256OfFile(relativePath: entry.relativePath)
+            if let liveSHA, let expectedPostRestoreSHA = entry.restoredSHA256, liveSHA != expectedPostRestoreSHA {
+                preservedConflicts.append(entry.relativePath)
+                continue
+            }
+            if liveSHA != nil {
+                let liveURL = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: desc.canonicalPath)
                 let liveData = try Data(contentsOf: liveURL)
-                let liveSHA = DurableFileIO.sha256Data(liveData)
-                try storeBlobDurably(data: liveData, sha256: liveSHA, inRoot: undoRecoveryDir)
+                let sha = DurableFileIO.sha256Data(liveData)
+                try storeBlobDurably(data: liveData, sha256: sha, inRoot: undoRecoveryDir)
                 let attrs = try fm.attributesOfItem(atPath: liveURL.path)
                 undoBackupOverwritten.append(SaveManifestFileEntry(
                     rootID: entry.rootID,
                     relativePath: entry.relativePath,
-                    blobSHA256: liveSHA,
+                    blobSHA256: sha,
                     byteSize: Int64(liveData.count),
                     modifiedAt: (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
                     posixPermissions: (attrs[.posixPermissions] as? NSNumber)?.uint16Value
@@ -898,17 +1193,33 @@ public actor SaveVaultManager {
                     restoredSHA256: entry.blobSHA256
                 ))
             }
+            eligibleOverwrittenRestores.append(entry)
         }
 
-        // Inspect which `createdPaths` actually match their restored SHA-256 and will be deleted by Undo
-        var eligibleDeletions: [(SaveCreatedFileRecord, URL)] = []
-        var preservedConflicts: [String] = []
+        // 2. Check pruned files: if a brand new file now exists at a pruned path with different content, preserve it!
+        for entry in undoSet.prunedPaths {
+            guard let desc = heldDescriptors[entry.rootID] else { continue }
+            if let liveSHA = try desc.sha256OfFile(relativePath: entry.relativePath) {
+                if liveSHA != entry.blobSHA256 {
+                    preservedConflicts.append(entry.relativePath)
+                    continue
+                }
+            } else {
+                undoCreated.append(SaveCreatedFileRecord(
+                    rootID: entry.rootID,
+                    relativePath: entry.relativePath,
+                    restoredSHA256: entry.blobSHA256
+                ))
+            }
+            eligiblePrunedRestores.append(entry)
+        }
+
+        // 3. Check `createdPaths`: delete ONLY when live SHA-256 still matches `restoredSHA256`!
         for created in undoSet.createdPaths {
             guard let desc = heldDescriptors[created.rootID] else { continue }
-            let fileURL = try DurableFileIO.validatedFileURL(relativePath: created.relativePath, insideCanonicalRoot: desc.canonicalPath)
-            guard fm.fileExists(atPath: fileURL.path) else { continue }
-            let currentHash = try DurableFileIO.sha256File(at: fileURL)
+            guard let currentHash = try desc.sha256OfFile(relativePath: created.relativePath) else { continue }
             if currentHash == created.restoredSHA256 {
+                let fileURL = try DurableFileIO.validatedFileURL(relativePath: created.relativePath, insideCanonicalRoot: desc.canonicalPath)
                 let liveData = try Data(contentsOf: fileURL)
                 try storeBlobDurably(data: liveData, sha256: currentHash, inRoot: undoRecoveryDir)
                 let attrs = try fm.attributesOfItem(atPath: fileURL.path)
@@ -920,13 +1231,25 @@ public actor SaveVaultManager {
                     modifiedAt: (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
                     posixPermissions: (attrs[.posixPermissions] as? NSNumber)?.uint16Value
                 ))
-                eligibleDeletions.append((created, fileURL))
+                eligibleDeletions.append(created)
             } else {
                 preservedConflicts.append(created.relativePath)
             }
         }
 
+        try syncRecoveryBlobHierarchy(in: undoRecoveryDir)
+
         let undoJournalURL = undoRecoveryDir.appendingPathComponent("restore-journal.json")
+        let undoRoots = resolvedRoots.compactMap { item -> RestoreJournalRootRecord? in
+            guard let desc = heldDescriptors[item.root.rootID] else { return nil }
+            return RestoreJournalRootRecord(
+                rootID: item.root.rootID,
+                canonicalPath: desc.canonicalPath,
+                volumeUUID: desc.expectedVolumeUUID,
+                isolation: item.root.isolation,
+                hadPreExistingFiles: item.root.hadPreExistingFiles
+            )
+        }
         var undoJournal = RestoreJournalRecord(
             schemaVersion: 1,
             restoreID: undoID,
@@ -935,16 +1258,7 @@ public actor SaveVaultManager {
             preRestoreSnapshotID: undoID,
             createdAt: nowProvider(),
             phase: .applying,
-            roots: undoSet.roots.compactMap { root -> RestoreJournalRootRecord? in
-                guard let desc = heldDescriptors[root.rootID] else { return nil }
-                return RestoreJournalRootRecord(
-                    rootID: root.rootID,
-                    canonicalPath: desc.canonicalPath,
-                    volumeUUID: desc.expectedVolumeUUID,
-                    isolation: root.isolation,
-                    hadPreExistingFiles: root.hadPreExistingFiles
-                )
-            },
+            roots: undoRoots,
             overwrittenPaths: undoBackupOverwritten,
             prunedPaths: undoBackupPruned,
             createdPaths: undoCreated,
@@ -953,72 +1267,135 @@ public actor SaveVaultManager {
         )
         try writeJournalDurably(undoJournal, to: undoJournalURL)
 
-        var writtenFiles: [String] = []
-        var modifiedDirs: Set<String> = []
+        var restoredCount = 0
         var deletedCreatedCount = 0
+        let allEligibleRestores = eligibleOverwrittenRestores + eligiblePrunedRestores
 
         do {
-            // 1. Restore ONLY `overwrittenPaths` and `prunedPaths` (NEVER touching unrelated files in `.sharedDirectory`!)
-            for entry in filesToRestore {
+            for entry in allEligibleRestores {
                 guard let desc = heldDescriptors[entry.rootID],
                       let data = verifiedBlobs[entry.blobSHA256] else { continue }
-                try desc.verifyVolumeUnchanged()
-                let destURL = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: desc.canonicalPath)
-                let parentURL = destURL.deletingLastPathComponent()
-                for dir in try createConfinedIntermediateDirectories(from: desc.canonicalPath, to: parentURL.path) {
-                    modifiedDirs.insert(dir)
-                }
-                modifiedDirs.insert(parentURL.path)
                 let mode: mode_t = entry.posixPermissions.map { mode_t($0) } ?? 0o644
-                try writeTempAndRenameWithoutFinalSync(data: data, to: destURL, mode: mode)
-                writtenFiles.append(destURL.path)
+                try desc.writeFileAtomicallyDurable(relativePath: entry.relativePath, data: data, mode: mode)
+                restoredCount += 1
+
+                if (faultInjection == .failDuringApplyAfterFirstWrite || faultInjection == .failDuringApplyAndRollback) && restoredCount == 1 {
+                    throw SaveVaultError.injectedFault("Simulated I/O failure mid-undo.")
+                }
             }
 
-            // 2. Delete ONLY verified hash-matching `createdPaths` (always including empty `.sharedDirectory` roots!)
-            for (created, fileURL) in eligibleDeletions {
+            for created in eligibleDeletions {
                 guard let desc = heldDescriptors[created.rootID] else { continue }
-                try desc.verifyVolumeUnchanged()
-                if fm.fileExists(atPath: fileURL.path) {
-                    try fm.removeItem(at: fileURL)
-                    modifiedDirs.insert(fileURL.deletingLastPathComponent().path)
+                if try desc.unlinkFileDurable(relativePath: created.relativePath) {
                     deletedCreatedCount += 1
                 }
             }
 
-            // 3. Flush restored files + ALL modified/pruned directories (`F_FULLFSYNC`, fallback `fsync`)!
-            for filePath in writtenFiles {
-                try DurableFileIO.syncFile(atPath: filePath)
-            }
-            for dirPath in modifiedDirs.sorted() {
-                try DurableFileIO.syncDirectory(atPath: dirPath)
-            }
             for desc in heldDescriptors.values {
                 try desc.fullFsync()
             }
 
-            // 4. Mark undo journal `committed` FIRST, then clean up `RestoreRecovery/<undoID>/`!
+            // Record durable `.undo` snapshot (consuming `undoSet.sourceRestoreID` so Undo cannot be replayed!)
+            let undoSnapID = UUID().uuidString.lowercased()
+            let undoBackupFiles = (undoBackupOverwritten + undoBackupPruned).sorted { ($0.rootID, $0.relativePath) < ($1.rootID, $1.relativePath) }
+            let vaultOnline = DurableFileIO.isTargetVolumeMounted(forPath: vaultRootURL.path)
+            if vaultOnline {
+                for entry in undoBackupFiles {
+                    if let data = try? loadAndVerifyBlob(sha256: entry.blobSHA256, fromRoot: undoRecoveryDir) {
+                        try? storeBlobDurably(data: data, sha256: entry.blobSHA256, inRoot: vaultRootURL)
+                    }
+                }
+            }
+            let undoManifestRoots = undoRoots.map { r in
+                let filesInRoot = undoBackupFiles.filter { $0.rootID == r.rootID }
+                return SaveManifestRootEntry(
+                    rootID: r.rootID,
+                    canonicalPath: r.canonicalPath,
+                    isolation: r.isolation,
+                    status: filesInRoot.isEmpty ? .empty : .captured,
+                    fileCount: filesInRoot.count,
+                    totalBytes: filesInRoot.reduce(Int64(0)) { $0 + $1.byteSize }
+                )
+            }
+            let now = nowProvider()
+            let undoManifest = SaveSnapshotManifest(
+                gameID: gameID,
+                createdAt: now,
+                trigger: .undo,
+                roots: undoManifestRoots,
+                files: undoBackupFiles,
+                undidRestoreID: undoSet.sourceRestoreID
+            )
+            let undoManifestData = try Self.encodeManifest(undoManifest)
+            if vaultOnline {
+                try? DurableFileIO.atomicWriteDurable(
+                    undoManifestData,
+                    to: vaultManifestURL(gameID: gameID, snapshotID: undoSnapID, inRoot: vaultRootURL),
+                    mode: 0o644
+                )
+            }
+            let undoRecord = SaveSnapshotRecord(
+                id: undoSnapID,
+                gameID: gameID,
+                deviceID: deviceID,
+                createdAt: now,
+                trigger: .undo,
+                contentHash: Self.computeContentHash(roots: undoManifestRoots, files: undoBackupFiles),
+                fileCount: undoBackupFiles.count,
+                totalBytes: undoBackupFiles.reduce(Int64(0)) { $0 + $1.byteSize },
+                manifestJSON: String(decoding: undoManifestData, as: UTF8.self),
+                note: "Undo restore (consumed \(undoSet.sourceRestoreID.prefix(8)))",
+                updatedAt: now
+            )
+            try await repository.insertSaveSnapshot(undoRecord)
+
+            // Transition undo journal to `committed` FIRST, THEN delete `RestoreRecovery/<undoID>/`!
             undoJournal.phase = .committed
             try writeJournalDurably(undoJournal, to: undoJournalURL)
             try? fm.removeItem(at: undoRecoveryDir)
 
             return UndoRestoreOutcome(
-                restoredFileCount: writtenFiles.count,
+                restoredFileCount: restoredCount,
                 deletedCreatedFileCount: deletedCreatedCount,
                 preservedConflictPaths: preservedConflicts,
-                usedLocalRecoveryCopy: usedLocalRecoveryCopy
+                usedLocalRecoveryCopy: usedLocalRecoveryCopy,
+                undoSnapshotID: undoSnapID
             )
         } catch {
+            for desc in heldDescriptors.values { desc.close() }
+            heldDescriptors.removeAll()
+
             if verifyAllJournalVolumesMatch(journal: undoJournal) {
-                _ = try? rollbackApplyingJournal(journal: undoJournal, recoveryDir: undoRecoveryDir)
-                undoJournal.phase = .rolledBack
-                try? writeJournalDurably(undoJournal, to: undoJournalURL)
-                try? fm.removeItem(at: undoRecoveryDir)
+                do {
+                    try rollbackApplyingJournal(
+                        journal: undoJournal,
+                        recoveryDir: undoRecoveryDir,
+                        injectFailure: faultInjection == .failDuringApplyAndRollback
+                    )
+                    undoJournal.phase = .rolledBack
+                    try writeJournalDurably(undoJournal, to: undoJournalURL)
+                    try? fm.removeItem(at: undoRecoveryDir)
+                } catch let rollbackErr {
+                    // Preserve journal + backup blobs AND atomically hold recovery lock!
+                    await upgradeLockToRecovery(undoRoots.map(\.canonicalPath))
+                    throw SaveVaultError.rollbackIncompleteRecoveryPending(
+                        restoreID: undoID,
+                        reason: rollbackErr.localizedDescription
+                    )
+                }
+                throw SaveVaultError.restoreFailedAndRolledBack(underlying: error.localizedDescription)
+            } else {
+                // Volume mismatch during Undo -> keep journal in `.applying` & atomically upgrade lock!
+                await upgradeLockToRecovery(undoRoots.map(\.canonicalPath))
+                throw SaveVaultError.restoreDeferredVolumeMismatch(
+                    restoreID: undoID,
+                    reason: error.localizedDescription
+                )
             }
-            throw error
         }
     }
 
-    // MARK: - Phase-Safe Startup Crash Recovery (Runs AFTER `ProcessSessionMonitor.startupReconcile`)
+    // MARK: - Phase-Safe Startup & Volume-Remount Crash Recovery
 
     public struct StartupRecoveryReport: Sendable, Equatable {
         public let discardedPreparingCount: Int
@@ -1027,10 +1404,25 @@ public actor SaveVaultManager {
         public let promotedPendingCount: Int
         public let stillOfflinePromotionCount: Int
         public let cleanedTerminalCount: Int
+        public let corruptedJournalCount: Int
     }
 
     @discardableResult
     public func reconcilePendingRecoveriesOnStartup() async -> StartupRecoveryReport {
+        let wasRunning = startupRecoveryRunning
+        if !startupRecoveryCompleted && !wasRunning {
+            startupRecoveryRunning = true
+        }
+        defer {
+            if !wasRunning {
+                startupRecoveryCompleted = true
+                startupRecoveryRunning = false
+                let waiters = startupRecoveryWaiters
+                startupRecoveryWaiters.removeAll()
+                for w in waiters { w.resume() }
+            }
+        }
+
         let fm = FileManager.default
         let baseDir = paths.restoreRecoveryDirectory
         guard fm.fileExists(atPath: baseDir.path),
@@ -1041,7 +1433,8 @@ public actor SaveVaultManager {
                 deferredApplyingCount: 0,
                 promotedPendingCount: 0,
                 stillOfflinePromotionCount: 0,
-                cleanedTerminalCount: 0
+                cleanedTerminalCount: 0,
+                corruptedJournalCount: 0
             )
         }
 
@@ -1051,33 +1444,37 @@ public actor SaveVaultManager {
         var promotedPending = 0
         var stillOfflinePromotion = 0
         var cleanedTerminal = 0
+        var corruptedJournal = 0
 
         for recoveryDir in entries {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: recoveryDir.path, isDirectory: &isDir), isDir.boolValue else { continue }
             let journalURL = recoveryDir.appendingPathComponent("restore-journal.json")
 
-            // Missing journal -> no live files modified -> discard!
-            guard let journalData = try? Data(contentsOf: journalURL),
-                  var journal = try? Self.decodeJournal(journalData) else {
+            // Discard ONLY when `restore-journal.json` genuinely DOES NOT EXIST on disk!
+            if !fm.fileExists(atPath: journalURL.path) {
                 try? fm.removeItem(at: recoveryDir)
                 discardedPreparing += 1
                 continue
             }
 
+            // If `restore-journal.json` EXISTS but fails to read or decode -> NEVER DELETE the backup directory!
+            guard let journalData = try? Data(contentsOf: journalURL),
+                  var journal = try? Self.decodeJournal(journalData) else {
+                corruptedJournal += 1
+                continue
+            }
+
             switch journal.phase {
             case .preparing:
-                // No live files modified -> discard safely.
                 try? fm.removeItem(at: recoveryDir)
                 discardedPreparing += 1
 
             case .committed, .rolledBack:
-                // Terminal journal left behind before directory removal -> clean up!
                 try? fm.removeItem(at: recoveryDir)
                 cleanedTerminal += 1
 
             case .applying:
-                // Reacquire game + shared-container locks and verify EVERY recorded root's non-nil volumeUUID!
                 let lockOwner = "recovery-\(journal.restoreID)"
                 do {
                     try await sessionMonitor.acquireExternalLock(
@@ -1092,23 +1489,23 @@ public actor SaveVaultManager {
                 }
 
                 if verifyAllJournalVolumesMatch(journal: journal) {
-                    if (try? rollbackApplyingJournal(journal: journal, recoveryDir: recoveryDir)) != nil {
+                    do {
+                        try rollbackApplyingJournal(journal: journal, recoveryDir: recoveryDir)
                         journal.phase = .rolledBack
-                        try? writeJournalDurably(journal, to: journalURL)
+                        try writeJournalDurably(journal, to: journalURL)
                         try? fm.removeItem(at: recoveryDir)
                         await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
                         rolledBackApplying += 1
-                    } else {
+                    } catch {
+                        // Rollback or terminal phase write failed -> keep recovery dir & lock intact!
                         deferredApplying += 1
                     }
                 } else {
-                    // Volume is unmounted or swapped -> keep recovery pending & hold locks blocking launches/restores!
                     deferredApplying += 1
                 }
 
             case .promotingPreRestore:
                 // NEVER roll back! The restore ALREADY committed!
-                // Do NOT hold game locks; idempotently resume promotion to `<vaultRoot>` while keeping local Undo usable.
                 let localManifestURL = recoveryDir.appendingPathComponent("pre-restore-manifest.json")
                 if let manifestData = try? Data(contentsOf: localManifestURL),
                    let manifest = try? JSONDecoder().decode(SaveSnapshotManifest.self, from: manifestData) {
@@ -1135,7 +1532,8 @@ public actor SaveVaultManager {
             deferredApplyingCount: deferredApplying,
             promotedPendingCount: promotedPending,
             stillOfflinePromotionCount: stillOfflinePromotion,
-            cleanedTerminalCount: cleanedTerminal
+            cleanedTerminalCount: cleanedTerminal,
+            corruptedJournalCount: corruptedJournal
         )
     }
 
@@ -1192,15 +1590,12 @@ public actor SaveVaultManager {
         guard DurableFileIO.isTargetVolumeMounted(forPath: vaultRootURL.path) else {
             return false
         }
-        // Also ensure `<vaultRoot>` parent exists or is creatable (an unavailable/read-only path fails cleanly)
         do {
-            try FileManager.default.createDirectory(at: vaultRootURL, withIntermediateDirectories: true)
-            // Copy, flush, and SHA-256 verify EVERY preRestore blob into `<vaultRoot>`
+            try DurableFileIO.createDirectoryDurably(at: vaultRootURL, mode: 0o755)
             let neededHashes = Set(preRestoreManifest.files.map(\.blobSHA256))
             for sha in neededHashes {
                 let blobData = try loadAndVerifyBlob(sha256: sha, fromRoot: recoveryDir)
                 try storeBlobDurably(data: blobData, sha256: sha, inRoot: vaultRootURL)
-                // Re-read & verify SHA-256 in `<vaultRoot>`
                 _ = try loadAndVerifyBlob(sha256: sha, fromRoot: vaultRootURL)
             }
 
@@ -1250,56 +1645,70 @@ public actor SaveVaultManager {
         return true
     }
 
-    /// Rolls back ONLY the exact journaled write-set (`overwrittenPaths`, `prunedPaths`, and hash-matching `createdPaths`)
-    /// from strictly local `RestoreRecovery/<restoreId>/blobs/`.
-    private func rollbackApplyingJournal(journal: RestoreJournalRecord, recoveryDir: URL) throws {
-        let fm = FileManager.default
-        let rootByID = Dictionary(uniqueKeysWithValues: journal.roots.map { ($0.rootID, $0) })
-        var writtenFiles: [String] = []
-        var modifiedDirs: Set<String> = []
+    /// Descriptor-bound rollback of ONLY the exact journaled write-set (`overwrittenPaths`, `prunedPaths`,
+    /// and hash-matching `createdPaths`), continuing past individual entry errors and throwing if any failed.
+    private func rollbackApplyingJournal(
+        journal: RestoreJournalRecord,
+        recoveryDir: URL,
+        injectFailure: Bool = false
+    ) throws {
+        if injectFailure {
+            throw SaveVaultError.injectedFault("Simulated I/O failure during rollback.")
+        }
+
+        // Open and hold descriptors verified against each root's exact recorded `volumeUUID`!
+        var descriptors: [String: HeldDirectoryDescriptor] = [:]
+        defer {
+            for d in descriptors.values { d.close() }
+        }
+        for root in journal.roots {
+            descriptors[root.rootID] = try HeldDirectoryDescriptor(
+                directoryPath: root.canonicalPath,
+                expectedVolumeUUID: root.volumeUUID
+            )
+        }
+
+        var errors: [String] = []
 
         for entry in (journal.overwrittenPaths + journal.prunedPaths) {
-            guard let root = rootByID[entry.rootID] else { continue }
-            let blobData = try loadAndVerifyBlob(sha256: entry.blobSHA256, fromRoot: recoveryDir)
-            let destURL = try DurableFileIO.validatedFileURL(relativePath: entry.relativePath, insideCanonicalRoot: root.canonicalPath)
-            let parentURL = destURL.deletingLastPathComponent()
-            for dir in try createConfinedIntermediateDirectories(from: root.canonicalPath, to: parentURL.path) {
-                modifiedDirs.insert(dir)
+            guard let desc = descriptors[entry.rootID] else { continue }
+            do {
+                let blobData = try loadAndVerifyBlob(sha256: entry.blobSHA256, fromRoot: recoveryDir)
+                let mode: mode_t = entry.posixPermissions.map { mode_t($0) } ?? 0o644
+                try desc.writeFileAtomicallyDurable(relativePath: entry.relativePath, data: blobData, mode: mode)
+            } catch {
+                errors.append("\(entry.relativePath): \(error.localizedDescription)")
             }
-            modifiedDirs.insert(parentURL.path)
-            let mode: mode_t = entry.posixPermissions.map { mode_t($0) } ?? 0o644
-            try writeTempAndRenameWithoutFinalSync(data: blobData, to: destURL, mode: mode)
-            writtenFiles.append(destURL.path)
         }
 
-        // Apply the SAME SHA-256 provenance conflict check for `createdPaths`:
-        // Delete ONLY if its current on-disk SHA-256 matches `restoredSHA256` (preserving externally written files!).
+        // Delete `createdPaths` ONLY if their current on-disk SHA-256 matches `restoredSHA256`!
         for created in journal.createdPaths {
-            guard let root = rootByID[created.rootID] else { continue }
-            let fileURL = try DurableFileIO.validatedFileURL(relativePath: created.relativePath, insideCanonicalRoot: root.canonicalPath)
-            guard fm.fileExists(atPath: fileURL.path) else { continue }
-            if let actualHash = try? DurableFileIO.sha256File(at: fileURL),
-               actualHash == created.restoredSHA256 {
-                try fm.removeItem(at: fileURL)
-                modifiedDirs.insert(fileURL.deletingLastPathComponent().path)
-            }
-        }
-
-        // Clean up any leftover `.lar-restore-tmp-*` files written by this restore
-        for root in journal.roots {
-            if let items = try? fm.contentsOfDirectory(atPath: root.canonicalPath) {
-                for name in items where name.hasPrefix(".lar-restore-tmp-") {
-                    try? fm.removeItem(atPath: "\(root.canonicalPath)/\(name)")
-                    modifiedDirs.insert(root.canonicalPath)
+            guard let desc = descriptors[created.rootID] else { continue }
+            do {
+                if let actualHash = try desc.sha256OfFile(relativePath: created.relativePath),
+                   actualHash == created.restoredSHA256 {
+                    _ = try desc.unlinkFileDurable(relativePath: created.relativePath)
                 }
+            } catch {
+                errors.append("\(created.relativePath): \(error.localizedDescription)")
             }
         }
 
-        for filePath in writtenFiles {
-            try DurableFileIO.syncFile(atPath: filePath)
+        // Recursively sweep leftover `.lar-restore-tmp-*` temp files across every root & flush descriptors!
+        for desc in descriptors.values {
+            desc.sweepTempFilesRecursively()
+            do {
+                try desc.fullFsync()
+            } catch {
+                errors.append("\(desc.canonicalPath): \(error.localizedDescription)")
+            }
         }
-        for dirPath in modifiedDirs.sorted() {
-            try DurableFileIO.syncDirectory(atPath: dirPath)
+
+        if !errors.isEmpty {
+            throw SaveVaultError.rollbackIncompleteRecoveryPending(
+                restoreID: journal.restoreID,
+                reason: errors.joined(separator: "; ")
+            )
         }
     }
 
@@ -1349,12 +1758,22 @@ public actor SaveVaultManager {
                     continue
                 }
                 let childPath = dirPath.hasSuffix("/") ? "\(dirPath)\(name)" : "\(dirPath)/\(name)"
+
+                // Detect evicted iCloud placeholder `.<logicalName>.icloud` BEFORE glob filtering!
+                if name.hasPrefix(".") && name.hasSuffix(".icloud") && name.count > 8 {
+                    let logicalName = String(name.dropFirst(1).dropLast(7))
+                    let logicalRel = relPrefix.isEmpty ? logicalName : "\(relPrefix)/\(logicalName)"
+                    if globPatterns.isEmpty || globPatterns.contains(where: { Self.matchesGlob(logicalRel, pattern: $0) }) {
+                        throw DurableIOError.iCloudNotDownloaded(path: childPath)
+                    }
+                    continue
+                }
+
                 let relPath = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
                 var st = stat()
                 guard Darwin.lstat(childPath, &st) == 0 else { continue }
                 let fileType = st.st_mode & S_IFMT
                 if fileType == S_IFLNK {
-                    // Never follow symlinks inside save roots
                     continue
                 }
                 if fileType == S_IFDIR {
@@ -1377,69 +1796,6 @@ public actor SaveVaultManager {
         return fnmatch(pattern, value, 0) == 0 || fnmatch(pattern, fileName, 0) == 0
     }
 
-    private func createConfinedIntermediateDirectories(from canonicalRoot: String, to targetDir: String) throws -> [String] {
-        if targetDir == canonicalRoot { return [] }
-        let rootPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        guard targetDir.hasPrefix(rootPrefix) else {
-            throw DurableIOError.pathEscape(path: targetDir)
-        }
-        let rel = String(targetDir.dropFirst(rootPrefix.count))
-        var cursor = URL(fileURLWithPath: canonicalRoot, isDirectory: true)
-        var createdParents: [String] = []
-        let fm = FileManager.default
-        for comp in rel.split(separator: "/").map(String.init) {
-            let parentBefore = cursor.path
-            cursor.appendPathComponent(comp, isDirectory: true)
-            var st = stat()
-            if Darwin.lstat(cursor.path, &st) == 0 {
-                if (st.st_mode & S_IFMT) == S_IFLNK {
-                    throw DurableIOError.symlinkRejected(path: cursor.path)
-                }
-                continue
-            }
-            try fm.createDirectory(at: cursor, withIntermediateDirectories: false)
-            createdParents.append(parentBefore)
-            createdParents.append(cursor.path)
-        }
-        return createdParents
-    }
-
-    private func writeTempAndRenameWithoutFinalSync(data: Data, to destURL: URL, mode: mode_t) throws {
-        let parentURL = destURL.deletingLastPathComponent()
-        let tmpURL = parentURL.appendingPathComponent(".lar-restore-tmp-\(UUID().uuidString.lowercased())")
-        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
-        guard fd >= 0 else {
-            throw DurableIOError.openFailed(path: tmpURL.path, errno: errno)
-        }
-        var closed = false
-        defer { if !closed { Darwin.close(fd) } }
-        do {
-            try data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var written = 0
-                while written < rawBuf.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-                    if n < 0 {
-                        if errno == EINTR { continue }
-                        throw DurableIOError.writeFailed(path: tmpURL.path, errno: errno)
-                    }
-                    written += n
-                }
-            }
-            _ = Darwin.fchmod(fd, mode)
-            Darwin.close(fd)
-            closed = true
-            if Darwin.rename(tmpURL.path, destURL.path) != 0 {
-                let code = errno
-                _ = Darwin.unlink(tmpURL.path)
-                throw DurableIOError.renameFailed(from: tmpURL.path, to: destURL.path, errno: code)
-            }
-        } catch {
-            _ = Darwin.unlink(tmpURL.path)
-            throw error
-        }
-    }
-
     private func blobURL(sha256: String, inRoot root: URL) -> URL {
         let prefix = String(sha256.prefix(2))
         return root
@@ -1455,12 +1811,15 @@ public actor SaveVaultManager {
             .appendingPathComponent("\(snapshotID).json", isDirectory: false)
     }
 
+    /// Stores a blob durably with self-healing deduplication: if an existing blob fails SHA-256 verification,
+    /// overwrites it atomically with the verified `data`.
     private func storeBlobDurably(data: Data, sha256: String, inRoot root: URL) throws {
         let dest = blobURL(sha256: sha256, inRoot: root)
         if FileManager.default.fileExists(atPath: dest.path) {
-            // Content-addressed deduplication: verify existing blob isn't evicted before reusing!
             try DurableFileIO.assertLocalAndMaterialized(at: dest)
-            return
+            if let existingSHA = try? DurableFileIO.sha256File(at: dest), existingSHA == sha256 {
+                return
+            }
         }
         try DurableFileIO.atomicWriteDurable(data, to: dest, mode: 0o644)
     }
@@ -1480,9 +1839,16 @@ public actor SaveVaultManager {
     }
 
     private func ensureRecoveryDirectory0700(_ dir: URL) throws {
-        let fm = FileManager.default
-        try fm.createDirectory(at: paths.restoreRecoveryDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try DurableFileIO.createDirectoryDurably(at: paths.restoreRecoveryDirectory, mode: 0o700)
+        try DurableFileIO.createDirectoryDurably(at: dir, mode: 0o700)
+    }
+
+    private func syncRecoveryBlobHierarchy(in recoveryDir: URL) throws {
+        let blobsDir = recoveryDir.appendingPathComponent("blobs", isDirectory: true)
+        if FileManager.default.fileExists(atPath: blobsDir.path) {
+            try DurableFileIO.syncDirectory(atPath: blobsDir.path)
+        }
+        try DurableFileIO.syncDirectory(atPath: recoveryDir.path)
     }
 
     private func writeJournalDurably(_ journal: RestoreJournalRecord, to url: URL) throws {
@@ -1505,8 +1871,6 @@ public actor SaveVaultManager {
         return try enc.encode(manifest)
     }
 
-    /// Deterministic snapshot content hash over sorted `(rootID, status)` headers + `(rootID, relativePath, blobSHA256)`
-    /// entries so `empty` and `unavailable` roots never collide.
     public static func computeContentHash(roots: [SaveManifestRootEntry], files: [SaveManifestFileEntry]) -> String {
         var payload = ""
         for r in roots.sorted(by: { $0.rootID < $1.rootID }) {

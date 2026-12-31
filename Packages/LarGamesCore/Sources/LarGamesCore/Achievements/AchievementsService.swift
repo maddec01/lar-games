@@ -205,7 +205,7 @@ public actor AchievementsService {
         ]
         var schemaReq = URLRequest(url: schemaComps.url!)
         schemaReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let schemaResp = try await httpClient.send(schemaReq, maxBytes: 4 * 1024 * 1024)
+        let schemaResp = try await sendSanitized(schemaReq, maxBytes: 4 * 1024 * 1024, context: "Steam schema endpoint")
         guard (200...299).contains(schemaResp.statusCode) else {
             throw AchievementsError.networkFailure("Steam schema endpoint returned HTTP \(schemaResp.statusCode).")
         }
@@ -226,8 +226,13 @@ public actor AchievementsService {
             let game: GameNode?
         }
 
-        let schemaDecoded = try? JSONDecoder().decode(SteamSchemaRoot.self, from: schemaResp.data)
-        let schemaDefs = schemaDecoded?.game?.availableGameStats?.achievements ?? []
+        let schemaDecoded: SteamSchemaRoot
+        do {
+            schemaDecoded = try JSONDecoder().decode(SteamSchemaRoot.self, from: schemaResp.data)
+        } catch {
+            throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+        }
+        let schemaDefs = schemaDecoded.game?.availableGameStats?.achievements ?? []
         if schemaDefs.isEmpty {
             return 0
         }
@@ -242,7 +247,7 @@ public actor AchievementsService {
         ]
         var playerReq = URLRequest(url: playerComps.url!)
         playerReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let playerResp = try await httpClient.send(playerReq, maxBytes: 4 * 1024 * 1024)
+        let playerResp = try await sendSanitized(playerReq, maxBytes: 4 * 1024 * 1024, context: "Steam player achievements endpoint")
         guard (200...299).contains(playerResp.statusCode) else {
             throw AchievementsError.networkFailure("Steam player achievements endpoint returned HTTP \(playerResp.statusCode).")
         }
@@ -255,23 +260,36 @@ public actor AchievementsService {
                     let unlocktime: Int?
                 }
                 let success: Bool?
+                let error: String?
                 let achievements: [PlayerAch]?
             }
             let playerstats: PlayerStats?
         }
 
-        let playerDecoded = try? JSONDecoder().decode(SteamPlayerRoot.self, from: playerResp.data)
+        let playerDecoded: SteamPlayerRoot
+        do {
+            playerDecoded = try JSONDecoder().decode(SteamPlayerRoot.self, from: playerResp.data)
+        } catch {
+            throw AchievementsError.invalidResponse("Steam player achievements response could not be decoded.")
+        }
+        guard let stats = playerDecoded.playerstats, stats.success != false else {
+            let reason = playerDecoded.playerstats?.error ?? "Profile game details may be private."
+            throw AchievementsError.networkFailure("Steam achievements unavailable: \(reason)")
+        }
+
         var unlockByAPIName: [String: Date] = [:]
-        for item in playerDecoded?.playerstats?.achievements ?? [] where item.achieved == 1 {
+        for item in stats.achievements ?? [] where item.achieved == 1 {
             if let ts = item.unlocktime, ts > 0 {
                 unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: TimeInterval(ts))
             } else {
-                unlockByAPIName[item.apiname] = now
+                // Stable deterministic sentinel when Steam omits unlocktime (never jumps to top on resync!).
+                unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: 1)
             }
         }
 
         let records: [AchievementRecord] = schemaDefs.map { def in
             AchievementRecord(
+                gameSyncID: game.syncID,
                 gameID: game.id,
                 provider: .steam,
                 accountID: trimmedID,
@@ -342,7 +360,7 @@ public actor AchievementsService {
         ]
         var lookupReq = URLRequest(url: lookupComps.url!)
         lookupReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let lookupResp = try await httpClient.send(lookupReq, maxBytes: 256 * 1024)
+        let lookupResp = try await sendSanitized(lookupReq, maxBytes: 256 * 1024, context: "RetroAchievements game lookup")
         guard (200...299).contains(lookupResp.statusCode) else {
             throw AchievementsError.networkFailure("RetroAchievements game lookup returned HTTP \(lookupResp.statusCode).")
         }
@@ -351,8 +369,13 @@ public actor AchievementsService {
             let Success: Bool?
             let GameID: Int?
         }
-        guard let lookup = try? JSONDecoder().decode(GameIDResponse.self, from: lookupResp.data),
-              let raGameID = lookup.GameID, raGameID > 0 else {
+        let lookup: GameIDResponse
+        do {
+            lookup = try JSONDecoder().decode(GameIDResponse.self, from: lookupResp.data)
+        } catch {
+            throw AchievementsError.invalidResponse("RetroAchievements game lookup response could not be decoded.")
+        }
+        guard let raGameID = lookup.GameID, raGameID > 0 else {
             return (0, promoted)
         }
 
@@ -365,7 +388,7 @@ public actor AchievementsService {
         ]
         var progReq = URLRequest(url: progComps.url!)
         progReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let progResp = try await httpClient.send(progReq, maxBytes: 4 * 1024 * 1024)
+        let progResp = try await sendSanitized(progReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements progress endpoint")
         guard (200...299).contains(progResp.statusCode) else {
             throw AchievementsError.networkFailure("RetroAchievements progress endpoint returned HTTP \(progResp.statusCode).")
         }
@@ -383,18 +406,25 @@ public actor AchievementsService {
             let Achievements: [String: RAAchievementItem]?
         }
 
-        let decoded = try? JSONDecoder().decode(RAProgressRoot.self, from: progResp.data)
-        let items = decoded?.Achievements?.values.sorted { $0.ID < $1.ID } ?? []
+        let decoded: RAProgressRoot
+        do {
+            decoded = try JSONDecoder().decode(RAProgressRoot.self, from: progResp.data)
+        } catch {
+            throw AchievementsError.invalidResponse("RetroAchievements progress response could not be decoded.")
+        }
+        let items = decoded.Achievements?.values.sorted { $0.ID < $1.ID } ?? []
         if items.isEmpty {
             return (0, promoted)
         }
 
+        let stableGameSyncID = SyncIDGenerator.uuidV5(for: canonicalKey)
         let records: [AchievementRecord] = items.map { item in
             let iconURL = item.BadgeName.flatMap { badge -> String? in
                 guard !badge.isEmpty else { return nil }
                 return "https://media.retroachievements.org/Badge/\(badge).png"
             }
             return AchievementRecord(
+                gameSyncID: stableGameSyncID,
                 gameID: targetGameID,
                 provider: .retroAchievements,
                 accountID: username,
@@ -443,9 +473,9 @@ public actor AchievementsService {
             try? await repository.updateSyncState(providerID: "achievements.steam", syncedAt: now)
         }
 
-        let hasRACreds = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
-            && secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
-        if hasRACreds {
+        let hasRAUser = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
+        let hasRAWebKey = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
+        if hasRAUser && hasRAWebKey {
             for game in games where game.game.source == .rom && RetroAchievementsHasher.supports(system: game.game.platformSystem) {
                 do {
                     let res = try await syncRetroAchievements(for: game, now: now)
@@ -454,11 +484,16 @@ public actor AchievementsService {
                         raSynced += 1
                         totalUpserted += res.upserted
                     }
+                } catch ROMHashError.compressedArchiveUnsupported {
+                    // Skip compressed ROM archives cleanly without polluting warnings
+                    continue
                 } catch {
                     warnings.append("\(game.game.title): \(error.localizedDescription)")
                 }
             }
             try? await repository.updateSyncState(providerID: "achievements.retroachievements", syncedAt: now)
+        } else if hasRAUser && !hasRAWebKey {
+            warnings.append("Add your RetroAchievements Web API key under Configure… to sync RetroAchievements progress.")
         }
 
         return AchievementSyncSummary(
@@ -471,6 +506,18 @@ public actor AchievementsService {
     }
 
     // MARK: - Helpers
+
+    /// Sends an HTTP request and sanitizes any underlying transport error so API keys in URL query parameters
+    /// (`?key=` / `?y=`) can NEVER leak into error messages or UI banners.
+    private func sendSanitized(_ request: URLRequest, maxBytes: Int, context: String) async throws -> ArtworkHTTPResponse {
+        do {
+            return try await httpClient.send(request, maxBytes: maxBytes)
+        } catch let urlError as URLError {
+            throw AchievementsError.networkFailure("\(context) failed (network error \(urlError.code.rawValue)).")
+        } catch {
+            throw AchievementsError.networkFailure("\(context) could not be reached.")
+        }
+    }
 
     private static func formEncode(_ value: String) -> String {
         var allowed = CharacterSet.alphanumerics

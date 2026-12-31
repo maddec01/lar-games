@@ -970,7 +970,8 @@ public struct RetroArchRunner: GameRunner, Sendable {
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
-        let extraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let rawExtraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let extraArgs = Self.stripUnsafeConfigArgs(rawExtraArgs)
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
 
@@ -1024,6 +1025,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
     ) async throws -> [SavePathSpec] {
         let romURL = URL(fileURLWithPath: installation.installPath)
         let stem = romURL.deletingPathExtension().lastPathComponent
+        let escapedStem = SaveGlobEscaper.escapeLiteral(stem)
         let userBaseConfig = userConfigDirectory.appendingPathComponent("config/retroarch.cfg")
         let effective = RetroArchConfigIsolator.resolveEffectiveSaveDirectories(
             userBaseConfigURL: userBaseConfig,
@@ -1035,19 +1037,41 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 rootID: "retroarch-saves",
                 path: effective.savesDir,
                 isolation: .sharedDirectory,
-                globPatterns: ["\(stem).*", "\(stem)/*"]
+                globPatterns: ["\(escapedStem).*", "\(escapedStem)/*"]
             ),
             SavePathSpec(
                 rootID: "retroarch-states",
                 path: effective.statesDir,
                 isolation: .sharedDirectory,
-                globPatterns: ["\(stem).state*"]
+                globPatterns: ["\(escapedStem).state*"]
             ),
         ]
         for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
+    }
+
+    /// Strips `--config`, `-c`, and `--appendconfig` from user/profile extra arguments so they can never
+    /// override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg` (`cheevos_*` / `rgui_config_directory`).
+    private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
+        var result: [String] = []
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            let lower = arg.lowercased()
+            if lower == "--config" || lower == "-c" || lower == "--appendconfig" {
+                i += 2
+                continue
+            }
+            if lower.hasPrefix("--config=") || lower.hasPrefix("--appendconfig=") {
+                i += 1
+                continue
+            }
+            result.append(arg)
+            i += 1
+        }
+        return result
     }
 }
 
@@ -1159,12 +1183,24 @@ public struct PPSSPPRunner: GameRunner, Sendable {
     }
 
     public func savePathSpecs(for game: GameRecord, installation: GameInstallation, override: GameOverride?) async throws -> [SavePathSpec] {
+        let romURL = URL(fileURLWithPath: installation.installPath)
+        let scopedPatterns: [String]
+        let note: String
+        if let discID = RetroAchievementsHasher.readPSPDiscID(fromISOAt: romURL) {
+            let escapedID = SaveGlobEscaper.escapeLiteral(discID)
+            scopedPatterns = ["\(escapedID)*", "\(escapedID)*/*"]
+            note = "PSP SAVEDATA scoped to disc ID \(discID)."
+        } else {
+            scopedPatterns = []
+            note = "Unscoped shared PSP SAVEDATA container (disc ID unavailable)."
+        }
         var specs: [SavePathSpec] = [
             SavePathSpec(
                 rootID: "ppsspp-savedata",
                 path: ppssppSaveRoot.path,
                 isolation: .sharedDirectory,
-                note: "Shared PSP SAVEDATA container."
+                globPatterns: scopedPatterns,
+                note: note
             ),
         ]
         for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

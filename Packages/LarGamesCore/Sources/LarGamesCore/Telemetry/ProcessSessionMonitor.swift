@@ -14,6 +14,11 @@ public protocol WorkspaceSessionBridge: Sendable {
         onSystemWillSleep: @escaping @Sendable (_ at: Date) -> Void,
         onSystemDidWake: @escaping @Sendable (_ at: Date) -> Void
     ) async
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async
+}
+
+public extension WorkspaceSessionBridge {
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async {}
 }
 
 /// No-op headless workspace bridge used in pure Core unit tests.
@@ -187,6 +192,7 @@ public actor ProcessSessionMonitor {
     private var lastWakeTimestamp: Date?
     private var startupReconcileState: ReconcileState = .notStarted
     private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
+    private var preLaunchRecoveryHook: (@Sendable () async -> Void)?
 
     private enum ReconcileState {
         case notStarted
@@ -479,10 +485,32 @@ public actor ProcessSessionMonitor {
         onSessionChange?()
     }
 
+    public func setPreLaunchRecoveryHook(_ hook: (@Sendable () async -> Void)?) {
+        self.preLaunchRecoveryHook = hook
+    }
+
     public func releaseExternalLock(ownerID: String) {
         if externalLocks.removeValue(forKey: ownerID) != nil {
             onSessionChange?()
         }
+    }
+
+    /// Atomically upgrades an existing external lock reservation into a persistent pending-recovery lock
+    /// in a single actor turn (ZERO unlocked gap where a competing launch or vault op could slip in!).
+    public func upgradeExternalLockToPendingRecovery(
+        fromOwnerID: String,
+        toOwnerID: String,
+        gameID: String,
+        protectedSaveRoots: [String]
+    ) {
+        externalLocks.removeValue(forKey: fromOwnerID)
+        externalLocks[toOwnerID] = ExternalLockRecord(
+            ownerID: toOwnerID,
+            gameID: gameID,
+            canonicalRoots: protectedSaveRoots.map(Self.canonicalLockPath),
+            isPendingRecovery: true
+        )
+        onSessionChange?()
     }
 
     public func pendingRecoveryLockedGameIDs() -> Set<String> {
@@ -493,9 +521,12 @@ public actor ProcessSessionMonitor {
     /// pre-dispatch SQLite persistence, reference-counted runtime pinning, and zero-polling exit monitoring.
     @discardableResult
     public func launch(plan: LaunchPlan) async throws -> ActiveSessionState {
-        // Gate all launches on startup reconciliation so orphan cleanup can never race a fresh launch!
+        // Gate all launches on startup reconciliation AND Save Vault crash recovery!
         if startupReconcileState != .completed {
             await startupReconcile()
+        }
+        if let preLaunchRecoveryHook {
+            await preLaunchRecoveryHook()
         }
 
         // Check locks synchronously BEFORE the first `await` (prevents actor reentrancy race!).
