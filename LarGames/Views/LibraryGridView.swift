@@ -351,7 +351,11 @@ struct GameCoverArtworkView: View {
                     return
                 }
                 let maxPx = Int(max(width, height) * 2.2)
-                let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: max(420, min(maxPx, 760)))
+                let img = await LocalImageCache.shared.loadThumbnail(
+                    atPath: path,
+                    maxPixelSize: max(420, min(maxPx, 760)),
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 loadedImage = img
             }
@@ -520,6 +524,7 @@ struct LibraryGridView: View {
                                     }
                                     Spacer(minLength: 0)
                                 }
+                                .id("row-\(row.index)")
                             }
                         }
                         .padding(.horizontal, Self.horizontalPadding)
@@ -539,14 +544,16 @@ struct LibraryGridView: View {
                     .onAppear {
                         packedRows = rows
                         if let selectedID = appState.selectedGameID,
-                           displayedGames.contains(where: { $0.id == selectedID }) {
-                            proxy.scrollTo(selectedID, anchor: .center)
+                           let row = rows.first(where: { $0.entries.contains { $0.id == selectedID } }) {
+                            proxy.scrollTo("row-\(row.index)", anchor: .center)
                         }
                     }
                     .onChange(of: appState.selectedGameID) { _, newID in
-                        guard let newID, displayedGames.contains(where: { $0.id == newID }) else { return }
+                        guard let newID,
+                              let row = rows.first(where: { $0.entries.contains { $0.id == newID } })
+                        else { return }
                         withAnimation(.easeOut(duration: 0.16)) {
-                            proxy.scrollTo(newID, anchor: .center)
+                            proxy.scrollTo("row-\(row.index)", anchor: .center)
                         }
                     }
                 }

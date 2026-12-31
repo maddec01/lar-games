@@ -7,6 +7,7 @@ import SwiftUI
 /// macOS traffic lights when entering or exiting chrome-free Couch Mode.
 private struct MainWindowRegistrar: NSViewRepresentable {
     let isCouchModeActive: Bool
+    let isDetailActive: Bool
     let onWindow: @MainActor (NSWindow) -> Void
 
     func makeNSView(context: Context) -> NSView {
@@ -29,12 +30,11 @@ private struct MainWindowRegistrar: NSViewRepresentable {
 
     @MainActor
     private func applyChrome(to window: NSWindow) {
-        // Match `lar-apple`'s `LarWindowChrome`: configure the transparent unified title bar permanently
-        // on the main window so Game Detail never flashes a hard toolbar band on first open.
+        let useTransparentChrome = isCouchModeActive || isDetailActive
         window.styleMask.insert(.fullSizeContentView)
-        window.titlebarAppearsTransparent = true
-        window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unified
+        window.titlebarAppearsTransparent = useTransparentChrome
+        window.titlebarSeparatorStyle = useTransparentChrome ? .none : .automatic
 
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(buttonType)?.isHidden = isCouchModeActive
@@ -115,7 +115,10 @@ struct MainWindowView: View {
             }
             .navigationTitle(activeNavigationTitle)
             .navigationSubtitle(activeNavigationSubtitle)
-            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+            .toolbarBackgroundVisibility(
+                (appState.isCouchModeActive || detailGameID != nil) ? .hidden : .automatic,
+                for: .windowToolbar
+            )
         }
         .navigationSplitViewStyle(.balanced)
         .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games")
@@ -260,7 +263,10 @@ struct MainWindowView: View {
             }
         }
         .background(
-            MainWindowRegistrar(isCouchModeActive: appState.isCouchModeActive) { window in
+            MainWindowRegistrar(
+                isCouchModeActive: appState.isCouchModeActive,
+                isDetailActive: detailGameID != nil
+            ) { window in
                 gamepad.mainWindow = window
             }
         )
@@ -782,11 +788,15 @@ private struct CouchModeOverlayView: View {
                 backdropImage = nil
                 return
             }
-            let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 1600)
+            let img = await LocalImageCache.shared.loadThumbnail(
+                atPath: path,
+                maxPixelSize: 1600,
+                versionToken: focusedHeroTaskID
+            )
             guard !Task.isCancelled else { return }
             backdropImage = img
         }
-        .task(id: visibleGames.map { "\($0.id)=\($0.artwork[.cover]?.updatedAt.timeIntervalSince1970 ?? 0)" }.joined(separator: ",")) {
+        .task(id: visibleGames.map { "\($0.id)=\(($0.artwork[.cover] ?? $0.artwork[.icon])?.updatedAt.timeIntervalSince1970 ?? 0)" }.joined(separator: ",")) {
             var updates: [String: Double] = [:]
             for item in visibleGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],

@@ -108,17 +108,17 @@ struct GameDetailView: View {
             coverImage = nil
             logoImage = nil
             if let heroPath = heroArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1600)
+                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1600, versionToken: artworkTaskID)
                 guard !Task.isCancelled else { return }
                 heroImage = loaded
             }
             if let coverPath = coverArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: coverPath, maxPixelSize: 720)
+                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: coverPath, maxPixelSize: 720, versionToken: artworkTaskID)
                 guard !Task.isCancelled else { return }
                 coverImage = loaded
             }
             if let logoPath = logoArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 640)
+                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 640, versionToken: artworkTaskID)
                 guard !Task.isCancelled else { return }
                 logoImage = loaded
             }
