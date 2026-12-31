@@ -1065,20 +1065,44 @@ struct AchievementsAndSaveVaultTests {
         #expect(aliasRev.specs.count == 1)
         #expect(aliasFwd.specs[0].rootID == aliasRev.specs[0].rootID)
 
-        // Undo with `approvedSavePlan: nil` on a case-differing APFS custom folder MUST succeed cleanly!
-        try Data("after-restore-edit".utf8).write(to: leafSavesTypedLower.appendingPathComponent("hero.sav"))
-        _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: leafPlanAfterDelete)
+        // Undo with `approvedSavePlan: nil` on a real case-differing APFS folder (`ActualSpelling` on disk,
+        // configured via `actualspelling` without deleting) MUST succeed, while replacing `ActualSpelling`
+        // with a symlink to an unrelated directory on the same volume MUST be rejected!
+        let actualCaseDir = root.appendingPathComponent("ActualSpelling", isDirectory: true)
+        let typedLowerPath = root.appendingPathComponent("actualspelling").path
+        try FileManager.default.createDirectory(at: actualCaseDir, withIntermediateDirectories: true)
+        try Data("case-v1".utf8).write(to: actualCaseDir.appendingPathComponent("slot.sav"))
+        let casePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [typedLowerPath]))
+        guard case let .created(caseSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: casePlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Case snap failed")
+            return
+        }
+        try Data("case-v2".utf8).write(to: actualCaseDir.appendingPathComponent("slot.sav"))
+        _ = try await vault.restoreSnapshot(caseSnap, approvedSavePlan: casePlan)
         let nilPlanUndo = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: nil)
         #expect(nilPlanUndo.restoredFileCount == 1)
-        #expect(try String(contentsOf: leafSavesTypedLower.appendingPathComponent("hero.sav"), encoding: .utf8) == "after-restore-edit")
+        #expect(try String(contentsOf: actualCaseDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "case-v2")
+
+        // Now restore again, swap `ActualSpelling` for a symlink to an unrelated dir -> nil-plan Undo MUST reject!
+        _ = try await vault.restoreSnapshot(caseSnap, approvedSavePlan: casePlan)
+        let unrelatedDir = root.appendingPathComponent("UnrelatedTarget", isDirectory: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        try Data("unrelated-keep".utf8).write(to: unrelatedDir.appendingPathComponent("slot.sav"))
+        try FileManager.default.removeItem(at: actualCaseDir)
+        try FileManager.default.createSymbolicLink(atPath: actualCaseDir.path, withDestinationPath: unrelatedDir.path)
+        await #expect(throws: DurableIOError.self) {
+            _ = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: nil)
+        }
+        #expect(try String(contentsOf: unrelatedDir.appendingPathComponent("slot.sav"), encoding: .utf8) == "unrelated-keep")
 
         // Dangling symlink pointing OUTSIDE `/Volumes` resolved through `SavePathResolver.resolve`:
-        // snapshot MUST record `.unavailable` (NOT `.empty`), restore MUST refuse (`volumeUnmounted`),
-        // and restoring the offline snapshot once the target returns MUST NOT prune live saves!
+        // 1. Resolved while offline -> snapshot records `.unavailable` (NOT `.empty`), restoring offline snapshot
+        //    after target returns throws `.noSaveRootsConfigured` and leaves live saves intact!
+        // 2. Resolved while ONLINE, then target disappears before `createSnapshot` -> STILL records `.unavailable`!
         let nasMountTarget = root.appendingPathComponent("mnt/nas/Saves", isDirectory: true)
         let nasLink = root.appendingPathComponent("NASLink")
         try FileManager.default.createSymbolicLink(atPath: nasLink.path, withDestinationPath: nasMountTarget.path)
-        let nasOfflinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasLink.path]))
+        let nasOfflinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasMountTarget.path, nasLink.path]))
         guard case let .created(nasOfflineSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: nasOfflinePlan, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("NAS offline snap failed")
             return
@@ -1087,13 +1111,23 @@ struct AchievementsAndSaveVaultTests {
         try FileManager.default.createDirectory(at: nasMountTarget, withIntermediateDirectories: true)
         try Data("nas-precious".utf8).write(to: nasMountTarget.appendingPathComponent("save.dat"))
         let nasOnlinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasLink.path]))
-        await #expect(throws: SaveVaultError.self) {
+        do {
             _ = try await vault.restoreSnapshot(nasOfflineSnap, approvedSavePlan: nasOnlinePlan)
+            Issue.record("Expected noSaveRootsConfigured restoring all-unavailable snapshot")
+        } catch SaveVaultError.noSaveRootsConfigured {
+            // Expected
         }
         #expect(try String(contentsOf: nasMountTarget.appendingPathComponent("save.dat"), encoding: .utf8) == "nas-precious")
+        // Target disappears AFTER online resolution -> snapshotting with `nasOnlinePlan` STILL records `.unavailable`!
+        try FileManager.default.removeItem(at: nasMountTarget)
+        guard case let .created(nasWentOfflineSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: nasOnlinePlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("NAS went-offline snap failed")
+            return
+        }
+        #expect(nasWentOfflineSnap.decodedManifest?.roots.first?.status == .unavailable)
 
         // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
-        // with `.unapprovedSaveRoot` for BOTH Restore AND Undo before touching B!
+        // with `.unapprovedSaveRoot` for createSnapshot, Restore, AND Undo before touching B!
         let staleLink = root.appendingPathComponent("StaleSymlinkRoot")
         try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetA.path)
         try Data("A-target-save".utf8).write(to: symTargetA.appendingPathComponent("a.sav"))
@@ -1110,6 +1144,12 @@ struct AchievementsAndSaveVaultTests {
         _ = try await vault.restoreSnapshot(staleSymSnap, approvedSavePlan: stalePlan)
         try FileManager.default.removeItem(at: staleLink)
         try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetB.path)
+        do {
+            _ = try await vault.createSnapshot(gameID: gameB.id, savePlan: stalePlan, trigger: .manual, settleMilliseconds: 0)
+            Issue.record("Expected unapprovedSaveRoot on retargeted createSnapshot")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == staleRootID)
+        }
         do {
             _ = try await vault.restoreSnapshot(staleSymSnap, approvedSavePlan: stalePlan)
             Issue.record("Expected unapprovedSaveRoot on retargeted Restore")

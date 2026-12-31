@@ -1070,7 +1070,7 @@ public actor SaveVaultManager {
                 try desc.fullFsync()
             }
 
-            // Write & flush the local `preRestore` undo manifest recording exact inverse write-set + original volumeUUIDs!
+            // Write & flush the local `preRestore` undo manifest recording exact inverse write-set + original volumeUUIDs & inodes!
             let undoWriteSet = SaveUndoWriteSet(
                 sourceRestoreID: restoreID,
                 restoredFromSnapshotID: snapshot.id,
@@ -1079,6 +1079,7 @@ public actor SaveVaultManager {
                         rootID: $0.rootID,
                         canonicalPath: $0.canonicalPath,
                         volumeUUID: $0.volumeUUID,
+                        rootInode: $0.rootInode,
                         isolation: $0.isolation,
                         hadPreExistingFiles: $0.hadPreExistingFiles
                     )
@@ -1425,12 +1426,22 @@ public actor SaveVaultManager {
                 throw DurableIOError.volumeUnmounted(path: item.targetPath)
             }
             // Re-verify custom `rootID` when bound to an `approvedSavePlan` (catching retargeted symlinks).
-            // When `approvedSavePlan == nil`, `item.targetPath` is already `F_GETPATH`-resolved `root.canonicalPath`
-            // and is bound to `item.root.volumeUUID`, so APFS on-disk casing differences must not fail Undo!
-            if hasApprovedSavePlan,
-               item.root.rootID.hasPrefix("custom-"),
-               SaveRootIDGenerator.customRootID(expandedPath: item.targetPath) != item.root.rootID {
-                throw SaveVaultError.unapprovedSaveRoot(rootID: item.root.rootID)
+            // When `approvedSavePlan == nil`, `item.targetPath` is `F_GETPATH`-resolved `root.canonicalPath`
+            // (which has zero symlinks), so reject any symlink placed at `item.targetPath` AND enforce `rootInode`!
+            if hasApprovedSavePlan {
+                if item.root.rootID.hasPrefix("custom-"),
+                   SaveRootIDGenerator.customRootID(expandedPath: item.targetPath) != item.root.rootID {
+                    throw SaveVaultError.unapprovedSaveRoot(rootID: item.root.rootID)
+                }
+            } else {
+                var targetStat = stat()
+                if Darwin.lstat(item.targetPath, &targetStat) == 0,
+                   (targetStat.st_mode & S_IFMT) == S_IFLNK {
+                    throw DurableIOError.symlinkRejected(path: item.targetPath)
+                }
+                if DurableFileIO.resolveSymlinkComponentsOnly(item.targetPath) != item.targetPath {
+                    throw DurableIOError.symlinkRejected(path: item.targetPath)
+                }
             }
         }
         func verifyAllowedByCurrentGlob(rootID: String, relativePath: String) throws {
@@ -1464,13 +1475,19 @@ public actor SaveVaultManager {
             for desc in heldDescriptors.values { desc.close() }
         }
         for item in resolvedRoots {
-            if !fm.fileExists(atPath: item.targetPath) {
+            let existedBeforeUndo = fm.fileExists(atPath: item.targetPath)
+            if !existedBeforeUndo {
                 try DurableFileIO.createDirectoryDurably(at: URL(fileURLWithPath: item.targetPath, isDirectory: true), mode: 0o755)
             }
-            // Enforce original volumeUUID when recorded on the undo root!
+            // Enforce original `volumeUUID`, plus `rootInode` when nil-plan Undo opens an existing directory
+            // (so replacing the folder with another directory or symlink on the same volume is ALWAYS rejected!).
+            let expectedInode: ino_t? = (!hasApprovedSavePlan && existedBeforeUndo)
+                ? item.root.rootInode.map { ino_t($0) }
+                : nil
             heldDescriptors[item.root.rootID] = try HeldDirectoryDescriptor(
                 directoryPath: item.targetPath,
-                expectedVolumeUUID: item.root.volumeUUID
+                expectedVolumeUUID: item.root.volumeUUID,
+                expectedInode: expectedInode
             )
         }
 

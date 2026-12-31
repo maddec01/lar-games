@@ -283,22 +283,49 @@ public struct SavePathResolver: Sendable {
             let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
             let canonical = DurableFileIO.resolveDeepestExistingPath(norm)
             let symlinkResolved = DurableFileIO.resolveSymlinkComponentsOnly(norm)
+            let isNormMounted = DurableFileIO.isTargetVolumeMounted(forPath: norm)
             var dirIdentity: FileSystemIdentity?
             var st = stat()
             if Darwin.lstat(canonical, &st) == 0 {
                 dirIdentity = FileSystemIdentity(dev: st.st_dev, ino: st.st_ino)
             }
-            guard !norm.isEmpty,
-                  !seenPaths.contains(norm),
-                  !seenPaths.contains(canonical),
-                  !seenPaths.contains(symlinkResolved),
-                  !seenRootIDs.contains(spec.rootID),
-                  dirIdentity.map({ !seenIdentities.contains($0) }) ?? true else { return }
-            // Prevent overlapping nested `.gameScoped` roots (e.g. broad `drive_c/users` + specific Ludusavi subdir)
-            // so the same physical file is NEVER snapshotted/restored/pruned twice under competing roots!
+            guard !norm.isEmpty else { return }
+
+            // If a duplicate alias matches an already-retained spec:
+            // When the incoming alias is a dangling/unmounted symlink while the earlier entry was its
+            // missing direct target, upgrade the retained spec's `path` to the dangling symlink so
+            // `createSnapshot` records `.unavailable` instead of `.empty`!
+            if seenPaths.contains(norm)
+                || seenPaths.contains(canonical)
+                || seenPaths.contains(symlinkResolved)
+                || seenRootIDs.contains(spec.rootID)
+                || (dirIdentity.map({ seenIdentities.contains($0) }) ?? false) {
+                if !isNormMounted,
+                   let existingIdx = specs.firstIndex(where: {
+                       $0.rootID == spec.rootID
+                           || DurableFileIO.resolveSymlinkComponentsOnly($0.path) == symlinkResolved
+                   }),
+                   DurableFileIO.isTargetVolumeMounted(forPath: specs[existingIdx].path) {
+                    let prev = specs[existingIdx]
+                    specs[existingIdx] = SavePathSpec(
+                        rootID: prev.rootID,
+                        path: norm,
+                        isolation: prev.isolation,
+                        globPatterns: prev.globPatterns,
+                        note: prev.note
+                    )
+                }
+                return
+            }
+
+            // Prevent overlapping nested `.gameScoped` roots (checking both existing canonical paths
+            // and symlink-resolved targets so offline dangling links still suppress nested subdirs!).
             if spec.isolation == .gameScoped {
                 if specs.contains(where: {
-                    $0.isolation == .gameScoped && pathsOverlap(DurableFileIO.resolveDeepestExistingPath($0.path), canonical)
+                    $0.isolation == .gameScoped && (
+                        pathsOverlap(DurableFileIO.resolveDeepestExistingPath($0.path), canonical)
+                            || pathsOverlap(DurableFileIO.resolveSymlinkComponentsOnly($0.path), symlinkResolved)
+                    )
                 }) {
                     return
                 }
@@ -308,12 +335,12 @@ public struct SavePathResolver: Sendable {
             seenPaths.insert(symlinkResolved)
             seenRootIDs.insert(spec.rootID)
             if let dirIdentity { seenIdentities.insert(dirIdentity) }
-            // Store `symlinkResolved` when mounted/valid so a resolved plan points directly at the verified
-            // target directory (never a live symlink that could later be retargeted), while preserving `norm`
-            // for dangling/offline symlinks so `isTargetVolumeMounted` still reports `.unavailable` (never `.empty`!).
+            // Keep `norm` on `SavePathSpec.path`: if a symlink target goes offline after resolution,
+            // `isTargetVolumeMounted(forPath: norm)` still detects the dangling link as `.unavailable`
+            // (never `.empty`), while `SaveVaultManager` re-verifies `customRootID` pre-flight on every op!
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
-                path: DurableFileIO.isTargetVolumeMounted(forPath: norm) ? symlinkResolved : norm,
+                path: norm,
                 isolation: spec.isolation,
                 globPatterns: spec.globPatterns,
                 note: spec.note

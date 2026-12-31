@@ -799,6 +799,7 @@ public struct SaveUndoRootInfo: Codable, Sendable, Equatable {
     public let rootID: String
     public let canonicalPath: String
     public let volumeUUID: String?
+    public let rootInode: UInt64?
     public let isolation: SaveIsolationMode
     public let hadPreExistingFiles: Bool
 
@@ -806,12 +807,14 @@ public struct SaveUndoRootInfo: Codable, Sendable, Equatable {
         rootID: String,
         canonicalPath: String,
         volumeUUID: String? = nil,
+        rootInode: UInt64? = nil,
         isolation: SaveIsolationMode,
         hadPreExistingFiles: Bool
     ) {
         self.rootID = rootID
         self.canonicalPath = canonicalPath
         self.volumeUUID = volumeUUID
+        self.rootInode = rootInode
         self.isolation = isolation
         self.hadPreExistingFiles = hadPreExistingFiles
     }
