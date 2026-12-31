@@ -1065,22 +1065,62 @@ struct AchievementsAndSaveVaultTests {
         #expect(aliasRev.specs.count == 1)
         #expect(aliasFwd.specs[0].rootID == aliasRev.specs[0].rootID)
 
-        // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed before touching B!
+        // Undo with `approvedSavePlan: nil` on a case-differing APFS custom folder MUST succeed cleanly!
+        try Data("after-restore-edit".utf8).write(to: leafSavesTypedLower.appendingPathComponent("hero.sav"))
+        _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: leafPlanAfterDelete)
+        let nilPlanUndo = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: nil)
+        #expect(nilPlanUndo.restoredFileCount == 1)
+        #expect(try String(contentsOf: leafSavesTypedLower.appendingPathComponent("hero.sav"), encoding: .utf8) == "after-restore-edit")
+
+        // Dangling symlink pointing OUTSIDE `/Volumes` resolved through `SavePathResolver.resolve`:
+        // snapshot MUST record `.unavailable` (NOT `.empty`), restore MUST refuse (`volumeUnmounted`),
+        // and restoring the offline snapshot once the target returns MUST NOT prune live saves!
+        let nasMountTarget = root.appendingPathComponent("mnt/nas/Saves", isDirectory: true)
+        let nasLink = root.appendingPathComponent("NASLink")
+        try FileManager.default.createSymbolicLink(atPath: nasLink.path, withDestinationPath: nasMountTarget.path)
+        let nasOfflinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasLink.path]))
+        guard case let .created(nasOfflineSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: nasOfflinePlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("NAS offline snap failed")
+            return
+        }
+        #expect(nasOfflineSnap.decodedManifest?.roots.first?.status == .unavailable)
+        try FileManager.default.createDirectory(at: nasMountTarget, withIntermediateDirectories: true)
+        try Data("nas-precious".utf8).write(to: nasMountTarget.appendingPathComponent("save.dat"))
+        let nasOnlinePlan = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [nasLink.path]))
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(nasOfflineSnap, approvedSavePlan: nasOnlinePlan)
+        }
+        #expect(try String(contentsOf: nasMountTarget.appendingPathComponent("save.dat"), encoding: .utf8) == "nas-precious")
+
+        // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed
+        // with `.unapprovedSaveRoot` for BOTH Restore AND Undo before touching B!
         let staleLink = root.appendingPathComponent("StaleSymlinkRoot")
         try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetA.path)
         try Data("A-target-save".utf8).write(to: symTargetA.appendingPathComponent("a.sav"))
         try Data("B-precious-save".utf8).write(to: symTargetB.appendingPathComponent("b.sav"))
+        let staleRootID = SaveRootIDGenerator.customRootID(expandedPath: staleLink.path)
         let stalePlan = ResolvedSavePlan(gameID: gameB.id, specs: [
-            SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: staleLink.path), path: staleLink.path, isolation: .gameScoped),
+            SavePathSpec(rootID: staleRootID, path: staleLink.path, isolation: .gameScoped),
         ])
         guard case let .created(staleSymSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: stalePlan, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("Stale sym snap failed")
             return
         }
+        try Data("A-v2-before-restore".utf8).write(to: symTargetA.appendingPathComponent("a.sav"))
+        _ = try await vault.restoreSnapshot(staleSymSnap, approvedSavePlan: stalePlan)
         try FileManager.default.removeItem(at: staleLink)
         try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetB.path)
-        await #expect(throws: SaveVaultError.self) {
+        do {
             _ = try await vault.restoreSnapshot(staleSymSnap, approvedSavePlan: stalePlan)
+            Issue.record("Expected unapprovedSaveRoot on retargeted Restore")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == staleRootID)
+        }
+        do {
+            _ = try await vault.undoLastRestore(for: gameB.id, gameTitle: "Other Game", approvedSavePlan: stalePlan)
+            Issue.record("Expected unapprovedSaveRoot on retargeted Undo")
+        } catch SaveVaultError.unapprovedSaveRoot(let badID) {
+            #expect(badID == staleRootID)
         }
         #expect(try String(contentsOf: symTargetB.appendingPathComponent("b.sav"), encoding: .utf8) == "B-precious-save")
 

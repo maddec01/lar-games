@@ -308,11 +308,12 @@ public struct SavePathResolver: Sendable {
             seenPaths.insert(symlinkResolved)
             seenRootIDs.insert(spec.rootID)
             if let dirIdentity { seenIdentities.insert(dirIdentity) }
-            // Store `symlinkResolved` so a resolved plan points directly at the verified target directory
-            // rather than leaving an unresolved symlink that could later be retargeted!
+            // Store `symlinkResolved` when mounted/valid so a resolved plan points directly at the verified
+            // target directory (never a live symlink that could later be retargeted), while preserving `norm`
+            // for dangling/offline symlinks so `isTargetVolumeMounted` still reports `.unavailable` (never `.empty`!).
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
-                path: symlinkResolved,
+                path: DurableFileIO.isTargetVolumeMounted(forPath: norm) ? symlinkResolved : norm,
                 isolation: spec.isolation,
                 globPatterns: spec.globPatterns,
                 note: spec.note

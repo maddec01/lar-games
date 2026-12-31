@@ -538,6 +538,10 @@ public actor SaveVaultManager {
                 ))
                 continue
             }
+            if spec.rootID.hasPrefix("custom-"),
+               SaveRootIDGenerator.customRootID(expandedPath: spec.path) != spec.rootID {
+                throw SaveVaultError.unapprovedSaveRoot(rootID: spec.rootID)
+            }
 
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: spec.path, isDirectory: &isDir), isDir.boolValue else {
@@ -1386,6 +1390,7 @@ public actor SaveVaultManager {
                 gameID: gameID,
                 undoSet: undoSet,
                 resolvedRoots: resolvedRoots,
+                hasApprovedSavePlan: approvedSavePlan != nil,
                 blobSourceRoot: blobSourceRoot,
                 usedLocalRecoveryCopy: usedLocalRecoveryCopy,
                 faultInjection: faultInjection,
@@ -1404,6 +1409,7 @@ public actor SaveVaultManager {
         gameID: String,
         undoSet: SaveUndoWriteSet,
         resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])],
+        hasApprovedSavePlan: Bool,
         blobSourceRoot: URL,
         usedLocalRecoveryCopy: Bool,
         faultInjection: RestoreFaultInjection,
@@ -1418,7 +1424,11 @@ public actor SaveVaultManager {
             guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
                 throw DurableIOError.volumeUnmounted(path: item.targetPath)
             }
-            if item.root.rootID.hasPrefix("custom-"),
+            // Re-verify custom `rootID` when bound to an `approvedSavePlan` (catching retargeted symlinks).
+            // When `approvedSavePlan == nil`, `item.targetPath` is already `F_GETPATH`-resolved `root.canonicalPath`
+            // and is bound to `item.root.volumeUUID`, so APFS on-disk casing differences must not fail Undo!
+            if hasApprovedSavePlan,
+               item.root.rootID.hasPrefix("custom-"),
                SaveRootIDGenerator.customRootID(expandedPath: item.targetPath) != item.root.rootID {
                 throw SaveVaultError.unapprovedSaveRoot(rootID: item.root.rootID)
             }
@@ -2091,10 +2101,10 @@ public actor SaveVaultManager {
 
             case .committingUndo:
                 // NEVER roll back! The Undo live mutations ALREADY committed! Finish inserting `.undo` row forward!
-                await releaseCorruptLockIfHeld()
                 let undoRecURL = recoveryDir.appendingPathComponent("undo-record.json")
                 if let recData = try? Data(contentsOf: undoRecURL),
                    let rec = try? Self.decodeUndoRecord(recData) {
+                    await releaseCorruptLockIfHeld()
                     do {
                         try await repository.insertSaveSnapshot(rec)
                         journal.phase = .committed
