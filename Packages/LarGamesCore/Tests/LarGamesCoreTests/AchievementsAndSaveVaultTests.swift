@@ -1046,8 +1046,8 @@ struct AchievementsAndSaveVaultTests {
         let leafSavesTypedLower = customLink.appendingPathComponent("saveleaf", isDirectory: true)
         try FileManager.default.createDirectory(at: leafSaves, withIntermediateDirectories: true)
         try Data("precious-leaf".utf8).write(to: leafSaves.appendingPathComponent("hero.sav"))
-        let leafPlanBefore = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSavesTypedLower.path, symTargetA.appendingPathComponent("SaveLeaf").path]))
-        #expect(leafPlanBefore.specs.count == 1) // Alias deduplicated cleanly!
+        let leafPlanBefore = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSavesTypedLower.path]))
+        #expect(leafPlanBefore.specs.count == 1)
         guard case let .created(leafSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: leafPlanBefore, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("Leaf snap failed")
             return
@@ -1057,6 +1057,32 @@ struct AchievementsAndSaveVaultTests {
         #expect(leafPlanBefore.specs[0].rootID == leafPlanAfterDelete.specs[0].rootID)
         _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: leafPlanAfterDelete)
         #expect(try String(contentsOf: leafSavesTypedLower.appendingPathComponent("hero.sav"), encoding: .utf8) == "precious-leaf")
+
+        // Reordering case-differing & symlink aliases (`[SaveLeaf, saveleaf]` vs `[saveleaf, SaveLeaf]`) retains the SAME rootID!
+        let aliasFwd = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [symTargetA.appendingPathComponent("SaveLeaf").path, leafSavesTypedLower.path]))
+        let aliasRev = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSavesTypedLower.path, symTargetA.appendingPathComponent("SaveLeaf").path]))
+        #expect(aliasFwd.specs.count == 1)
+        #expect(aliasRev.specs.count == 1)
+        #expect(aliasFwd.specs[0].rootID == aliasRev.specs[0].rootID)
+
+        // Pre-resolved plan pointing to a symlink that is later retargeted from A -> B MUST fail closed before touching B!
+        let staleLink = root.appendingPathComponent("StaleSymlinkRoot")
+        try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetA.path)
+        try Data("A-target-save".utf8).write(to: symTargetA.appendingPathComponent("a.sav"))
+        try Data("B-precious-save".utf8).write(to: symTargetB.appendingPathComponent("b.sav"))
+        let stalePlan = ResolvedSavePlan(gameID: gameB.id, specs: [
+            SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: staleLink.path), path: staleLink.path, isolation: .gameScoped),
+        ])
+        guard case let .created(staleSymSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: stalePlan, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Stale sym snap failed")
+            return
+        }
+        try FileManager.default.removeItem(at: staleLink)
+        try FileManager.default.createSymbolicLink(atPath: staleLink.path, withDestinationPath: symTargetB.path)
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.restoreSnapshot(staleSymSnap, approvedSavePlan: stalePlan)
+        }
+        #expect(try String(contentsOf: symTargetB.appendingPathComponent("b.sav"), encoding: .utf8) == "B-precious-save")
 
         let idBeforeRetarget = SaveRootIDGenerator.customRootID(expandedPath: customLink.path)
         try FileManager.default.removeItem(at: customLink)
@@ -1188,11 +1214,48 @@ struct AchievementsAndSaveVaultTests {
         let rCorrupt = await freshVault.reconcilePendingRecoveriesOnStartup()
         #expect(rCorrupt.corruptedJournalCount == 1)
         #expect(await freshMonitor.isGameLocked(gameA.id))
-        // Now repair the journal and click Re-Check -> MUST atomically transfer lock, roll back, and unlock!
+        // Now simulate Case A: corrupt -> directory chmod 000 for one pass -> both repaired -> MUST roll back & unlock!
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: recDirCorrupt.path)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() != nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: recDirCorrupt.path)
         try origJournalBytes.write(to: jCorruptURL)
         let rRepaired = await freshVault.reconcilePendingRecoveriesOnStartup()
         #expect(rRepaired.rolledBackApplyingCount == 1)
         #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-corrupt-repair")
+        #expect(!(await freshMonitor.isGameLocked(gameA.id)))
+        #expect(await freshMonitor.globalVaultRecoveryBarrier() == nil)
+
+        // Case B: committed `.promotingPreRestore` offline -> unreadable journal for one pass -> readable -> unlocked & Undo works!
+        try Data("A-case-B-before".utf8).write(to: dirA.appendingPathComponent("a.sav"))
+        _ = try await freshVault.restoreSnapshot(snapA, approvedSavePlan: planA, faultInjection: .simulateVaultOfflineOnPromotion)
+        let promoDirB = try #require(
+            try FileManager.default.contentsOfDirectory(at: paths.restoreRecoveryDirectory, includingPropertiesForKeys: nil).first
+        )
+        let promoJournalB = promoDirB.appendingPathComponent("restore-journal.json")
+        let savedPromoJournalBytes = try Data(contentsOf: promoJournalB)
+        await freshVault.setVaultRoot(URL(fileURLWithPath: "/Volumes/LAR_OFFLINE_CASE_B_999/Vault"))
+        try Data("{transient-corrupt".utf8).write(to: promoJournalB)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(await freshMonitor.isGameLocked(gameA.id)) // Corrupt lock acquired from sibling pre-restore-manifest.json
+        try savedPromoJournalBytes.write(to: promoJournalB)
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+        #expect(!(await freshMonitor.isGameLocked(gameA.id))) // Corrupt lock released on decoded `.promotingPreRestore`!
+        let caseBUndo = try await freshVault.undoLastRestore(for: gameA.id, gameTitle: "Stardew Valley", approvedSavePlan: planA)
+        #expect(caseBUndo.usedLocalRecoveryCopy == true)
+        #expect(try String(contentsOf: dirA.appendingPathComponent("a.sav"), encoding: .utf8) == "A-case-B-before")
+        await freshVault.setVaultRoot(prevVault)
+
+        // Unconditional orphan-lock cleanup test: fail rollback -> remove recovery dir manually -> reconcile MUST release lock!
+        try Data("A-orphan-test".utf8).write(to: dirA.appendingPathComponent("a.sav"))
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await freshVault.restoreSnapshot(snapA, approvedSavePlan: planA, faultInjection: .failDuringApplyAndRollback)
+        }
+        #expect(await freshMonitor.isGameLocked(gameA.id))
+        let orphanDirs = try FileManager.default.contentsOfDirectory(at: paths.restoreRecoveryDirectory, includingPropertiesForKeys: nil)
+        #expect(!orphanDirs.isEmpty)
+        for d in orphanDirs { try FileManager.default.removeItem(at: d) }
+        _ = await freshVault.reconcilePendingRecoveriesOnStartup()
         #expect(!(await freshMonitor.isGameLocked(gameA.id)))
 
         // 12. Unreadable recovery subdirectory (`chmod 000`) MUST NOT be discarded and MUST engage global barrier!

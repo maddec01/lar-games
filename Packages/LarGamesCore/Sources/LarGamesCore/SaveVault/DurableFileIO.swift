@@ -227,8 +227,8 @@ public enum DurableFileIO: Sendable {
 
     /// Resolves ONLY symbolic-link (`S_IFLNK`) path components left-to-right via `lstat` + `readlink`,
     /// preserving the exact configured spelling of every non-symlink component (whether existing or deleted!).
-    /// Guarantees `customRootID` stays 100% invariant across leaf deletion, volume unmount, and Unicode/APFS
-    /// edge cases while still reflecting symlink retargets.
+    /// Keeps `customRootID` invariant across leaf deletion and Unicode/APFS edge cases while reflecting
+    /// symlink retargets on mounted paths.
     public static func resolveSymlinkComponentsOnly(_ rawPath: String) -> String {
         var remaining = lexicallyNormalizePath(rawPath).split(separator: "/").map(String.init)
         var resolvedComps: [String] = []
@@ -284,22 +284,6 @@ public enum DurableFileIO: Sendable {
             prefixCount -= 1
         }
         return normalized
-    }
-
-    /// Returns the deepest existing ancestor path of `rawPath` (falling back to `"/"`).
-    public static func deepestExistingAncestor(of rawPath: String) -> String {
-        let normalized = lexicallyNormalizePath(rawPath)
-        let comps = normalized.split(separator: "/").map(String.init)
-        var prefixCount = comps.count
-        while prefixCount > 0 {
-            let candidate = "/" + comps.prefix(prefixCount).joined(separator: "/")
-            var st = stat()
-            if Darwin.lstat(candidate, &st) == 0 {
-                return candidate
-            }
-            prefixCount -= 1
-        }
-        return "/"
     }
 
     /// Resolves symlinks (including intermediate symlinks) and detects BOTH unmounted `/Volumes/<Name>`

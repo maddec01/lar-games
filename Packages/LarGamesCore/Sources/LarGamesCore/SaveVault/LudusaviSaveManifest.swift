@@ -308,9 +308,11 @@ public struct SavePathResolver: Sendable {
             seenPaths.insert(symlinkResolved)
             seenRootIDs.insert(spec.rootID)
             if let dirIdentity { seenIdentities.insert(dirIdentity) }
+            // Store `symlinkResolved` so a resolved plan points directly at the verified target directory
+            // rather than leaving an unresolved symlink that could later be retargeted!
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
-                path: norm,
+                path: symlinkResolved,
                 isolation: spec.isolation,
                 globPatterns: spec.globPatterns,
                 note: spec.note
@@ -338,15 +340,25 @@ public struct SavePathResolver: Sendable {
                 profile: profile
             ),
             let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
-                for s in runnerSpecs {
+                // Sort custom specs deterministically by symlink-resolved path so reordering case/symlink aliases
+                // (e.g. `[SaveLeaf, saveleaf]` vs `[saveleaf, SaveLeaf]`) always retains the same canonical `rootID`!
+                let nonCustom = runnerSpecs.filter { !$0.rootID.hasPrefix("custom-") }
+                let custom = runnerSpecs
+                    .filter { $0.rootID.hasPrefix("custom-") }
+                    .sorted { DurableFileIO.resolveSymlinkComponentsOnly($0.path) < DurableFileIO.resolveSymlinkComponentsOnly($1.path) }
+                for s in nonCustom + custom {
                     appendUnique(s)
                 }
             }
         } else {
-            // Even without a local installation, include any explicit custom save paths & registry notices.
-            for custom in (override?.customSavePaths ?? [])
-                where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                let expanded = CustomSavePathExpander.expand(custom)
+            // Even without a local installation, include any explicit custom save paths & registry notices,
+            // sorted deterministically by symlink-resolved path so reordering aliases never changes the retained ID!
+            let sortedCustom = (override?.customSavePaths ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { CustomSavePathExpander.expand($0) }
+                .sorted { DurableFileIO.resolveSymlinkComponentsOnly($0) < DurableFileIO.resolveSymlinkComponentsOnly($1) }
+            for expanded in sortedCustom {
                 appendUnique(SavePathSpec(
                     rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded),
                     path: expanded,

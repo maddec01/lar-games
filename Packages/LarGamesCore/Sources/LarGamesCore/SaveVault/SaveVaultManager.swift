@@ -831,6 +831,12 @@ public actor SaveVaultManager {
             guard DurableFileIO.isTargetVolumeMounted(forPath: root.approvedPath) else {
                 throw DurableIOError.volumeUnmounted(path: root.approvedPath)
             }
+            // Re-verify custom `rootID` against current symlink resolution so a pre-resolved plan whose
+            // symlink was retargeted to another folder can NEVER write into the wrong directory!
+            if root.rootID.hasPrefix("custom-"),
+               SaveRootIDGenerator.customRootID(expandedPath: root.approvedPath) != root.rootID {
+                throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
+            }
         }
         let rootByID = Dictionary(uniqueKeysWithValues: approvedRoots.map { ($0.rootID, $0) })
         for file in targetFiles {
@@ -1407,10 +1413,14 @@ public actor SaveVaultManager {
         let filesToRestore = undoSet.overwrittenPaths + undoSet.prunedPaths
         let rootInfoByID = Dictionary(uniqueKeysWithValues: resolvedRoots.map { ($0.root.rootID, $0) })
 
-        // Pre-flight BEFORE creating directories: validate volumes, paths, approved globs, and verify ALL blobs!
+        // Pre-flight BEFORE creating directories: validate volumes, symlink targets, paths, approved globs, and ALL blobs!
         for item in resolvedRoots {
             guard DurableFileIO.isTargetVolumeMounted(forPath: item.targetPath) else {
                 throw DurableIOError.volumeUnmounted(path: item.targetPath)
+            }
+            if item.root.rootID.hasPrefix("custom-"),
+               SaveRootIDGenerator.customRootID(expandedPath: item.targetPath) != item.root.rootID {
+                throw SaveVaultError.unapprovedSaveRoot(rootID: item.root.rootID)
             }
         }
         func verifyAllowedByCurrentGlob(rootID: String, relativePath: String) throws {
@@ -1977,18 +1987,30 @@ public actor SaveVaultManager {
                 continue
             }
 
+            let holdsCorruptLock = activeCorruptLockOwners.contains(corruptOwner)
+                || heldPendingOwnersBeforeScan.contains(corruptOwner)
+
+            func releaseCorruptLockIfHeld() async {
+                if holdsCorruptLock {
+                    await sessionMonitor.releaseExternalLock(ownerID: corruptOwner)
+                    activeCorruptLockOwners.remove(corruptOwner)
+                }
+            }
+
             switch journal.phase {
             case .preparing:
                 try? fm.removeItem(at: recoveryDir)
+                await releaseCorruptLockIfHeld()
                 discardedPreparing += 1
 
             case .committed, .rolledBack:
                 try? fm.removeItem(at: recoveryDir)
+                await releaseCorruptLockIfHeld()
                 cleanedTerminal += 1
 
             case .applying:
                 let lockOwner = "recovery-\(journal.restoreID)"
-                if activeCorruptLockOwners.contains(corruptOwner) {
+                if holdsCorruptLock {
                     // Atomically transfer our own previously-held `corrupt-recovery-*` lock to `recovery-<id>`
                     // in a single actor turn (ZERO unlocked gap, and never self-blocks on Re-Check after repair!).
                     await sessionMonitor.upgradeExternalLockToPendingRecovery(
@@ -2047,7 +2069,8 @@ public actor SaveVaultManager {
                 }
 
             case .promotingPreRestore:
-                // NEVER roll back! The restore ALREADY committed!
+                // NEVER roll back! The restore ALREADY committed! Release any prior transient corrupt lock!
+                await releaseCorruptLockIfHeld()
                 let localManifestURL = recoveryDir.appendingPathComponent("pre-restore-manifest.json")
                 if let manifestData = try? Data(contentsOf: localManifestURL),
                    let manifest = try? JSONDecoder().decode(SaveSnapshotManifest.self, from: manifestData) {
@@ -2068,6 +2091,7 @@ public actor SaveVaultManager {
 
             case .committingUndo:
                 // NEVER roll back! The Undo live mutations ALREADY committed! Finish inserting `.undo` row forward!
+                await releaseCorruptLockIfHeld()
                 let undoRecURL = recoveryDir.appendingPathComponent("undo-record.json")
                 if let recData = try? Data(contentsOf: undoRecURL),
                    let rec = try? Self.decodeUndoRecord(recData) {
@@ -2097,15 +2121,20 @@ public actor SaveVaultManager {
 
         // Release ONLY stale `corrupt-recovery-*` or orphaned `recovery-*` locks from BEFORE the scan
         // whose recovery directory is CONFIRMED ABSENT (`ENOENT`) on disk right now!
+        // Keep tracking any still-held `corrupt-recovery-*` lock whose directory still exists so a later
+        // repair pass can atomically hand it off or release it!
+        var remainingCorruptOwners = seenCorruptLockOwners
         let staleCorruptOwners = activeCorruptLockOwners.subtracting(seenCorruptLockOwners)
         for staleOwner in staleCorruptOwners {
             if isRecoveryDirectoryConfirmedAbsent(forOwner: staleOwner) {
                 await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
+            } else {
+                remainingCorruptOwners.insert(staleOwner)
             }
         }
-        activeCorruptLockOwners = seenCorruptLockOwners
+        activeCorruptLockOwners = remainingCorruptOwners
 
-        let livePendingOwners = seenCorruptLockOwners.union(seenActiveRecoveryOwners)
+        let livePendingOwners = remainingCorruptOwners.union(seenActiveRecoveryOwners)
         for orphanedOwner in heldPendingOwnersBeforeScan.subtracting(livePendingOwners)
             where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
             if isRecoveryDirectoryConfirmedAbsent(forOwner: orphanedOwner) {
