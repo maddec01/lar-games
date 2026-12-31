@@ -1,5 +1,20 @@
 import Foundation
 
+enum CustomSavePathExpander: Sendable {
+    static func expand(_ raw: String, homePath: String = FileManager.default.homeDirectoryForCurrentUser.path) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" {
+            return homePath
+        }
+        if trimmed.hasPrefix("~/") {
+            return URL(fileURLWithPath: homePath)
+                .appendingPathComponent(String(trimmed.dropFirst(2)))
+                .standardizedFileURL.path
+        }
+        return URL(fileURLWithPath: trimmed).standardizedFileURL.path
+    }
+}
+
 // MARK: - Ranked Executable Resolver (Windows / Lar-Owned Installs)
 
 public enum ExecutableResolver: Sendable {
@@ -608,14 +623,27 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         )
     }
 
+    private static func expandCustomSavePath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" {
+            return FileManager.default.homeDirectoryForCurrentUser.path
+        }
+        if trimmed.hasPrefix("~/") {
+            return FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(String(trimmed.dropFirst(2)))
+                .standardizedFileURL.path
+        }
+        return URL(fileURLWithPath: trimmed).standardizedFileURL.path
+    }
+
     public func savePathSpecs(
         for game: GameRecord,
         installation: GameInstallation,
         override: GameOverride?
     ) async throws -> [SavePathSpec] {
         var specs: [SavePathSpec] = []
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: Self.expandCustomSavePath(custom), isolation: .gameScoped))
         }
         return specs
     }
@@ -684,7 +712,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         }
         let status = await runtimeManager.resolveDepotDownloaderBinary()
         guard case let .ready(_, binaryPath, _, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install DepotDownloader (`brew install depotdownloader`) to download Windows Steam depots.")
+            throw RunnerError.runtimeUnavailable("Install DepotDownloader (`brew tap steamre/tools && brew install depotdownloader`) to download Windows Steam depots.")
         }
         let installer = DepotDownloaderInstaller(depotDownloaderPath: binaryPath, paths: paths)
         return try await installer.installDepot(
@@ -841,8 +869,8 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
                 isolation: .gameScoped
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }
@@ -947,9 +975,20 @@ public struct RetroArchRunner: GameRunner, Sendable {
         }
 
         let sessionID = UUID().uuidString.lowercased()
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
+        // Validate environment & compute save specs BEFORE writing ephemeral RunTmp/<sessionId>/retroarch.cfg
+        // so an invalid env override can never leave an orphaned config/token on disk!
+        let env = try EnvironmentAllowlist.mergeEnvironment(
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
+            overrideEnv: override?.envVars ?? [:],
+            runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
+        )
+        let extraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
+        let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
+
         let userBaseConfig = userConfigDirectory.appendingPathComponent("config/retroarch.cfg")
         let userCoreOpts = userConfigDirectory.appendingPathComponent("config/retroarch-core-options.cfg")
-
         let liveMetrics = await screenMetricsProvider()
         let isolated: RetroArchConfigIsolator.SessionConfigResult
         do {
@@ -966,17 +1005,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
             throw RunnerError.configPreparationFailed(error.localizedDescription)
         }
 
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
-        let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
-            overrideEnv: override?.envVars ?? [:],
-            runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
-        )
-        let extraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
         let arguments = ["--config", isolated.configURL.path, "-L", coreURL.path, romURL.path] + extraArgs
-
-        let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
-        let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
 
         return LaunchPlan(
             sessionID: sessionID,
@@ -1028,8 +1057,8 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 globPatterns: ["\(stem).state*"]
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }
@@ -1151,8 +1180,8 @@ public struct PPSSPPRunner: GameRunner, Sendable {
                 note: "Shared PSP SAVEDATA container."
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }
@@ -1276,8 +1305,8 @@ public struct DolphinRunner: GameRunner, Sendable {
                 note: "Shared Dolphin \(game.platformSystem.displayName) save container."
             ),
         ]
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }

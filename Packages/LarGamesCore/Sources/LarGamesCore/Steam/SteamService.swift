@@ -191,9 +191,13 @@ public struct DepotDownloaderInstaller: Sendable {
         let stateLock = NSLock()
         final class StreamBox: @unchecked Sendable {
             var resumed = false
+            var cancelled = false
+            var started = false
             var utf8Buffer = Data()
         }
         let box = StreamBox()
+
+        try Task.checkCancellation()
 
         let emitCompleteLines: @Sendable (Data, Bool) -> Void = { chunk, flushAll in
             var linesToEmit: [String] = []
@@ -249,9 +253,32 @@ public struct DepotDownloaderInstaller: Sendable {
                         continuation.resume(returning: finished.terminationStatus)
                     }
                 }
+
+                // Atomically check cancellation before spawning so a pre-cancelled task NEVER runs DepotDownloader!
+                let shouldSpawn: Bool = stateLock.withLock {
+                    if box.cancelled || Task.isCancelled {
+                        box.cancelled = true
+                        box.resumed = true
+                        return false
+                    }
+                    box.started = true
+                    return true
+                }
+                guard shouldSpawn else {
+                    outPipe.fileHandleForReading.readabilityHandler = nil
+                    continuation.resume(returning: -1)
+                    return
+                }
+
                 do {
                     try proc.run()
-                    progress(InstallProgress(fractionCompleted: nil, message: "Starting DepotDownloader for Steam #\(appID)…"))
+                    // Re-check if `onCancel` raced with `proc.run()`.
+                    let cancelledDuringRun = stateLock.withLock { box.cancelled }
+                    if cancelledDuringRun && proc.isRunning {
+                        proc.terminate()
+                    } else {
+                        progress(InstallProgress(fractionCompleted: nil, message: "Starting DepotDownloader for Steam #\(appID)…"))
+                    }
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
                     let shouldResume = stateLock.withLock {
@@ -265,12 +292,16 @@ public struct DepotDownloaderInstaller: Sendable {
                 }
             }
         } onCancel: {
-            if proc.isRunning {
+            let shouldTerminate = stateLock.withLock { () -> Bool in
+                box.cancelled = true
+                return box.started
+            }
+            if shouldTerminate && proc.isRunning {
                 proc.terminate()
             }
         }
 
-        if Task.isCancelled {
+        if Task.isCancelled || stateLock.withLock({ box.cancelled }) {
             return .cancelled
         }
         guard exitStatus == 0 else {
@@ -291,5 +322,151 @@ public struct DepotDownloaderInstaller: Sendable {
             lastVerifiedAt: Date()
         )
         return .installed(installation)
+    }
+}
+
+/// Parses Unicode block QR codes emitted by `DepotDownloader -qr` into a clean 2D boolean module matrix
+/// (`true` = dark module, `false` = light module) so the macOS UI can render a crisp, dark-on-white
+/// scannable QR image regardless of QR version (21×21, 25×25, 29×29, 33×33, 37×37) or Dark/Light appearance.
+public enum DepotQRParser: Sendable {
+    public struct QRMatrix: Sendable, Equatable {
+        public let width: Int
+        public let height: Int
+        /// Row-major `modules[row][col]` where `true` means dark (black) module.
+        public let modules: [[Bool]]
+
+        public init(modules: [[Bool]]) {
+            self.modules = modules
+            self.height = modules.count
+            self.width = modules.first?.count ?? 0
+        }
+    }
+
+    private static let qrGlyphs: Set<Character> = ["█", "▀", "▄", " "]
+
+    /// Extracts the most recent QR block from `lines` (handling both full-block 2-char-wide `██`/`  `
+    /// and compact half-block `▀`/`▄`/`█`/` ` encodings, with auto-inversion when white-on-black).
+    public static func extractQRMatrix(from lines: [String]) -> QRMatrix? {
+        // Collect contiguous runs of lines composed strictly of QR block glyphs + spaces (with at least 1 block glyph).
+        var blocks: [[String]] = []
+        var current: [String] = []
+
+        func isQRLine(_ line: String) -> Bool {
+            guard line.count >= 15 else { return false }
+            var hasBlock = false
+            for ch in line {
+                guard qrGlyphs.contains(ch) else { return false }
+                if ch != " " { hasBlock = true }
+            }
+            return hasBlock
+        }
+
+        for line in lines {
+            if isQRLine(line) {
+                current.append(line)
+            } else if !current.isEmpty {
+                blocks.append(current)
+                current = []
+            }
+        }
+        if !current.isEmpty {
+            blocks.append(current)
+        }
+
+        guard let rawBlock = blocks.last(where: { $0.count >= 10 }) else {
+            return nil
+        }
+
+        let usesHalfBlocks = rawBlock.contains { $0.contains("▀") || $0.contains("▄") }
+        let maxLen = rawBlock.map(\.count).max() ?? 0
+        guard maxLen >= 15 else { return nil }
+
+        // Pad all lines to uniform width.
+        let padded = rawBlock.map { line -> [Character] in
+            let chars = Array(line)
+            if chars.count < maxLen {
+                return chars + Array(repeating: " ", count: maxLen - chars.count)
+            }
+            return chars
+        }
+
+        var rows: [[Bool]] = []
+        if usesHalfBlocks {
+            // Each character encodes 2 vertical modules: top (`█` or `▀`) and bottom (`█` or `▄`).
+            for charRow in padded {
+                var topRow: [Bool] = []
+                var bottomRow: [Bool] = []
+                topRow.reserveCapacity(maxLen)
+                bottomRow.reserveCapacity(maxLen)
+                for ch in charRow {
+                    topRow.append(ch == "█" || ch == "▀")
+                    bottomRow.append(ch == "█" || ch == "▄")
+                }
+                rows.append(topRow)
+                rows.append(bottomRow)
+            }
+        } else {
+            // Full-block format: detect 2-char horizontal scaling (`██` / `  `) typical of terminal QR printers.
+            let isDoubledHorizontally: Bool = {
+                guard maxLen % 2 == 0 else { return false }
+                for charRow in padded {
+                    for i in stride(from: 0, to: maxLen, by: 2) {
+                        if charRow[i] != charRow[i + 1] { return false }
+                    }
+                }
+                return true
+            }()
+            let step = isDoubledHorizontally ? 2 : 1
+            for charRow in padded {
+                var row: [Bool] = []
+                for i in stride(from: 0, to: maxLen, by: step) {
+                    row.append(charRow[i] == "█")
+                }
+                rows.append(row)
+            }
+        }
+
+        guard let firstRow = rows.first, !firstRow.isEmpty else { return nil }
+
+        // Auto-detect polarity: a QR quiet zone border is light (`false`), whereas `DepotDownloader` on dark
+        // terminals often prints light quiet zone using `█` (`true`) so dark modules are spaces (`false`).
+        // Check perimeter cells: if > 60% of the outer border is `true`, invert the matrix so dark modules are `true`!
+        let h = rows.count
+        let w = firstRow.count
+        var borderTotal = 0
+        var borderTrue = 0
+        for x in 0..<w {
+            borderTotal += 2
+            if rows[0][x] { borderTrue += 1 }
+            if rows[h - 1][x] { borderTrue += 1 }
+        }
+        for y in 0..<h {
+            borderTotal += 2
+            if rows[y][0] { borderTrue += 1 }
+            if rows[y][w - 1] { borderTrue += 1 }
+        }
+        if borderTotal > 0 && Double(borderTrue) / Double(borderTotal) > 0.6 {
+            rows = rows.map { $0.map { !$0 } }
+        }
+
+        // Trim any empty outer quiet-zone rows/columns so the renderer applies a clean uniform quiet zone.
+        var minY = h
+        var maxY = -1
+        var minX = w
+        var maxX = -1
+        for y in 0..<h {
+            for x in 0..<w where rows[y][x] {
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+            }
+        }
+        guard minY <= maxY, minX <= maxX else { return nil }
+        let cropped = (minY...maxY).map { y in Array(rows[y][minX...maxX]) }
+        let cw = cropped[0].count
+        let ch = cropped.count
+        guard cw >= 15, ch >= 15 else { return nil }
+        return QRMatrix(modules: cropped)
     }
 }

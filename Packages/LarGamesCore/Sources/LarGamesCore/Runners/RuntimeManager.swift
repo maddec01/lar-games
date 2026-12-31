@@ -592,7 +592,7 @@ public actor RuntimeManager {
                 return .ready(version: "Homebrew", path: systemCandidate, source: .systemApplication, isCodeSignVerified: false)
             }
         }
-        return .missing(guidance: "Install DepotDownloader (`brew install depotdownloader`) to download Windows Steam depots directly.")
+        return .missing(guidance: "Install DepotDownloader (`brew tap steamre/tools && brew install depotdownloader`) to download Windows Steam depots directly.")
     }
 
     public func installedRetroArchCoreNames() -> [String] {

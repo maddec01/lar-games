@@ -1,5 +1,7 @@
+import CoreImage
 import Foundation
 import Testing
+import Vision
 @testable import LarGamesCore
 
 private actor MockWorkspaceBridge: WorkspaceSessionBridge {
@@ -1094,15 +1096,179 @@ struct ExecutionEngineTests {
             #expect(await monitor.isGameLocked(storedID))
             #expect(await monitor.isSaveContainerLocked(prefixSaveRoot))
 
-            // Stopping the session kills wineserver (`wineserver -k`) and releases locks cleanly!
+            // Stopping the session runs `wineserver -k` (~2.3s graceful shutdown) and keeps locks held until wineserver exits!
             await monitor.stopSession(gameID: storedID)
-            for _ in 0..<50 {
+            for _ in 0..<240 {
                 if !(await monitor.isGameLocked(storedID)) { break }
                 try await Task.sleep(for: .milliseconds(25))
             }
             #expect(!(await monitor.isGameLocked(storedID)))
             #expect(!(await monitor.isSaveContainerLocked(prefixSaveRoot)))
         }
+    }
+
+    // MARK: 10. Real 29x29 Steam QR Parser + Vision Decode, Pre-Cancel No-Spawn, Tilde Save Path & RetroArch Cleanup
+
+    @Test("DepotQRParser decodes real 29x29 Steam QR blocks (both full and inverted half-block), pre-cancelled install never spawns, and tilde save paths expand")
+    func testQRParsingPreCancelAndSavePathExpansion() async throws {
+        let root = try makeTempDir("qr-cancel")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = LarGamesPaths(applicationSupportRoot: root)
+
+        // 1. Generate a real 29x29+ Steam-length QR code via CoreImage, serialize to BOTH full-block and inverted half-block text,
+        //    parse with DepotQRParser, render dark-on-white, and verify Apple Vision decodes the exact Steam URL!
+        let payload = "https://s.team/q/1/12345678901234567890"
+        let qrFilter = try #require(CIFilter(name: "CIQRCodeGenerator"))
+        qrFilter.setValue(Data(payload.utf8), forKey: "inputMessage")
+        qrFilter.setValue("M", forKey: "inputCorrectionLevel")
+        let ciImage = try #require(qrFilter.outputImage)
+        let ciCtx = CIContext()
+        let cgQR = try #require(ciCtx.createCGImage(ciImage, from: ciImage.extent))
+        let w = cgQR.width
+        let h = cgQR.height
+        #expect(w >= 29 && h >= 29)
+
+        var rawPixels = [UInt8](repeating: 255, count: w * h)
+        let grayCtx = try #require(CGContext(
+            data: &rawPixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w,
+            space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        grayCtx.draw(cgQR, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let isDark: (Int, Int) -> Bool = { r, c in rawPixels[r * w + c] < 128 }
+
+        // Variant A: Full-block `██`/`  ` with 2-module quiet zone
+        var fullLines = ["Connecting to Steam3...", "Use the Steam Mobile App to sign in:"]
+        let qz = 2
+        for r in -qz..<(h + qz) {
+            var line = ""
+            for c in -qz..<(w + qz) {
+                let dark = (r >= 0 && r < h && c >= 0 && c < w) ? isDark(r, c) : false
+                line += dark ? "██" : "  "
+            }
+            fullLines.append(line)
+        }
+
+        // Variant B: Inverted half-block (`█` = light quiet zone, ` ` = dark module, typical of dark terminals!)
+        var halfLines = ["Scan QR:"]
+        let totalH = h + qz * 2
+        let totalW = w + qz * 2
+        let isLightAt: (Int, Int) -> Bool = { rr, cc in
+            let r = rr - qz
+            let c = cc - qz
+            guard r >= 0 && r < h && c >= 0 && c < w else { return true }
+            return !isDark(r, c)
+        }
+        for rr in stride(from: 0, to: totalH, by: 2) {
+            var line = ""
+            for cc in 0..<totalW {
+                let topLight = isLightAt(rr, cc)
+                let botLight = (rr + 1 < totalH) ? isLightAt(rr + 1, cc) : true
+                switch (topLight, botLight) {
+                case (true, true): line.append("█")
+                case (true, false): line.append("▀")
+                case (false, true): line.append("▄")
+                case (false, false): line.append(" ")
+                }
+            }
+            halfLines.append(line)
+        }
+
+        for variantLines in [fullLines, halfLines] {
+            let matrix = try #require(DepotQRParser.extractQRMatrix(from: variantLines))
+            #expect(matrix.width >= 29 && matrix.height >= 29 && matrix.width == matrix.height)
+            // Render dark-on-white CGImage with 4-module quiet zone and decode with Apple Vision!
+            let scale = 6
+            let pad = 4
+            let imgW = (matrix.width + pad * 2) * scale
+            let imgH = (matrix.height + pad * 2) * scale
+            let renderCtx = try #require(CGContext(
+                data: nil, width: imgW, height: imgH,
+                bitsPerComponent: 8, bytesPerRow: imgW * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            renderCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            renderCtx.fill(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+            renderCtx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            for row in 0..<matrix.height {
+                let y = (matrix.height - 1 - row + pad) * scale
+                for col in 0..<matrix.width where matrix.modules[row][col] {
+                    renderCtx.fill(CGRect(x: (col + pad) * scale, y: y, width: scale, height: scale))
+                }
+            }
+            let rendered = try #require(renderCtx.makeImage())
+            let req = VNDetectBarcodesRequest()
+            let handler = VNImageRequestHandler(cgImage: rendered, options: [:])
+            try handler.perform([req])
+            let decoded = req.results?.first?.payloadStringValue
+            #expect(decoded == payload)
+        }
+
+        // 2. Pre-cancelled DepotDownloaderInstaller.installDepot MUST NOT spawn the binary!
+        let markerFile = root.appendingPathComponent("should-not-exist.txt")
+        let fakeDepot = root.appendingPathComponent("fake-depot.sh")
+        try Data("#!/bin/sh\ntouch '\(markerFile.path)'\nexit 0\n".utf8).write(to: fakeDepot)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeDepot.path)
+        let installer = DepotDownloaderInstaller(depotDownloaderPath: fakeDepot.path, paths: paths)
+
+        let cancelledTask = Task<InstallOutcome?, any Error> {
+            // Cancel before invoking installDepot
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await installer.installDepot(appID: 1245620, gameID: "g1", title: "Test", buildVariant: .windows) { _ in }
+        }
+        do {
+            let outcome = try await cancelledTask.value
+            #expect(outcome == .cancelled)
+        } catch is CancellationError {
+            // Expected!
+        }
+        #expect(!FileManager.default.fileExists(atPath: markerFile.path))
+
+        // 3. Tilde expansion in customSavePaths!
+        let nativeRunner = NativeMacOSRunner(hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true))
+        let dummyGame = GameRecord(canonicalKey: "standalone:demo", title: "Demo", source: .standalone, platformSystem: .macOS)
+        let dummyInstall = GameInstallation(gameID: dummyGame.id, buildVariant: .macOS, installOwner: .user, installPath: root.path)
+        let tildeOverride = GameOverride(gameID: dummyGame.id, customSavePaths: ["~/MyCustomSaves"])
+        let specs = try await nativeRunner.savePathSpecs(for: dummyGame, installation: dummyInstall, override: tildeOverride)
+        let expectedPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("MyCustomSaves").standardizedFileURL.path
+        #expect(specs.first?.path == expectedPath)
+
+        // 4. RetroArchRunner invalid env override leaves ZERO orphaned RunTmp/<sessionId> directory!
+        let appsDir = root.appendingPathComponent("Apps", isDirectory: true)
+        let raBin = appsDir.appendingPathComponent("RetroArch.app/Contents/MacOS/RetroArch")
+        let raCores = root.appendingPathComponent("RA/cores", isDirectory: true)
+        try FileManager.default.createDirectory(at: raBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: raCores, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: raBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: raBin.path)
+        try Data("core".utf8).write(to: raCores.appendingPathComponent("snes9x_libretro.dylib"))
+        let snesROM = root.appendingPathComponent("chrono.sfc")
+        try Data("rom".utf8).write(to: snesROM)
+        let raRunner = RetroArchRunner(
+            runtimeManager: RuntimeManager(paths: paths, applicationsDirectory: appsDir),
+            paths: paths,
+            userConfigDirectory: root.appendingPathComponent("RA", isDirectory: true)
+        )
+        let badOverride = GameOverride(gameID: dummyGame.id, envVars: ["DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib"])
+        let snesGame = GameRecord(canonicalKey: "rom:snes:1", title: "Chrono", source: .rom, platformSystem: .snes)
+        let snesInst = GameInstallation(gameID: snesGame.id, buildVariant: .rom, installOwner: .user, installPath: snesROM.path)
+        await #expect(throws: RunnerError.self) {
+            _ = try await raRunner.prepareLaunch(
+                game: snesGame,
+                installation: snesInst,
+                displayPolicy: .desktopWindow,
+                profile: nil,
+                override: badOverride,
+                credentialHandoff: RunnerCredentialHandoff(retroAchievementsUsername: "u", retroAchievementsToken: "secret-token")
+            )
+        }
+        let runTmpContents = (try? FileManager.default.contentsOfDirectory(atPath: paths.ephemeralRunDirectory.path)) ?? []
+        #expect(runTmpContents.isEmpty)
     }
 
     // MARK: - Helper

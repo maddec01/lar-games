@@ -175,6 +175,7 @@ public actor ProcessSessionMonitor {
     private var gameLocks: [String: String] = [:] // gameID -> sessionID
     private var saveContainerLocks: [String: Set<String>] = [:] // canonicalSaveRoot -> set of sessionIDs
     private var observersInstalled = false
+    private var lastWakeTimestamp: Date?
     private var startupReconcileState: ReconcileState = .notStarted
     private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -593,6 +594,7 @@ public actor ProcessSessionMonitor {
            let wsPath = tracked.wineserverPath,
            let prefixPath = tracked.record.trackedWinePrefix,
            FileManager.default.isExecutableFile(atPath: wsPath) {
+            let wineServerWasLive = DarwinProcessInspector.findLiveWineServerPID(forPrefix: prefixPath, notBefore: nil) != nil
             let killProc = Process()
             killProc.executableURL = URL(fileURLWithPath: wsPath)
             killProc.arguments = ["-k"]
@@ -602,6 +604,16 @@ public actor ProcessSessionMonitor {
             killProc.standardOutput = FileHandle.nullDevice
             killProc.standardError = FileHandle.nullDevice
             try? killProc.run()
+            if let proc = tracked.process, proc.isRunning {
+                proc.terminate()
+                return
+            }
+            // If `wineserver` was alive (e.g. launcher already exited while Game.exe runs), DO NOT
+            // call `finishSession` early — let the active `wineserver -w` watcher release locks only
+            // once `wineserver -k` has actually shut down every process in the prefix!
+            if wineServerWasLive {
+                return
+            }
         }
         if let proc = tracked.process, proc.isRunning {
             proc.terminate()
@@ -815,6 +827,10 @@ public actor ProcessSessionMonitor {
     }
 
     private func handleSystemWillSleep(at timestamp: Date) {
+        // Ignore stale out-of-order `willSleep` notifications arriving after a newer `didWake`.
+        if let lastWake = lastWakeTimestamp, timestamp <= lastWake {
+            return
+        }
         for id in activeSessions.keys {
             if activeSessions[id]?.sleepStartedAt == nil {
                 activeSessions[id]?.sleepStartedAt = timestamp
@@ -823,6 +839,7 @@ public actor ProcessSessionMonitor {
     }
 
     private func handleSystemDidWake(at timestamp: Date) async {
+        lastWakeTimestamp = max(lastWakeTimestamp ?? .distantPast, timestamp)
         for id in activeSessions.keys {
             if let sleepStart = activeSessions[id]?.sleepStartedAt {
                 let delta = max(0, Int(timestamp.timeIntervalSince(sleepStart)))
