@@ -196,6 +196,31 @@ struct VDFAndDiscoveryTests {
         #expect(winningStar.isBuildResolved == true)
         #expect(winningStar.executablePath?.hasSuffix("StarGame-Win64-Shipping.exe") == true)
         #expect(winningStar.installPath.contains(libB.lastPathComponent))
+
+        // Coexisting macOS + Windows builds in separate libraries: if the Windows manifest is truncated
+        // while the macOS library is resolved, the Windows installation & custom Wine prefix MUST survive!
+        let macLibC = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-games-steam-c-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: macLibC) }
+        let macCSteamapps = macLibC.appendingPathComponent("steamapps", isDirectory: true)
+        try fm.createDirectory(at: macCSteamapps.appendingPathComponent("common/StarGame/StarGame.app", isDirectory: true), withIntermediateDirectories: true)
+        try """
+        "AppState"
+        {
+            "appid" "22380"
+            "name" "Star Game"
+            "StateFlags" "4"
+            "installdir" "StarGame"
+            "buildid" "1510068"
+        }
+        """.write(to: macCSteamapps.appendingPathComponent("appmanifest_22380.acf"), atomically: true, encoding: .utf8)
+        try #""AppState" { "appid" "22380""#.write(to: unrealManifest, atomically: true, encoding: .utf8)
+        let coexistBatch = scanner.scanWithRoots(extraRoots: [macLibC])
+        try await repo.reconcileDiscoveredItems(coexistBatch.items, scannedScopes: coexistBatch.scannedScopes)
+        let coexistGame = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        let survivingWin = try #require(coexistGame.installations.first { $0.buildVariant == .windows })
+        #expect(survivingWin.winePrefixPath == "/custom/star-prefix")
+        #expect(coexistGame.installations.contains { $0.buildVariant == .macOS })
     }
 
     @Test("ROMScanner ignores README.md, suppresses cue/m3u/gdi tracks (including sibling dirs), resolves symlinked roots, and scopes provisional keys")

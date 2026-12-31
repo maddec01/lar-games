@@ -535,5 +535,11 @@ private enum SchemaMigrations {
             CREATE INDEX idx_rom_aliases_path ON rom_aliases(install_path);
             CREATE INDEX idx_rom_aliases_game ON rom_aliases(game_id);
         """),
+
+        // Version 3: track local artwork content fingerprints so in-place image replacements
+        // (even with identical dimensions, same byte size, or older mtime) reliably refresh mounted views.
+        Migration(version: 3, sql: """
+            ALTER TABLE game_artwork ADD COLUMN source_fingerprint TEXT;
+        """),
     ]
 }

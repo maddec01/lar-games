@@ -189,21 +189,12 @@ public actor LibraryRepository {
                 validItems.append(item)
             }
 
-            let validScopes: [ScannedRootScope] = scannedScopes.compactMap { scope in
-                if let folderID = scope.libraryFolderID, !activeFolderIDs.contains(folderID) {
-                    return nil
-                }
-                guard !resolvedSteamAppIDs.isEmpty else { return scope }
-                let remaining = scope.excludedSteamAppIDs.subtracting(resolvedSteamAppIDs)
-                if remaining == scope.excludedSteamAppIDs { return scope }
-                return ScannedRootScope(
-                    source: scope.source,
-                    installOwner: scope.installOwner,
-                    rootPath: scope.rootPath,
-                    libraryFolderID: scope.libraryFolderID,
-                    excludedSubtrees: scope.excludedSubtrees,
-                    excludedSteamAppIDs: remaining
-                )
+            // Keep every active scope's `excludedSteamAppIDs` intact: a resolved build in Library B
+            // MUST NEVER strip a transient manifest/unresolved exclusion protecting a coexisting build
+            // in Library A!
+            let validScopes: [ScannedRootScope] = scannedScopes.filter { scope in
+                guard let folderID = scope.libraryFolderID else { return true }
+                return activeFolderIDs.contains(folderID)
             }
 
             struct DiscoveredGameUpdate {
@@ -293,13 +284,13 @@ public actor LibraryRepository {
 
                 // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
                 // until cached in PR 3), never overwriting user overrides, refreshing dimensions and
-                // `updated_at` whenever artwork is replaced (even at the same path/dimensions), and leaving
-                // `updated_at` flat when nothing changed.
+                // `updated_at` whenever artwork content changes (even with identical dimensions or older mtime),
+                // and leaving `updated_at` completely flat when unchanged.
                 for (slot, sourcePath) in item.localArtworkHints {
                     let dims = item.artworkDimensions[slot]
-                    let fileModTime = ImageHeaderProbe.modificationTimestamp(atPath: sourcePath)
+                    let fingerprint = ImageHeaderProbe.fileFingerprint(atPath: sourcePath)
                     let existingArt = try tx.query(
-                        "SELECT id, source_url, width, height, is_user_override, updated_at FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        "SELECT id, source_url, width, height, is_user_override, updated_at, source_fingerprint FROM game_artwork WHERE game_id = ? AND slot = ?;",
                         parameters: [.text(gameID), .text(slot.rawValue)]
                     ).first
                     if let existingArt {
@@ -308,13 +299,14 @@ public actor LibraryRepository {
                         let existingW = existingArt.int("width")
                         let existingH = existingArt.int("height")
                         let existingUpdatedAt = existingArt.double("updated_at") ?? 0
+                        let existingFingerprint = existingArt.string("source_fingerprint")
                         let newW = dims?.width
                         let newH = dims?.height
                         let dimsChanged = (newW != existingW) || (newH != existingH)
-                        let fileModifiedInPlace = sameSource && (fileModTime.map { $0 > existingUpdatedAt + 0.0005 } ?? false)
-                        if sameSource && !dimsChanged && !fileModifiedInPlace { continue }
+                        let contentChanged = fingerprint != existingFingerprint
+                        if sameSource && !dimsChanged && !contentChanged { continue }
                         if let artID = existingArt.string("id") {
-                            let nextUpdatedAt = max(ts, fileModTime ?? ts)
+                            let nextUpdatedAt = max(ts, existingUpdatedAt + 0.001)
                             try tx.execute(
                                 """
                                 UPDATE game_artwork
@@ -322,6 +314,7 @@ public actor LibraryRepository {
                                     source_url = ?,
                                     width = ?,
                                     height = ?,
+                                    source_fingerprint = ?,
                                     updated_at = ?
                                 WHERE id = ?;
                                 """,
@@ -329,19 +322,19 @@ public actor LibraryRepository {
                                     .text(sourcePath),
                                     newW.map { .integer(Int64($0)) } ?? .null,
                                     newH.map { .integer(Int64($0)) } ?? .null,
+                                    fingerprint.map(SQLiteValue.text) ?? .null,
                                     .real(nextUpdatedAt),
                                     .text(artID),
                                 ]
                             )
                         }
                     } else {
-                        let initialUpdatedAt = max(ts, fileModTime ?? ts)
                         try tx.execute(
                             """
                             INSERT INTO game_artwork (
                                 id, game_id, slot, provider_id, source_url, local_cache_path,
-                                is_user_override, width, height, updated_at
-                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, ?, ?, ?);
+                                is_user_override, width, height, source_fingerprint, updated_at
+                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, ?, ?, ?, ?);
                             """,
                             parameters: [
                                 .text(UUID().uuidString.lowercased()),
@@ -350,7 +343,8 @@ public actor LibraryRepository {
                                 .text(sourcePath),
                                 dims.map { .integer(Int64($0.width)) } ?? .null,
                                 dims.map { .integer(Int64($0.height)) } ?? .null,
-                                .real(initialUpdatedAt),
+                                fingerprint.map(SQLiteValue.text) ?? .null,
+                                .real(ts),
                             ]
                         )
                     }

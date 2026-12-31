@@ -20,7 +20,7 @@ struct SQLiteMigrationAndRepositoryTests {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let version = try await db.currentSchemaVersion()
-        #expect(version == 2)
+        #expect(version == 3)
 
         let journalRows = try await db.query("PRAGMA journal_mode;")
         #expect(journalRows.first?.string("journal_mode")?.lowercased() == "wal")
@@ -101,7 +101,7 @@ struct SQLiteMigrationAndRepositoryTests {
         sqlite3_close(rawDB)
 
         let upgraded = try SQLiteDatabase(path: v1URL.path)
-        #expect(try await upgraded.currentSchemaVersion() == 2)
+        #expect(try await upgraded.currentSchemaVersion() == 3)
         let repo = LibraryRepository(database: upgraded)
         let games = try await repo.fetchLibraryGames()
         #expect(games.count == 1)
@@ -362,10 +362,10 @@ struct SQLiteMigrationAndRepositoryTests {
         let art1 = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
         #expect(art1.width == 460 && art1.height == 215)
 
-        // Same path, same dimensions, newer file mtime (in-place pixel replacement) MUST bump updated_at so mounted views reload!
-        let tArt1b = tArt1.addingTimeInterval(120)
-        try Data("v1-updated-pixels".utf8).write(to: coverURL)
-        try fm.setAttributes([.modificationDate: tArt1b], ofItemAtPath: coverPath)
+        // Same path, same dimensions, SAME byte size, OLDER file mtime -> content fingerprint change MUST still bump updated_at!
+        let tArtOlder = tArt1.addingTimeInterval(-3600)
+        try Data("v2".utf8).write(to: coverURL)
+        try fm.setAttributes([.modificationDate: tArtOlder], ofItemAtPath: coverPath)
         try await repo.reconcileDiscoveredItems([
             DiscoveredGameItem(
                 canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
@@ -374,9 +374,22 @@ struct SQLiteMigrationAndRepositoryTests {
                 localArtworkHints: [.cover: coverPath],
                 artworkDimensions: [.cover: (width: 460, height: 215)]
             ),
-        ], now: tArt1b)
+        ], now: tArt1.addingTimeInterval(60))
         let art1b = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
         #expect(art1b.updatedAt > art1.updatedAt)
+
+        // Identical rescan with untouched bytes MUST leave updated_at completely flat!
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: realSteamCommon.appendingPathComponent("Hades").path,
+                localArtworkHints: [.cover: coverPath],
+                artworkDimensions: [.cover: (width: 460, height: 215)]
+            ),
+        ], now: tArt1.addingTimeInterval(600))
+        let art1c = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 }?.artwork[.cover])
+        #expect(art1c.updatedAt == art1b.updatedAt)
 
         // Same path, new dimensions (e.g. user replaced 460x215 header with 600x900 poster)
         try await repo.reconcileDiscoveredItems([
