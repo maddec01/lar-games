@@ -1855,6 +1855,347 @@ public actor LibraryRepository {
         )
     }
 
+    // MARK: - Unified Achievements & Save Vault Persistence
+
+    public func upsertAchievements(_ records: [AchievementRecord], now: Date = Date()) async throws {
+        guard !records.isEmpty else { return }
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            for rec in records {
+                let existing = try tx.query(
+                    """
+                    SELECT id, title, description, icon_url, points, unlocked_at, hardcore_unlocked_at, deleted_at
+                    FROM achievements
+                    WHERE game_id = ? AND provider = ? AND account_id = ? AND external_id = ?;
+                    """,
+                    parameters: [
+                        .text(rec.gameID),
+                        .text(rec.provider.rawValue),
+                        .text(rec.accountID),
+                        .text(rec.externalID),
+                    ]
+                ).first
+
+                if let existing, let existingID = existing.string("id") {
+                    let prevUnlocked = existing.double("unlocked_at")
+                    let prevHardcore = existing.double("hardcore_unlocked_at")
+                    let newUnlocked = rec.unlockedAt?.timeIntervalSince1970 ?? prevUnlocked
+                    let newHardcore = rec.hardcoreUnlockedAt?.timeIntervalSince1970 ?? prevHardcore
+                    let changed = existing.string("title") != rec.title
+                        || existing.string("description") != rec.description
+                        || existing.string("icon_url") != rec.iconURL
+                        || (existing.int("points") ?? 0) != rec.points
+                        || prevUnlocked != newUnlocked
+                        || prevHardcore != newHardcore
+                        || existing.double("deleted_at") != nil
+                    if changed {
+                        try tx.execute(
+                            """
+                            UPDATE achievements
+                            SET title = ?, description = ?, icon_url = ?, points = ?,
+                                unlocked_at = ?, hardcore_unlocked_at = ?,
+                                updated_at = ?, deleted_at = NULL, revision = revision + 1, device_id = ?
+                            WHERE id = ?;
+                            """,
+                            parameters: [
+                                .text(rec.title),
+                                rec.description.map(SQLiteValue.text) ?? .null,
+                                rec.iconURL.map(SQLiteValue.text) ?? .null,
+                                .integer(Int64(rec.points)),
+                                newUnlocked.map(SQLiteValue.real) ?? .null,
+                                newHardcore.map(SQLiteValue.real) ?? .null,
+                                .real(ts),
+                                .text(devID),
+                                .text(existingID),
+                            ]
+                        )
+                    }
+                } else {
+                    try tx.execute(
+                        """
+                        INSERT INTO achievements (
+                            id, sync_id, game_id, provider, account_id, external_id,
+                            title, description, icon_url, points,
+                            unlocked_at, hardcore_unlocked_at,
+                            updated_at, deleted_at, revision, device_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?);
+                        """,
+                        parameters: [
+                            .text(rec.id),
+                            .text(rec.syncID),
+                            .text(rec.gameID),
+                            .text(rec.provider.rawValue),
+                            .text(rec.accountID),
+                            .text(rec.externalID),
+                            .text(rec.title),
+                            rec.description.map(SQLiteValue.text) ?? .null,
+                            rec.iconURL.map(SQLiteValue.text) ?? .null,
+                            .integer(Int64(rec.points)),
+                            rec.unlockedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
+                            rec.hardcoreUnlockedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
+                            .real(ts),
+                            .text(devID),
+                        ]
+                    )
+                }
+            }
+        }
+    }
+
+    public func fetchAchievements(gameID: String? = nil) async throws -> [AchievementRecord] {
+        let rows: [SQLiteRow]
+        if let gameID {
+            rows = try await database.query(
+                """
+                SELECT * FROM achievements
+                WHERE game_id = ? AND deleted_at IS NULL
+                ORDER BY COALESCE(hardcore_unlocked_at, unlocked_at, 0) DESC, title ASC;
+                """,
+                parameters: [.text(gameID)]
+            )
+        } else {
+            rows = try await database.query(
+                """
+                SELECT * FROM achievements
+                WHERE deleted_at IS NULL
+                ORDER BY COALESCE(hardcore_unlocked_at, unlocked_at, 0) DESC, title ASC;
+                """
+            )
+        }
+        return rows.compactMap(Self.parseAchievement)
+    }
+
+    public func fetchUnifiedAchievementFeed(limit: Int = 500) async throws -> [UnifiedAchievementFeedItem] {
+        let rows = try await database.query(
+            """
+            SELECT a.*, g.title AS game_title, g.platform_system AS game_platform
+            FROM achievements a
+            JOIN games g ON g.id = a.game_id
+            WHERE a.deleted_at IS NULL AND g.deleted_at IS NULL
+            ORDER BY COALESCE(a.hardcore_unlocked_at, a.unlocked_at, 0) DESC, g.title ASC, a.title ASC
+            LIMIT ?;
+            """,
+            parameters: [.integer(Int64(max(1, limit)))]
+        )
+        return rows.compactMap { row in
+            guard let ach = Self.parseAchievement(row),
+                  let gameTitle = row.string("game_title"),
+                  let platRaw = row.string("game_platform"),
+                  let platform = PlatformSystem(rawValue: platRaw)
+            else { return nil }
+            return UnifiedAchievementFeedItem(achievement: ach, gameTitle: gameTitle, platformSystem: platform)
+        }
+    }
+
+    public func fetchAchievementSummariesByGameID() async throws -> [String: AchievementSummary] {
+        let rows = try await database.query(
+            """
+            SELECT game_id,
+                   COUNT(*) AS total_count,
+                   SUM(CASE WHEN unlocked_at IS NOT NULL OR hardcore_unlocked_at IS NOT NULL THEN 1 ELSE 0 END) AS unlocked_count,
+                   SUM(CASE WHEN hardcore_unlocked_at IS NOT NULL THEN 1 ELSE 0 END) AS hardcore_count,
+                   SUM(CASE WHEN unlocked_at IS NOT NULL OR hardcore_unlocked_at IS NOT NULL THEN points ELSE 0 END) AS earned_points,
+                   SUM(points) AS total_points
+            FROM achievements
+            WHERE deleted_at IS NULL
+            GROUP BY game_id;
+            """
+        )
+        var out: [String: AchievementSummary] = [:]
+        for row in rows {
+            guard let gameID = row.string("game_id") else { continue }
+            out[gameID] = AchievementSummary(
+                unlockedCount: row.int("unlocked_count") ?? 0,
+                hardcoreCount: row.int("hardcore_count") ?? 0,
+                totalCount: row.int("total_count") ?? 0,
+                earnedPoints: row.int("earned_points") ?? 0,
+                totalPoints: row.int("total_points") ?? 0
+            )
+        }
+        return out
+    }
+
+    /// Idempotently inserts a Save Vault snapshot row (`INSERT OR IGNORE` on primary key `id` so
+    /// retrying `promotingPreRestore` recovery on startup never duplicates rows).
+    public func insertSaveSnapshot(_ snapshot: SaveSnapshotRecord) async throws {
+        try await database.inTransaction { tx in
+            try tx.execute(
+                """
+                INSERT OR IGNORE INTO save_snapshots (
+                    id, sync_id, game_id, device_id, created_at, trigger,
+                    content_hash, file_count, total_bytes, manifest_json,
+                    note, updated_at, deleted_at, revision
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?);
+                """,
+                parameters: [
+                    .text(snapshot.id),
+                    .text(snapshot.syncID),
+                    .text(snapshot.gameID),
+                    .text(snapshot.deviceID),
+                    .real(snapshot.createdAt.timeIntervalSince1970),
+                    .text(snapshot.trigger.rawValue),
+                    .text(snapshot.contentHash),
+                    .integer(Int64(snapshot.fileCount)),
+                    .integer(snapshot.totalBytes),
+                    .text(snapshot.manifestJSON),
+                    snapshot.note.map(SQLiteValue.text) ?? .null,
+                    .real(snapshot.updatedAt.timeIntervalSince1970),
+                    .integer(Int64(snapshot.revision)),
+                ]
+            )
+        }
+    }
+
+    public func fetchSaveSnapshots(gameID: String? = nil) async throws -> [SaveSnapshotRecord] {
+        let rows: [SQLiteRow]
+        if let gameID {
+            rows = try await database.query(
+                """
+                SELECT * FROM save_snapshots
+                WHERE game_id = ? AND deleted_at IS NULL
+                ORDER BY created_at DESC, rowid DESC;
+                """,
+                parameters: [.text(gameID)]
+            )
+        } else {
+            rows = try await database.query(
+                """
+                SELECT * FROM save_snapshots
+                WHERE deleted_at IS NULL
+                ORDER BY created_at DESC, rowid DESC;
+                """
+            )
+        }
+        return rows.compactMap(Self.parseSaveSnapshot)
+    }
+
+    public func fetchLatestSaveSnapshot(gameID: String) async throws -> SaveSnapshotRecord? {
+        let rows = try await database.query(
+            """
+            SELECT * FROM save_snapshots
+            WHERE game_id = ? AND deleted_at IS NULL
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT 1;
+            """,
+            parameters: [.text(gameID)]
+        )
+        return rows.first.flatMap(Self.parseSaveSnapshot)
+    }
+
+    public func fetchSaveSnapshotCountsByGameID() async throws -> [String: SaveSnapshotCountSummary] {
+        let rows = try await database.query(
+            """
+            SELECT game_id, COUNT(*) AS cnt, MAX(created_at) AS latest_at
+            FROM save_snapshots
+            WHERE deleted_at IS NULL
+            GROUP BY game_id;
+            """
+        )
+        var out: [String: SaveSnapshotCountSummary] = [:]
+        for row in rows {
+            guard let gameID = row.string("game_id") else { continue }
+            out[gameID] = SaveSnapshotCountSummary(
+                count: row.int("cnt") ?? 0,
+                latestAt: row.double("latest_at").map { Date(timeIntervalSince1970: $0) }
+            )
+        }
+        return out
+    }
+
+    public func updateSyncState(providerID: String, cursor: String? = nil, syncedAt: Date = Date()) async throws {
+        try await database.inTransaction { tx in
+            try tx.execute(
+                """
+                INSERT INTO sync_state (provider_id, last_cursor, last_synced_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(provider_id) DO UPDATE SET
+                    last_cursor = excluded.last_cursor,
+                    last_synced_at = excluded.last_synced_at;
+                """,
+                parameters: [
+                    .text(providerID),
+                    cursor.map(SQLiteValue.text) ?? .null,
+                    .real(syncedAt.timeIntervalSince1970),
+                ]
+            )
+        }
+    }
+
+    public func fetchLastSyncedAt(providerID: String) async throws -> Date? {
+        let rows = try await database.query(
+            "SELECT last_synced_at FROM sync_state WHERE provider_id = ?;",
+            parameters: [.text(providerID)]
+        )
+        return rows.first?.double("last_synced_at").map { Date(timeIntervalSince1970: $0) }
+    }
+
+    private static func parseAchievement(_ row: SQLiteRow) -> AchievementRecord? {
+        guard
+            let id = row.string("id"),
+            let syncID = row.string("sync_id"),
+            let gameID = row.string("game_id"),
+            let providerRaw = row.string("provider"),
+            let provider = AchievementProvider(rawValue: providerRaw),
+            let accountID = row.string("account_id"),
+            let externalID = row.string("external_id"),
+            let title = row.string("title"),
+            let updatedAt = row.double("updated_at"),
+            let deviceID = row.string("device_id")
+        else { return nil }
+
+        return AchievementRecord(
+            id: id,
+            syncID: syncID,
+            gameID: gameID,
+            provider: provider,
+            accountID: accountID,
+            externalID: externalID,
+            title: title,
+            description: row.string("description"),
+            iconURL: row.string("icon_url"),
+            points: row.int("points") ?? 0,
+            unlockedAt: row.double("unlocked_at").map { Date(timeIntervalSince1970: $0) },
+            hardcoreUnlockedAt: row.double("hardcore_unlocked_at").map { Date(timeIntervalSince1970: $0) },
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
+            revision: row.int("revision") ?? 1,
+            deviceID: deviceID
+        )
+    }
+
+    private static func parseSaveSnapshot(_ row: SQLiteRow) -> SaveSnapshotRecord? {
+        guard
+            let id = row.string("id"),
+            let syncID = row.string("sync_id"),
+            let gameID = row.string("game_id"),
+            let deviceID = row.string("device_id"),
+            let createdAt = row.double("created_at"),
+            let triggerRaw = row.string("trigger"),
+            let trigger = SaveSnapshotTrigger(rawValue: triggerRaw),
+            let contentHash = row.string("content_hash"),
+            let manifestJSON = row.string("manifest_json"),
+            let updatedAt = row.double("updated_at")
+        else { return nil }
+
+        return SaveSnapshotRecord(
+            id: id,
+            syncID: syncID,
+            gameID: gameID,
+            deviceID: deviceID,
+            createdAt: Date(timeIntervalSince1970: createdAt),
+            trigger: trigger,
+            contentHash: contentHash,
+            fileCount: row.int("file_count") ?? 0,
+            totalBytes: Int64(row.int("total_bytes") ?? 0),
+            manifestJSON: manifestJSON,
+            note: row.string("note"),
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
+            revision: row.int("revision") ?? 1
+        )
+    }
+
     private static func encodeJSON<T: Encodable>(_ value: T) -> String {
         guard let data = try? JSONEncoder().encode(value),
               let string = String(data: data, encoding: .utf8) else {

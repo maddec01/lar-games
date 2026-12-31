@@ -1,0 +1,316 @@
+import Foundation
+
+/// Curated Ludusavi-compatible save manifest entry covering both filesystem paths and explicit
+/// Windows Registry paths (which v1 flags as unsupported rather than silently ignoring).
+public struct LudusaviManifestEntry: Codable, Sendable, Equatable {
+    public let steamAppID: Int
+    public let title: String
+    public let windowsPaths: [String]
+    public let macOSPaths: [String]
+    public let registryPaths: [String]
+    public let usesSteamCloud: Bool
+
+    public init(
+        steamAppID: Int,
+        title: String,
+        windowsPaths: [String] = [],
+        macOSPaths: [String] = [],
+        registryPaths: [String] = [],
+        usesSteamCloud: Bool = false
+    ) {
+        self.steamAppID = steamAppID
+        self.title = title
+        self.windowsPaths = windowsPaths
+        self.macOSPaths = macOSPaths
+        self.registryPaths = registryPaths
+        self.usesSteamCloud = usesSteamCloud
+    }
+}
+
+public struct ResolvedSavePlan: Sendable, Equatable {
+    public let specs: [SavePathSpec]
+    public let unsupportedRegistryPaths: [String]
+    public let usesSteamCloud: Bool
+    public let hasUnscopedSharedRoot: Bool
+
+    public init(
+        specs: [SavePathSpec],
+        unsupportedRegistryPaths: [String] = [],
+        usesSteamCloud: Bool = false
+    ) {
+        self.specs = specs
+        self.unsupportedRegistryPaths = unsupportedRegistryPaths
+        self.usesSteamCloud = usesSteamCloud
+        self.hasUnscopedSharedRoot = specs.contains { $0.isolation == .sharedDirectory && $0.globPatterns.isEmpty }
+    }
+}
+
+/// Bundled + user-extensible Ludusavi filesystem manifest store (`docs/ARCHITECTURE.md` §7).
+public struct LudusaviManifestStore: Sendable {
+    public let entriesByAppID: [Int: LudusaviManifestEntry]
+
+    public init(entries: [LudusaviManifestEntry]) {
+        var map: [Int: LudusaviManifestEntry] = [:]
+        for entry in entries {
+            map[entry.steamAppID] = entry
+        }
+        self.entriesByAppID = map
+    }
+
+    public static func bundled(extraManifestURL: URL? = nil) -> LudusaviManifestStore {
+        var entries = Self.curatedEntries
+        if let extraManifestURL,
+           let data = try? Data(contentsOf: extraManifestURL),
+           let decoded = try? JSONDecoder().decode([LudusaviManifestEntry].self, from: data) {
+            for item in decoded {
+                entries.removeAll { $0.steamAppID == item.steamAppID }
+                entries.append(item)
+            }
+        }
+        return LudusaviManifestStore(entries: entries)
+    }
+
+    public func entry(forSteamAppID appID: Int?) -> LudusaviManifestEntry? {
+        guard let appID else { return nil }
+        return entriesByAppID[appID]
+    }
+
+    /// Expands Ludusavi placeholders (`<winAppData>`, `<winLocalAppData>`, `<winDocuments>`, `<home>`,
+    /// `<game>`, `<xdgConfig>`) into canonical paths scoped to the game's isolated Wine prefix or macOS home.
+    public func expandPaths(
+        for game: GameRecord,
+        installation: GameInstallation,
+        paths: LarGamesPaths = .defaultLocal(),
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> (specs: [SavePathSpec], unsupportedRegistryPaths: [String], usesSteamCloud: Bool) {
+        guard let entry = entry(forSteamAppID: game.steamAppID) else {
+            return ([], [], false)
+        }
+
+        let templates: [String]
+        let prefixPath: String?
+        switch installation.buildVariant {
+        case .windows:
+            templates = entry.windowsPaths
+            prefixPath = installation.winePrefixPath
+                ?? paths.prefixesDirectory.appendingPathComponent(game.id, isDirectory: true).path
+        case .macOS:
+            templates = entry.macOSPaths
+            prefixPath = nil
+        case .rom:
+            templates = []
+            prefixPath = nil
+        }
+
+        let userRoot = prefixPath.map { "\($0)/drive_c/users/steamuser" } ?? homeDirectory.path
+        let appData = prefixPath != nil
+            ? "\(userRoot)/AppData/Roaming"
+            : homeDirectory.appendingPathComponent("Library/Application Support").path
+        let localAppData = prefixPath != nil
+            ? "\(userRoot)/AppData/Local"
+            : homeDirectory.appendingPathComponent("Library/Application Support").path
+        let documents = prefixPath != nil
+            ? "\(userRoot)/Documents"
+            : homeDirectory.appendingPathComponent("Documents").path
+        let xdgConfig = homeDirectory.appendingPathComponent(".config").path
+
+        var specs: [SavePathSpec] = []
+        for (idx, rawTemplate) in templates.enumerated() {
+            var expanded = rawTemplate
+                .replacingOccurrences(of: "<winAppData>", with: appData)
+                .replacingOccurrences(of: "<winLocalAppData>", with: localAppData)
+                .replacingOccurrences(of: "<winDocuments>", with: documents)
+                .replacingOccurrences(of: "<home>", with: homeDirectory.path)
+                .replacingOccurrences(of: "<game>", with: installation.installPath)
+                .replacingOccurrences(of: "<xdgConfig>", with: xdgConfig)
+            expanded = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            specs.append(SavePathSpec(
+                rootID: "ludusavi-\(idx)",
+                path: expanded,
+                isolation: .gameScoped
+            ))
+        }
+
+        let unsupportedRegistry = (installation.buildVariant == .windows) ? entry.registryPaths : []
+        return (specs, unsupportedRegistry, entry.usesSteamCloud)
+    }
+
+    public static let curatedEntries: [LudusaviManifestEntry] = [
+        LudusaviManifestEntry(
+            steamAppID: 1245620,
+            title: "ELDEN RING",
+            windowsPaths: ["<winAppData>/EldenRing"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1145360,
+            title: "Hades",
+            windowsPaths: ["<winDocuments>/Saved Games/Hades"],
+            macOSPaths: ["<home>/Library/Application Support/Supergiant Games/Hades"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 367520,
+            title: "Hollow Knight",
+            windowsPaths: ["<winLocalAppData>Low/Team Cherry/Hollow Knight"],
+            macOSPaths: ["<home>/Library/Application Support/unity.Team Cherry.Hollow Knight"],
+            registryPaths: ["HKEY_CURRENT_USER/Software/Team Cherry/Hollow Knight"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 504230,
+            title: "Celeste",
+            windowsPaths: ["<game>/Saves"],
+            macOSPaths: ["<home>/Library/Application Support/Celeste/Saves"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 413150,
+            title: "Stardew Valley",
+            windowsPaths: ["<winAppData>/StardewValley/Saves"],
+            macOSPaths: ["<xdgConfig>/StardewValley/Saves"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1091500,
+            title: "Cyberpunk 2077",
+            windowsPaths: ["<home>/Saved Games/CD Projekt Red/Cyberpunk 2077"],
+            macOSPaths: ["<home>/Library/Application Support/CD Projekt Red/Cyberpunk 2077"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1086940,
+            title: "Baldur's Gate 3",
+            windowsPaths: ["<winLocalAppData>/Larian Studios/Baldur's Gate 3/PlayerProfiles"],
+            macOSPaths: ["<home>/Documents/Larian Studios/Baldur's Gate 3/PlayerProfiles"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 2379780,
+            title: "Balatro",
+            windowsPaths: ["<winAppData>/Balatro"],
+            macOSPaths: ["<home>/Library/Application Support/Balatro"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 646570,
+            title: "Slay the Spire",
+            windowsPaths: ["<game>/preferences", "<game>/saves"],
+            macOSPaths: ["<game>/SlayTheSpire.app/Contents/Resources/preferences", "<game>/SlayTheSpire.app/Contents/Resources/saves"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 588650,
+            title: "Dead Cells",
+            windowsPaths: ["<game>/save"],
+            macOSPaths: ["<home>/Library/Application Support/Dead Cells/save"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 427520,
+            title: "Factorio",
+            windowsPaths: ["<winAppData>/Factorio/saves"],
+            macOSPaths: ["<home>/Library/Application Support/factorio/saves"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 220,
+            title: "Half-Life 2",
+            windowsPaths: ["<game>/hl2/save"],
+            macOSPaths: ["<game>/hl2/save"],
+            registryPaths: ["HKEY_CURRENT_USER/Software/Valve/Source/hl2/Settings"],
+            usesSteamCloud: true
+        ),
+    ]
+}
+
+/// Combines runner-declared save specs, Ludusavi filesystem paths, and per-game custom save paths.
+public struct SavePathResolver: Sendable {
+    public let runnerRegistry: RunnerRegistry
+    public let manifestStore: LudusaviManifestStore
+    public let paths: LarGamesPaths
+    public let homeDirectory: URL
+
+    public init(
+        runnerRegistry: RunnerRegistry,
+        manifestStore: LudusaviManifestStore = .bundled(),
+        paths: LarGamesPaths = .defaultLocal(),
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) {
+        self.runnerRegistry = runnerRegistry
+        self.manifestStore = manifestStore
+        self.paths = paths
+        self.homeDirectory = homeDirectory
+    }
+
+    public func resolve(
+        for game: GameRecord,
+        installation: GameInstallation?,
+        override: GameOverride?,
+        profile: CompatibilityProfile? = nil
+    ) async -> ResolvedSavePlan {
+        var specs: [SavePathSpec] = []
+        var seenPaths: Set<String> = []
+        var unsupportedRegistry: [String] = []
+        var usesSteamCloud = false
+
+        func appendUnique(_ spec: SavePathSpec) {
+            let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
+            guard !norm.isEmpty, !seenPaths.contains(norm) else { return }
+            seenPaths.insert(norm)
+            specs.append(SavePathSpec(
+                rootID: spec.rootID,
+                path: norm,
+                isolation: spec.isolation,
+                globPatterns: spec.globPatterns,
+                note: spec.note
+            ))
+        }
+
+        if let installation {
+            if let runner = runnerRegistry.resolveRunner(
+                for: game,
+                installation: installation,
+                override: override,
+                profile: profile
+            ),
+            let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
+                for s in runnerSpecs {
+                    appendUnique(s)
+                }
+            }
+
+            let ludusavi = manifestStore.expandPaths(
+                for: game,
+                installation: installation,
+                paths: paths,
+                homeDirectory: homeDirectory
+            )
+            for s in ludusavi.specs {
+                appendUnique(s)
+            }
+            unsupportedRegistry = ludusavi.unsupportedRegistryPaths
+            usesSteamCloud = ludusavi.usesSteamCloud
+        } else {
+            // Even without a local installation, include any explicit custom save paths & registry notices.
+            for (idx, custom) in (override?.customSavePaths ?? []).enumerated()
+                where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                appendUnique(SavePathSpec(
+                    rootID: "custom-\(idx)",
+                    path: CustomSavePathExpander.expand(custom),
+                    isolation: .gameScoped
+                ))
+            }
+            if let entry = manifestStore.entry(forSteamAppID: game.steamAppID) {
+                unsupportedRegistry = entry.registryPaths
+                usesSteamCloud = entry.usesSteamCloud
+            }
+        }
+
+        return ResolvedSavePlan(
+            specs: specs,
+            unsupportedRegistryPaths: unsupportedRegistry,
+            usesSteamCloud: usesSteamCloud
+        )
+    }
+}
