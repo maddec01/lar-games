@@ -140,8 +140,15 @@ public struct SteamLibraryScanner: Sendable {
             for fileURL in manifests {
                 switch parseManifestOutcome(fileURL: fileURL, commonDir: commonDir, libraryFolderID: entry.folderID, fileManager: fm) {
                 case let .parsed(item):
-                    if let appID = item.steamAppID, !seenAppIDs.insert(appID).inserted {
-                        continue
+                    if let appID = item.steamAppID {
+                        if !seenAppIDs.insert(appID).inserted {
+                            continue
+                        }
+                        // If build detection was unresolved (e.g. Steam mid-update or transiently unreadable folder),
+                        // protect any existing installation for this AppID from pruning.
+                        if !item.isBuildResolved {
+                            unparsedAppIDs.insert(appID)
+                        }
                     }
                     results.append(item)
                 case .excludedOrMissingInstallDir:
@@ -242,6 +249,7 @@ public struct SteamLibraryScanner: Sendable {
         let detected = detectInstalledBuild(in: resolvedInstall, gameName: name, fileManager: fileManager)
         let platformSystem: PlatformSystem = detected.variant == .macOS ? .macOS : .windows
         let artworkHints = discoverLocalSteamArtworkHints(appID: appID, fileManager: fileManager)
+        let artworkDimensions = Self.measureArtworkDimensions(artworkHints)
 
         return .parsed(DiscoveredGameItem(
             canonicalKey: "steam:\(appID)",
@@ -257,6 +265,7 @@ public struct SteamLibraryScanner: Sendable {
             updateRequired: updateRequired,
             romHash: nil,
             localArtworkHints: artworkHints,
+            artworkDimensions: artworkDimensions,
             isBuildResolved: detected.isResolved,
             libraryFolderID: libraryFolderID
         ))
@@ -508,6 +517,16 @@ public struct SteamLibraryScanner: Sendable {
         }
 
         return hints
+    }
+
+    private static func measureArtworkDimensions(_ hints: [ArtworkSlot: String]) -> [ArtworkSlot: (width: Int, height: Int)] {
+        var dims: [ArtworkSlot: (width: Int, height: Int)] = [:]
+        for (slot, path) in hints {
+            if let size = ImageHeaderProbe.pixelDimensions(atPath: path) {
+                dims[slot] = size
+            }
+        }
+        return dims
     }
 
     private static func normalizeForMatching(_ text: String) -> String {

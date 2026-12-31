@@ -26,6 +26,7 @@ public struct DiscoveredGameItem: Sendable, Equatable {
     public let updateRequired: Bool
     public let romHash: String?
     public let localArtworkHints: [ArtworkSlot: String]
+    public let artworkDimensions: [ArtworkSlot: (width: Int, height: Int)]
     public let isBuildResolved: Bool
     public let libraryFolderID: String?
 
@@ -43,6 +44,7 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         updateRequired: Bool = false,
         romHash: String? = nil,
         localArtworkHints: [ArtworkSlot: String] = [:],
+        artworkDimensions: [ArtworkSlot: (width: Int, height: Int)] = [:],
         isBuildResolved: Bool = true,
         libraryFolderID: String? = nil
     ) {
@@ -59,8 +61,27 @@ public struct DiscoveredGameItem: Sendable, Equatable {
         self.updateRequired = updateRequired
         self.romHash = romHash
         self.localArtworkHints = localArtworkHints
+        self.artworkDimensions = artworkDimensions
         self.isBuildResolved = isBuildResolved
         self.libraryFolderID = libraryFolderID
+    }
+
+    public static func == (lhs: DiscoveredGameItem, rhs: DiscoveredGameItem) -> Bool {
+        lhs.canonicalKey == rhs.canonicalKey
+            && lhs.title == rhs.title
+            && lhs.source == rhs.source
+            && lhs.platformSystem == rhs.platformSystem
+            && lhs.steamAppID == rhs.steamAppID
+            && lhs.buildVariant == rhs.buildVariant
+            && lhs.installOwner == rhs.installOwner
+            && lhs.installPath == rhs.installPath
+            && lhs.executablePath == rhs.executablePath
+            && lhs.installedBuildID == rhs.installedBuildID
+            && lhs.updateRequired == rhs.updateRequired
+            && lhs.romHash == rhs.romHash
+            && lhs.localArtworkHints == rhs.localArtworkHints
+            && lhs.isBuildResolved == rhs.isBuildResolved
+            && lhs.libraryFolderID == rhs.libraryFolderID
     }
 }
 
@@ -202,7 +223,10 @@ public actor LibraryRepository {
                     )
                 }
 
-                // Upsert installation preserving local-only wine_prefix_path & custom_executable_path
+                // Upsert installation preserving local-only wine_prefix_path & custom_executable_path.
+                // When build detection is unresolved (e.g. Steam mid-update or transiently unreadable folder)
+                // and an existing installation already lives at this path/owner, keep the known installation
+                // intact instead of overwriting or guessing a different variant.
                 let installationID = try Self.upsertInstallation(
                     gameID: gameID,
                     item: item,
@@ -231,17 +255,34 @@ public actor LibraryRepository {
                 // until cached in PR 3), never overwriting user overrides and never bumping `updated_at`
                 // when `source_url` is unchanged.
                 for (slot, sourcePath) in item.localArtworkHints {
+                    let dims = item.artworkDimensions[slot]
                     let existingArt = try tx.query(
-                        "SELECT id, source_url, is_user_override FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        "SELECT id, source_url, width, height, is_user_override FROM game_artwork WHERE game_id = ? AND slot = ?;",
                         parameters: [.text(gameID), .text(slot.rawValue)]
                     ).first
                     if let existingArt {
                         if existingArt.bool("is_user_override") { continue }
-                        if existingArt.string("source_url") == sourcePath { continue }
+                        let sameSource = existingArt.string("source_url") == sourcePath
+                        let needsDims = dims != nil && (existingArt.int("width") == nil || existingArt.int("height") == nil)
+                        if sameSource && !needsDims { continue }
                         if let artID = existingArt.string("id") {
                             try tx.execute(
-                                "UPDATE game_artwork SET provider_id = 'local', source_url = ?, updated_at = ? WHERE id = ?;",
-                                parameters: [.text(sourcePath), .real(ts), .text(artID)]
+                                """
+                                UPDATE game_artwork
+                                SET provider_id = 'local',
+                                    source_url = ?,
+                                    width = COALESCE(?, width),
+                                    height = COALESCE(?, height),
+                                    updated_at = ?
+                                WHERE id = ?;
+                                """,
+                                parameters: [
+                                    .text(sourcePath),
+                                    dims.map { .integer(Int64($0.width)) } ?? .null,
+                                    dims.map { .integer(Int64($0.height)) } ?? .null,
+                                    .real(sameSource ? (existingArt.double("updated_at") ?? ts) : ts),
+                                    .text(artID),
+                                ]
                             )
                         }
                     } else {
@@ -250,13 +291,15 @@ public actor LibraryRepository {
                             INSERT INTO game_artwork (
                                 id, game_id, slot, provider_id, source_url, local_cache_path,
                                 is_user_override, width, height, updated_at
-                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, NULL, NULL, ?);
+                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, ?, ?, ?);
                             """,
                             parameters: [
                                 .text(UUID().uuidString.lowercased()),
                                 .text(gameID),
                                 .text(slot.rawValue),
                                 .text(sourcePath),
+                                dims.map { .integer(Int64($0.width)) } ?? .null,
+                                dims.map { .integer(Int64($0.height)) } ?? .null,
                                 .real(ts),
                             ]
                         )
@@ -898,8 +941,13 @@ public actor LibraryRepository {
     }
 
     /// Removes a library folder and retires `game_installations` under that folder while preserving `games`
-    /// history and durable `rom_aliases`.
-    public func removeLibraryFolder(id: String, now: Date = Date()) async throws {
+    /// history, durable `rom_aliases`, and any installations still covered by remaining configured or
+    /// auto-detected library roots (`protectedRoots`).
+    public func removeLibraryFolder(
+        id: String,
+        protectedRoots: [String] = [],
+        now: Date = Date()
+    ) async throws {
         let ts = now.timeIntervalSince1970
         let devID = self.deviceID
         try await database.inTransaction { tx in
@@ -912,20 +960,41 @@ public actor LibraryRepository {
                   let kind = LibraryFolderKind(rawValue: kindRaw)
             else { return }
 
-            let rootURL = URL(fileURLWithPath: path, isDirectory: true)
-            let standardizedRoot = rootURL.standardizedFileURL.path
-            let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
-            var roots = [standardizedRoot]
-            if resolvedRoot != standardizedRoot {
-                roots.append(resolvedRoot)
+            func expandedRoots(for folderPath: String, kind: LibraryFolderKind) -> [String] {
+                let rootURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+                let standardizedRoot = rootURL.standardizedFileURL.path
+                let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+                var list = [standardizedRoot]
+                if resolvedRoot != standardizedRoot {
+                    list.append(resolvedRoot)
+                }
+                if kind == .steam {
+                    for r in list {
+                        let common = URL(fileURLWithPath: r, isDirectory: true)
+                            .appendingPathComponent("steamapps/common", isDirectory: true)
+                            .resolvingSymlinksInPath()
+                            .standardizedFileURL.path
+                        list.append(common)
+                    }
+                }
+                return list
             }
-            if kind == .steam {
-                for r in roots {
-                    let common = URL(fileURLWithPath: r, isDirectory: true)
-                        .appendingPathComponent("steamapps/common", isDirectory: true)
-                        .resolvingSymlinksInPath()
-                        .standardizedFileURL.path
-                    roots.append(common)
+
+            let removedRoots = expandedRoots(for: path, kind: kind)
+
+            // Collect all remaining configured folders of the same kind + caller-supplied auto-detected roots
+            // so removing an overlapping folder NEVER deletes valid installations still covered elsewhere!
+            let remainingRows = try tx.query(
+                "SELECT path FROM library_folders WHERE kind = ?;",
+                parameters: [.text(kind.rawValue)]
+            )
+            var coveredRoots: Set<String> = Set(
+                protectedRoots.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path }
+            )
+            for rem in remainingRows {
+                guard let remPath = rem.string("path") else { continue }
+                for r in expandedRoots(for: remPath, kind: kind) {
+                    coveredRoots.insert(r)
                 }
             }
 
@@ -943,7 +1012,14 @@ public actor LibraryRepository {
                 scopeOwner = .user
             }
 
-            let scopes = roots.map { ScannedRootScope(source: scopeSource, installOwner: scopeOwner, rootPath: $0) }
+            let scopes = removedRoots.map {
+                ScannedRootScope(
+                    source: scopeSource,
+                    installOwner: scopeOwner,
+                    rootPath: $0,
+                    excludedSubtrees: coveredRoots
+                )
+            }
             let prunedGameIDs = try Self.pruneUnseenInstallations(scannedScopes: scopes, seenInstallationIDs: [], tx: tx)
             for gameID in prunedGameIDs {
                 try Self.syncSteamPlatformIfRemaining(gameID: gameID, timestamp: ts, deviceID: devID, tx: tx)
@@ -1008,6 +1084,37 @@ public actor LibraryRepository {
         verifiedAt: Double,
         tx: TransactionConnection
     ) throws -> String {
+        // When build classification is unresolved (e.g. Steam mid-update or transiently unreadable dir),
+        // preserve any existing installation for this (game, owner, install_path) without changing its
+        // build_variant, executable_path, wine_prefix_path, or custom_executable_path!
+        if !item.isBuildResolved, item.buildVariant != .rom {
+            if let preserved = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND install_owner = ? AND install_path = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.installOwner.rawValue), .text(item.installPath)]
+            ).first, let preservedID = preserved.string("id") {
+                try tx.execute(
+                    """
+                    UPDATE game_installations
+                    SET installed_build_id = COALESCE(?, installed_build_id),
+                        update_required = ?,
+                        last_verified_at = ?
+                    WHERE id = ?;
+                    """,
+                    parameters: [
+                        item.installedBuildID.map(SQLiteValue.text) ?? .null,
+                        .integer(item.updateRequired ? 1 : 0),
+                        .real(verifiedAt),
+                        .text(preservedID),
+                    ]
+                )
+                return preservedID
+            }
+        }
+
         let existing: SQLiteRow?
         if item.buildVariant == .rom {
             existing = try tx.query(

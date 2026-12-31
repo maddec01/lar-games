@@ -106,6 +106,33 @@ struct VDFAndDiscoveryTests {
 
         let survived = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
         #expect(survived.primaryInstallation?.winePrefixPath == "/custom/star-prefix")
+
+        // Restore manifest, then temporarily remove the Windows .exe (simulating mid-update / unresolved build).
+        // Reconciliation MUST preserve the Windows installation, its custom Wine prefix, platformSystem, and revision!
+        try """
+        "AppState"
+        {
+            "appid" "22380"
+            "name" "Star Game"
+            "StateFlags" "6"
+            "installdir" "StarGame"
+            "buildid" "1510068"
+        }
+        """.write(to: unrealManifest, atomically: true, encoding: .utf8)
+        let revBeforeUnresolved = survived.game.revision
+        let exeURL = win64Dir.appendingPathComponent("StarGame-Win64-Shipping.exe")
+        try fm.removeItem(at: exeURL)
+
+        let unresolvedBatch = scanner.scanWithRoots()
+        #expect(unresolvedBatch.items.first { $0.steamAppID == 22380 }?.isBuildResolved == false)
+        try await repo.reconcileDiscoveredItems(unresolvedBatch.items, scannedScopes: unresolvedBatch.scannedScopes)
+
+        let afterUnresolved = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 22380 })
+        #expect(afterUnresolved.game.platformSystem == .windows)
+        #expect(afterUnresolved.game.revision == revBeforeUnresolved)
+        #expect(afterUnresolved.installations.count == 1)
+        #expect(afterUnresolved.primaryInstallation?.buildVariant == .windows)
+        #expect(afterUnresolved.primaryInstallation?.winePrefixPath == "/custom/star-prefix")
     }
 
     @Test("ROMScanner ignores README.md, suppresses cue/m3u/gdi tracks (including sibling dirs), resolves symlinked roots, and scopes provisional keys")
@@ -141,6 +168,13 @@ struct VDFAndDiscoveryTests {
         )
         fm.createFile(atPath: realRoot1.appendingPathComponent("psx/tracks/Metal Gear Solid (USA) (Track 1).bin").path, contents: Data())
 
+        // Non-UTF-8 (ISO-Latin-1) CUE descriptor suppresses accented track cleanly!
+        let latin1Cue = #"FILE "Pokémon Snap (Track 1).bin" BINARY"#
+        try latin1Cue.data(using: .isoLatin1)!.write(
+            to: realRoot1.appendingPathComponent("psx/descriptors/Pokémon Snap.cue")
+        )
+        fm.createFile(atPath: realRoot1.appendingPathComponent("psx/descriptors/Pokémon Snap (Track 1).bin").path, contents: Data())
+
         // Dreamcast .gdi suppresses referenced track01.bin / track03.bin
         try """
         3
@@ -160,11 +194,11 @@ struct VDFAndDiscoveryTests {
             LibraryFolder(path: root2.path, kind: .roms),
         ])
 
-        // Expected: 2x Zelda (GC), 1x MGS (PSX), 1x Sonic Adventure (DC), 2x Genesis (Sonic .md, Streets of Rage 2 .bin) = 6
-        #expect(items.count == 6)
+        // Expected: 2x Zelda (GC), 2x PSX (MGS, Pokémon Snap), 1x Sonic Adventure (DC), 2x Genesis = 7
+        #expect(items.count == 7)
         #expect(!items.contains { $0.title.uppercased() == "README" })
         #expect(items.filter { $0.platformSystem == .dreamcast }.map(\.title) == ["Sonic Adventure"])
-        #expect(items.filter { $0.platformSystem == .psx }.map(\.title) == ["Metal Gear Solid"])
+        #expect(items.filter { $0.platformSystem == .psx }.map(\.title).sorted() == ["Metal Gear Solid", "Pokémon Snap"])
         let zeldas = items.filter { $0.platformSystem == .gameCube }
         #expect(zeldas.count == 2)
         #expect(zeldas[0].canonicalKey != zeldas[1].canonicalKey)

@@ -145,6 +145,12 @@ public struct ROMScanner: Sendable {
                 )
                 let title = Self.normalizeTitle(fromFilename: entry.lastPathComponent)
                 let sidecarHints = findSidecarArtwork(for: entry, fileManager: fileManager)
+                var sidecarDims: [ArtworkSlot: (width: Int, height: Int)] = [:]
+                for (slot, path) in sidecarHints {
+                    if let d = ImageHeaderProbe.pixelDimensions(atPath: path) {
+                        sidecarDims[slot] = d
+                    }
+                }
 
                 results.append(DiscoveredGameItem(
                     canonicalKey: provisionalKey,
@@ -160,6 +166,7 @@ public struct ROMScanner: Sendable {
                     updateRequired: false,
                     romHash: nil,
                     localArtworkHints: sidecarHints,
+                    artworkDimensions: sidecarDims,
                     isBuildResolved: true,
                     libraryFolderID: folder.id
                 ))
@@ -242,6 +249,13 @@ public struct ROMScanner: Sendable {
         }
     }
 
+    private static func readDescriptorText(at url: URL) -> String? {
+        if let utf8 = try? String(contentsOf: url, encoding: .utf8) { return utf8 }
+        if let latin1 = try? String(contentsOf: url, encoding: .isoLatin1) { return latin1 }
+        if let cp1252 = try? String(contentsOf: url, encoding: .windowsCP1252) { return cp1252 }
+        return nil
+    }
+
     /// Parses `.m3u` playlists, `.cue` sheets, and Dreamcast `.gdi` descriptors across the whole folder tree
     /// to collect the exact normalized file paths of referenced discs/tracks so they are not duplicated.
     static func collectReferencedDescriptorTargets(fromDescriptors descriptors: [URL]) -> Set<String> {
@@ -253,7 +267,7 @@ public struct ROMScanner: Sendable {
             let ext = entry.pathExtension.lowercased()
             let baseDir = entry.deletingLastPathComponent()
             if ext == "m3u" {
-                guard let content = try? String(contentsOf: entry, encoding: .utf8) else { continue }
+                guard let content = readDescriptorText(at: entry) else { continue }
                 for rawLine in content.components(separatedBy: .newlines) {
                     let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
@@ -276,7 +290,7 @@ public struct ROMScanner: Sendable {
 
         for cueURL in cueFilesToParse {
             let cueDir = cueURL.deletingLastPathComponent()
-            guard let content = try? String(contentsOf: cueURL, encoding: .utf8) else { continue }
+            guard let content = readDescriptorText(at: cueURL) else { continue }
             for targetRel in parseCueFileReferences(content) {
                 let normalizedRel = targetRel.replacingOccurrences(of: "\\", with: "/")
                 let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: cueDir).standardizedFileURL
@@ -286,7 +300,7 @@ public struct ROMScanner: Sendable {
 
         for gdiURL in gdiFilesToParse {
             let gdiDir = gdiURL.deletingLastPathComponent()
-            guard let content = try? String(contentsOf: gdiURL, encoding: .utf8) else { continue }
+            guard let content = readDescriptorText(at: gdiURL) else { continue }
             for targetRel in parseGdiFileReferences(content) {
                 let normalizedRel = targetRel.replacingOccurrences(of: "\\", with: "/")
                 let targetURL = URL(fileURLWithPath: normalizedRel, relativeTo: gdiDir).standardizedFileURL

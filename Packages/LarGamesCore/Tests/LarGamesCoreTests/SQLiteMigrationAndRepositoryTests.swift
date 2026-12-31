@@ -275,6 +275,62 @@ struct SQLiteMigrationAndRepositoryTests {
         #expect(afterReadd[0].isInstalled == true)
     }
 
+    @Test("Removing an overlapping ROM or Steam folder preserves installations still covered by another folder or auto-detected root")
+    func overlappingFolderRemovalPreservesStillCoveredInstallations() async throws {
+        let (db, dir) = try makeTempDB()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+
+        let romsRoot = dir.appendingPathComponent("ROMs", isDirectory: true)
+        let gbaDir = romsRoot.appendingPathComponent("gba", isDirectory: true)
+        try fm.createDirectory(at: gbaDir, withIntermediateDirectories: true)
+        let romFile = gbaDir.appendingPathComponent("Golden Sun (USA).gba")
+        fm.createFile(atPath: romFile.path, contents: Data())
+
+        let repo = LibraryRepository(database: db)
+        let coordinator = LibraryScannerCoordinator(
+            repository: repo,
+            steamScanner: SteamLibraryScanner(defaultSteamRoot: dir.appendingPathComponent("NoSteam"))
+        )
+
+        let parentFolder = LibraryFolder(path: romsRoot.path, kind: .roms)
+        let childFolder = LibraryFolder(path: gbaDir.path, kind: .roms, systemHint: .gameBoyAdvance)
+        try await repo.addLibraryFolder(parentFolder)
+        try await repo.addLibraryFolder(childFolder)
+        _ = try await coordinator.scanAll()
+
+        let before = try #require(try await repo.fetchLibraryGames().first)
+        let instID = try #require(before.primaryInstallation?.id)
+        try await repo.updateLocalInstallationPaths(
+            installationID: instID,
+            customExecutablePath: "/custom/emulator",
+            winePrefixPath: nil
+        )
+
+        // Removing the nested child folder MUST NOT delete the installation covered by `parentFolder`.
+        try await repo.removeLibraryFolder(id: childFolder.id)
+        let afterChildRemove = try #require(try await repo.fetchLibraryGames().first)
+        #expect(afterChildRemove.isInstalled == true)
+        #expect(afterChildRemove.primaryInstallation?.id == instID)
+        #expect(afterChildRemove.primaryInstallation?.customExecutablePath == "/custom/emulator")
+
+        // Removing a manually-added Steam folder that overlaps an auto-detected Steam root MUST NOT delete its install.
+        let steamCommon = dir.appendingPathComponent("Steam/steamapps/common", isDirectory: true)
+        try fm.createDirectory(at: steamCommon.appendingPathComponent("Hades", isDirectory: true), withIntermediateDirectories: true)
+        let steamFolder = LibraryFolder(path: dir.appendingPathComponent("Steam").path, kind: .steam)
+        try await repo.addLibraryFolder(steamFolder)
+        try await repo.reconcileDiscoveredItems([
+            DiscoveredGameItem(
+                canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+                steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam,
+                installPath: steamCommon.appendingPathComponent("Hades").path
+            ),
+        ])
+        try await repo.removeLibraryFolder(id: steamFolder.id, protectedRoots: [steamCommon.path])
+        let hades = try #require(try await repo.fetchLibraryGames().first { $0.game.steamAppID == 1145360 })
+        #expect(hades.isInstalled == true)
+    }
+
     @Test("Promoting and merging provisional ROMs preserves favorites, user artwork, live overrides, session links, and never duplicates on rescan")
     func provisionalROMPromotionMergeAndRescan() async throws {
         let (db, dir) = try makeTempDB()
