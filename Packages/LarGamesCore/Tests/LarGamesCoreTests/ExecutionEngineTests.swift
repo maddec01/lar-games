@@ -1311,6 +1311,85 @@ struct ExecutionEngineTests {
         #expect(runTmpContents.isEmpty)
     }
 
+    @Test("All bundled CompatibilityProfiles and LudusaviManifestEntries are unique, valid, and strictly allowlisted")
+    func testBundledCompatibilityProfilesAndLudusaviManifests() throws {
+        let profiles = CompatibilityProfileStore.defaultBundledProfiles
+        #expect(profiles.count >= 20)
+
+        var seenProfileIDs: Set<String> = []
+        var seenCanonicalKeys: Set<String> = []
+        var seenProfileAppIDs: Set<Int> = []
+        for profile in profiles {
+            #expect(!profile.id.isEmpty)
+            #expect(!profile.title.isEmpty)
+            #expect(seenProfileIDs.insert(profile.id).inserted)
+            if let key = profile.canonicalKey {
+                #expect(seenCanonicalKeys.insert(key).inserted)
+            }
+            if let appID = profile.steamAppID {
+                #expect(appID > 0)
+                #expect(seenProfileAppIDs.insert(appID).inserted)
+            }
+            for (k, v) in profile.envVars {
+                try EnvironmentAllowlist.validate(key: k, value: v)
+                #expect(!EnvironmentAllowlist.runnerOwnedKeys.contains(k))
+            }
+        }
+
+        let manifests = LudusaviManifestStore.curatedEntries
+        #expect(manifests.count >= 20)
+
+        var seenManifestAppIDs: Set<Int> = []
+        let dummyHome = URL(fileURLWithPath: "/Users/testuser", isDirectory: true)
+        let dummyPaths = LarGamesPaths(applicationSupportRoot: URL(fileURLWithPath: "/tmp/lar-manifest-check", isDirectory: true))
+        let store = LudusaviManifestStore(entries: manifests)
+
+        for entry in manifests {
+            #expect(entry.steamAppID > 0)
+            #expect(!entry.title.isEmpty)
+            #expect(seenManifestAppIDs.insert(entry.steamAppID).inserted)
+            #expect(!entry.windowsPaths.isEmpty || !entry.macOSPaths.isEmpty)
+
+            let game = GameRecord(
+                canonicalKey: "steam:\(entry.steamAppID)",
+                title: entry.title,
+                source: .steam,
+                platformSystem: .macOS,
+                steamAppID: entry.steamAppID
+            )
+            if !entry.windowsPaths.isEmpty {
+                let winInst = GameInstallation(
+                    gameID: game.id,
+                    buildVariant: .windows,
+                    installOwner: .lar,
+                    installPath: "/tmp/lar-games/\(entry.steamAppID)"
+                )
+                let expanded = store.expandPaths(for: game, installation: winInst, paths: dummyPaths, homeDirectory: dummyHome)
+                #expect(expanded.specs.count == entry.windowsPaths.count)
+                for spec in expanded.specs {
+                    #expect(!spec.path.contains("<"))
+                    #expect(!spec.path.contains(".."))
+                    #expect(spec.rootID.hasPrefix("ludusavi-windows-"))
+                }
+            }
+            if !entry.macOSPaths.isEmpty {
+                let macInst = GameInstallation(
+                    gameID: game.id,
+                    buildVariant: .macOS,
+                    installOwner: .steam,
+                    installPath: "/tmp/lar-games/\(entry.steamAppID)"
+                )
+                let expanded = store.expandPaths(for: game, installation: macInst, paths: dummyPaths, homeDirectory: dummyHome)
+                #expect(expanded.specs.count == entry.macOSPaths.count)
+                for spec in expanded.specs {
+                    #expect(!spec.path.contains("<"))
+                    #expect(!spec.path.contains(".."))
+                    #expect(spec.rootID.hasPrefix("ludusavi-macos-"))
+                }
+            }
+        }
+    }
+
     // MARK: - Helper
 
     private func createTarGz(from directory: URL, to archiveURL: URL) throws {

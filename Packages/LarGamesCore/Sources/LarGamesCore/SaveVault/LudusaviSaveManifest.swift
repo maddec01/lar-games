@@ -237,6 +237,86 @@ public struct LudusaviManifestStore: Sendable {
             registryPaths: ["HKEY_CURRENT_USER/Software/Valve/Source/hl2/Settings"],
             usesSteamCloud: true
         ),
+        LudusaviManifestEntry(
+            steamAppID: 1145350,
+            title: "Hades II",
+            windowsPaths: ["<home>/Saved Games/Hades II"],
+            macOSPaths: ["<home>/Library/Application Support/Supergiant Games/Hades II"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 632470,
+            title: "Disco Elysium",
+            windowsPaths: ["<winLocalAppData>Low/ZAUM Studio/Disco Elysium/SaveGames"],
+            macOSPaths: ["<home>/Library/Application Support/com.zaumstudio.discoelysium/SaveGames"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1868140,
+            title: "DAVE THE DIVER",
+            windowsPaths: ["<winLocalAppData>Low/nexon/DAVE THE DIVER/SteamSData"],
+            macOSPaths: ["<home>/Library/Application Support/com.nexon.davethediver/SteamSData"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 553420,
+            title: "TUNIC",
+            windowsPaths: ["<winLocalAppData>Low/Andrew Shouldice/Secret Legend/SAVES"],
+            macOSPaths: ["<home>/Library/Application Support/Andrew Shouldice/Secret Legend/SAVES"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 264710,
+            title: "Subnautica",
+            windowsPaths: ["<winLocalAppData>Low/Unknown Worlds/Subnautica/Subnautica/SavedGames"],
+            macOSPaths: ["<home>/Library/Application Support/Unknown Worlds/Subnautica/Subnautica/SavedGames"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 275850,
+            title: "No Man's Sky",
+            windowsPaths: ["<winAppData>/HelloGames/NMS"],
+            macOSPaths: ["<home>/Library/Application Support/HelloGames/NMS"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1627720,
+            title: "Lies of P",
+            windowsPaths: ["<game>/LiesofP/Saved/SaveGames"],
+            macOSPaths: ["<home>/Library/Application Support/Neowiz/LiesofP/Saved/SaveGames"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 292030,
+            title: "The Witcher 3: Wild Hunt",
+            windowsPaths: ["<winDocuments>/The Witcher 3/gamesaves"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 814380,
+            title: "Sekiro: Shadows Die Twice",
+            windowsPaths: ["<winAppData>/Sekiro"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1593500,
+            title: "God of War",
+            windowsPaths: ["<home>/Saved Games/God of War"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 1687950,
+            title: "Persona 5 Royal",
+            windowsPaths: ["<winAppData>/SEGA/P5R/Steam"],
+            usesSteamCloud: true
+        ),
+        LudusaviManifestEntry(
+            steamAppID: 105600,
+            title: "Terraria",
+            windowsPaths: ["<winDocuments>/My Games/Terraria/Players", "<winDocuments>/My Games/Terraria/Worlds"],
+            macOSPaths: ["<home>/Library/Application Support/Terraria/Players", "<home>/Library/Application Support/Terraria/Worlds"],
+            usesSteamCloud: true
+        ),
     ]
 }
 
