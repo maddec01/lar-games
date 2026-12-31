@@ -96,13 +96,13 @@ struct GameDetailView: View {
                         activeSessionBanner(active)
                     } else if let progress = activeInstallProgressText {
                         launchNoteBanner(progress, onDismiss: nil)
-                    } else if let outcome = installOutcomeBannerText {
-                        launchNoteBanner(outcome) {
-                            appState.dismissInstallStatusBanner(for: libraryGame.id)
-                        }
                     } else if let launchNote {
                         launchNoteBanner(launchNote) {
                             self.launchNote = nil
+                        }
+                    } else if let outcome = installOutcomeBannerText {
+                        launchNoteBanner(outcome) {
+                            appState.dismissInstallStatusBanner(for: libraryGame.id)
                         }
                     }
 
@@ -227,7 +227,7 @@ struct GameDetailView: View {
 
     private var heroEyebrowText: String {
         let platform = libraryGame.game.platformSystem.displayName
-        guard let primary = libraryGame.primaryInstallation else {
+        guard let primary = appState.preferredInstallation(for: libraryGame) else {
             return "\(platform) · Not Installed"
         }
         switch primary.buildVariant {
@@ -843,7 +843,7 @@ struct GameDetailView: View {
                                 HStack(spacing: 8) {
                                     Text(installationRowTitle(inst))
                                         .font(.subheadline.weight(.semibold))
-                                    if inst.id == libraryGame.primaryInstallation?.id && libraryGame.installations.count > 1 {
+                                    if inst.id == appState.preferredInstallation(for: libraryGame)?.id && libraryGame.installations.count > 1 {
                                         Text("Primary")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(accentColor)

@@ -175,6 +175,7 @@ public struct DepotDownloaderInstaller: Sendable {
         buildVariant: BuildVariant,
         progress: @escaping @Sendable (InstallProgress) -> Void
     ) async throws -> InstallOutcome {
+        try Task.checkCancellation()
         let spec = try prepareProcessSpec(appID: appID, buildVariant: buildVariant)
         guard FileManager.default.isExecutableFile(atPath: spec.executableURL.path) else {
             throw RunnerError.runtimeUnavailable("DepotDownloader binary not found at \(spec.executableURL.path).")
@@ -220,11 +221,20 @@ public struct DepotDownloaderInstaller: Sendable {
                 }
             }
             for line in linesToEmit {
-                let summary = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleaned = DepotQRParser.strippingANSI(line)
+                let summary = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+                let displayMessage: String
+                if DepotQRParser.isQRLine(cleaned) {
+                    displayMessage = "Waiting for Steam Mobile App QR confirmation…"
+                } else if summary.isEmpty {
+                    displayMessage = "Installing Steam #\(appID)…"
+                } else {
+                    displayMessage = summary
+                }
                 progress(InstallProgress(
                     fractionCompleted: nil,
-                    message: summary.isEmpty ? "Installing Steam #\(appID)…" : summary,
-                    terminalLine: line
+                    message: displayMessage,
+                    terminalLine: cleaned
                 ))
             }
         }
@@ -344,6 +354,66 @@ public enum DepotQRParser: Sendable {
 
     private static let qrGlyphs: Set<Character> = ["█", "▀", "▄", " "]
 
+    /// Strips ANSI CSI escape sequences (e.g. terminal color/cursor resets) before QR detection or display.
+    public static func strippingANSI(_ line: String) -> String {
+        guard line.contains("\u{1B}") else { return line }
+        var result = ""
+        result.reserveCapacity(line.count)
+        var i = line.startIndex
+        while i < line.endIndex {
+            if line[i] == "\u{1B}" {
+                let next = line.index(after: i)
+                if next < line.endIndex && line[next] == "[" {
+                    var j = line.index(after: next)
+                    while j < line.endIndex {
+                        let scalar = line[j].unicodeScalars.first?.value ?? 0
+                        j = line.index(after: j)
+                        if scalar >= 0x40 && scalar <= 0x7E {
+                            break
+                        }
+                    }
+                    i = j
+                    continue
+                }
+            }
+            result.append(line[i])
+            i = line.index(after: i)
+        }
+        return result
+    }
+
+    /// Returns true if a terminal output line consists strictly of QR block glyphs + spaces (with >= 1 block glyph).
+    public static func isQRLine(_ line: String) -> Bool {
+        let cleaned = strippingANSI(line)
+        guard cleaned.count >= 15 else { return false }
+        var hasBlock = false
+        for ch in cleaned {
+            guard qrGlyphs.contains(ch) else { return false }
+            if ch != " " { hasBlock = true }
+        }
+        return hasBlock
+    }
+
+    /// Returns true while a QR code has been emitted AND no post-authentication download/progress line
+    /// has arrived after the most recent QR block.
+    public static func isAwaitingQRSignIn(lines: [String]) -> Bool {
+        guard extractQRMatrix(from: lines) != nil else { return false }
+        guard let lastQRIndex = lines.lastIndex(where: { isQRLine($0) }) else { return false }
+        let trailing = lines.suffix(from: lines.index(after: lastQRIndex))
+        let postAuthMarkers = [
+            "logged in", "got depot", "downloading", "processing depot",
+            "pre-allocating", "validating", "total downloaded", "% "
+        ]
+        for raw in trailing {
+            let lower = strippingANSI(raw).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lower.isEmpty else { continue }
+            if postAuthMarkers.contains(where: { lower.contains($0) }) {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Extracts the most recent QR block from `lines` (handling both full-block 2-char-wide `██`/`  `
     /// and compact half-block `▀`/`▄`/`█`/` ` encodings, with auto-inversion when white-on-black).
     public static func extractQRMatrix(from lines: [String]) -> QRMatrix? {
@@ -351,17 +421,8 @@ public enum DepotQRParser: Sendable {
         var blocks: [[String]] = []
         var current: [String] = []
 
-        func isQRLine(_ line: String) -> Bool {
-            guard line.count >= 15 else { return false }
-            var hasBlock = false
-            for ch in line {
-                guard qrGlyphs.contains(ch) else { return false }
-                if ch != " " { hasBlock = true }
-            }
-            return hasBlock
-        }
-
-        for line in lines {
+        for rawLine in lines {
+            let line = strippingANSI(rawLine)
             if isQRLine(line) {
                 current.append(line)
             } else if !current.isEmpty {
@@ -430,22 +491,16 @@ public enum DepotQRParser: Sendable {
 
         // Auto-detect polarity: a QR quiet zone border is light (`false`), whereas `DepotDownloader` on dark
         // terminals often prints light quiet zone using `█` (`true`) so dark modules are spaces (`false`).
-        // Check perimeter cells: if > 60% of the outer border is `true`, invert the matrix so dark modules are `true`!
+        // A normal QR code with zero quiet zone has white separator gaps on top/left/right (~65-72% dark),
+        // whereas an inverted QR code with a quiet zone has >= 95% `true` along all of top, left, and right edges!
         let h = rows.count
         let w = firstRow.count
-        var borderTotal = 0
-        var borderTrue = 0
-        for x in 0..<w {
-            borderTotal += 2
-            if rows[0][x] { borderTrue += 1 }
-            if rows[h - 1][x] { borderTrue += 1 }
-        }
-        for y in 0..<h {
-            borderTotal += 2
-            if rows[y][0] { borderTrue += 1 }
-            if rows[y][w - 1] { borderTrue += 1 }
-        }
-        if borderTotal > 0 && Double(borderTrue) / Double(borderTotal) > 0.6 {
+        let topTrue = rows[0].filter { $0 }.count
+        let leftTrue = rows.filter { $0[0] }.count
+        let rightTrue = rows.filter { $0[w - 1] }.count
+        if Double(topTrue) / Double(w) >= 0.95
+            && Double(leftTrue) / Double(h) >= 0.95
+            && Double(rightTrue) / Double(h) >= 0.95 {
             rows = rows.map { $0.map { !$0 } }
         }
 

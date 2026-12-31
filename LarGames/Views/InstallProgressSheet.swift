@@ -88,6 +88,11 @@ struct InstallProgressSheet: View {
         return false
     }
 
+    private var didFail: Bool {
+        if case .failed = appState.activeInstallPhase { return true }
+        return false
+    }
+
     private var logLines: [String] {
         appState.installTerminalLines
     }
@@ -107,17 +112,22 @@ struct InstallProgressSheet: View {
     }
 
     private var renderedQRImage: NSImage? {
-        guard let matrix = DepotQRParser.extractQRMatrix(from: logLines) else { return nil }
+        // Show the QR sign-in card ONLY while actively installing AND still awaiting QR confirmation
+        // (never after cancel, failure, success, or once post-auth depot downloading has begun).
+        guard isInstalling,
+              DepotQRParser.isAwaitingQRSignIn(lines: logLines),
+              let matrix = DepotQRParser.extractQRMatrix(from: logLines) else {
+            return nil
+        }
         return QRMatrixImageRenderer.render(matrix: matrix)
     }
 
     private var nonQRLogLines: [String] {
-        let qrGlyphs: Set<Character> = ["█", "▀", "▄", " "]
-        return logLines.filter { line in
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            guard !trimmed.isEmpty else { return false }
-            let isPureQRLine = line.count >= 15 && line.allSatisfy { qrGlyphs.contains($0) }
-            return !isPureQRLine
+        logLines.compactMap { rawLine in
+            let cleaned = DepotQRParser.strippingANSI(rawLine)
+            let trimmed = cleaned.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return nil }
+            return DepotQRParser.isQRLine(cleaned) ? nil : cleaned
         }
     }
 
@@ -181,6 +191,9 @@ struct InstallProgressSheet: View {
                         } else if didSucceed {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
+                        } else if didFail {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color(red: 0.78, green: 0.12, blue: 0.12))
                         } else {
                             Image(systemName: "info.circle.fill")
                                 .foregroundStyle(accent)
@@ -247,7 +260,7 @@ struct InstallProgressSheet: View {
                                     .padding(10)
                                     .id("bottom")
                             }
-                            .frame(minHeight: renderedQRImage == nil ? 160 : 88, maxHeight: renderedQRImage == nil ? 220 : 112)
+                            .frame(minHeight: renderedQRImage == nil ? 120 : 88, maxHeight: renderedQRImage == nil ? 180 : 112)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color(nsColor: .textBackgroundColor))
@@ -307,8 +320,10 @@ struct InstallProgressSheet: View {
 
     private var sheetHeight: CGFloat {
         if renderedQRImage != nil { return 568 }
-        if !nonQRLogLines.isEmpty { return 460 }
-        return 340
+        if !nonQRLogLines.isEmpty {
+            return (!isInstalling && !didSucceed) ? 520 : 440
+        }
+        return 360
     }
 
     private var headerSubtitle: String {

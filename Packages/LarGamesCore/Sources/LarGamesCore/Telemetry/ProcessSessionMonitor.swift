@@ -603,15 +603,15 @@ public actor ProcessSessionMonitor {
             killProc.environment = env
             killProc.standardOutput = FileHandle.nullDevice
             killProc.standardError = FileHandle.nullDevice
-            try? killProc.run()
+            let killStarted = (try? killProc.run()) != nil
             if let proc = tracked.process, proc.isRunning {
                 proc.terminate()
                 return
             }
-            // If `wineserver` was alive (e.g. launcher already exited while Game.exe runs), DO NOT
-            // call `finishSession` early — let the active `wineserver -w` watcher release locks only
-            // once `wineserver -k` has actually shut down every process in the prefix!
-            if wineServerWasLive {
+            // If `wineserver` was alive (e.g. launcher already exited while Game.exe runs) and `wineserver -k`
+            // successfully started, DO NOT call `finishSession` early — let the active `wineserver -w` watcher
+            // release locks only once `wineserver -k` has actually shut down every process in the prefix!
+            if wineServerWasLive && killStarted {
                 return
             }
         }

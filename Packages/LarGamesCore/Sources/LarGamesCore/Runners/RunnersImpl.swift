@@ -623,19 +623,6 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         )
     }
 
-    private static func expandCustomSavePath(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed == "~" {
-            return FileManager.default.homeDirectoryForCurrentUser.path
-        }
-        if trimmed.hasPrefix("~/") {
-            return FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(String(trimmed.dropFirst(2)))
-                .standardizedFileURL.path
-        }
-        return URL(fileURLWithPath: trimmed).standardizedFileURL.path
-    }
-
     public func savePathSpecs(
         for game: GameRecord,
         installation: GameInstallation,
@@ -643,7 +630,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
     ) async throws -> [SavePathSpec] {
         var specs: [SavePathSpec] = []
         for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: Self.expandCustomSavePath(custom), isolation: .gameScoped))
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }
@@ -1405,8 +1392,8 @@ public struct SwitchRunner: GameRunner, Sendable {
 
     public func savePathSpecs(for game: GameRecord, installation: GameInstallation, override: GameOverride?) async throws -> [SavePathSpec] {
         var specs: [SavePathSpec] = []
-        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.isEmpty {
-            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: custom, isolation: .gameScoped))
+        for (idx, custom) in (override?.customSavePaths ?? []).enumerated() where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            specs.append(SavePathSpec(rootID: "custom-\(idx)", path: CustomSavePathExpander.expand(custom), isolation: .gameScoped))
         }
         return specs
     }

@@ -1098,6 +1098,8 @@ struct ExecutionEngineTests {
 
             // Stopping the session runs `wineserver -k` (~2.3s graceful shutdown) and keeps locks held until wineserver exits!
             await monitor.stopSession(gameID: storedID)
+            #expect(await monitor.isGameLocked(storedID))
+            #expect(await monitor.isSaveContainerLocked(prefixSaveRoot))
             for _ in 0..<240 {
                 if !(await monitor.isGameLocked(storedID)) { break }
                 try await Task.sleep(for: .milliseconds(25))
@@ -1178,9 +1180,22 @@ struct ExecutionEngineTests {
             halfLines.append(line)
         }
 
-        for variantLines in [fullLines, halfLines] {
+        // Variant C: Zero-quiet-zone normal full-block QR with ANSI escapes (must NOT falsely invert!)
+        var noQuietLines = ["\u{1B}[32mScan now:\u{1B}[0m"]
+        for r in 0..<h {
+            var line = "\u{1B}[0m"
+            for c in 0..<w {
+                line += isDark(r, c) ? "██" : "  "
+            }
+            noQuietLines.append(line)
+        }
+
+        for variantLines in [fullLines, halfLines, noQuietLines] {
             let matrix = try #require(DepotQRParser.extractQRMatrix(from: variantLines))
             #expect(matrix.width >= 29 && matrix.height >= 29 && matrix.width == matrix.height)
+            #expect(DepotQRParser.isAwaitingQRSignIn(lines: variantLines))
+            #expect(DepotQRParser.isAwaitingQRSignIn(lines: variantLines + ["Waiting for Steam Mobile App confirmation..."]))
+            #expect(!DepotQRParser.isAwaitingQRSignIn(lines: variantLines + ["Downloading depot 1245621 (24.50%)"]))
             // Render dark-on-white CGImage with 4-module quiet zone and decode with Apple Vision!
             let scale = 6
             let pad = 4
@@ -1209,7 +1224,25 @@ struct ExecutionEngineTests {
             #expect(decoded == payload)
         }
 
-        // 2. Pre-cancelled DepotDownloaderInstaller.installDepot MUST NOT spawn the binary!
+        // 1b. Live DepotDownloader raw QR stdout line MUST emit friendly waiting message, NOT "█████"!
+        let qrEmitter = root.appendingPathComponent("qr-emitter.sh")
+        try Data("#!/bin/sh\nprintf '████████████████████████████████\\n'\nexit 0\n".utf8).write(to: qrEmitter)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: qrEmitter.path)
+        let qrInstaller = DepotDownloaderInstaller(depotDownloaderPath: qrEmitter.path, paths: paths)
+        final class MsgBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var messages: [String] = []
+            func append(_ m: String) { lock.withLock { messages.append(m) } }
+            func all() -> [String] { lock.withLock { messages } }
+        }
+        let msgBox = MsgBox()
+        _ = try await qrInstaller.installDepot(appID: 999001, gameID: "g-qr", title: "QR Demo", buildVariant: .windows) { prog in
+            msgBox.append(prog.message)
+        }
+        #expect(msgBox.all().contains("Waiting for Steam Mobile App QR confirmation…"))
+        #expect(!msgBox.all().contains(where: { $0.contains("████") }))
+
+        // 2. Pre-cancelled DepotDownloaderInstaller.installDepot MUST NOT spawn the binary OR create Library/Steam/<appID>!
         let markerFile = root.appendingPathComponent("should-not-exist.txt")
         let fakeDepot = root.appendingPathComponent("fake-depot.sh")
         try Data("#!/bin/sh\ntouch '\(markerFile.path)'\nexit 0\n".utf8).write(to: fakeDepot)
@@ -1228,8 +1261,9 @@ struct ExecutionEngineTests {
             // Expected!
         }
         #expect(!FileManager.default.fileExists(atPath: markerFile.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.applicationSupportRoot.appendingPathComponent("Library/Steam/1245620").path))
 
-        // 3. Tilde expansion in customSavePaths!
+        // 3. Tilde expansion in customSavePaths across Native AND Switch runners!
         let nativeRunner = NativeMacOSRunner(hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true))
         let dummyGame = GameRecord(canonicalKey: "standalone:demo", title: "Demo", source: .standalone, platformSystem: .macOS)
         let dummyInstall = GameInstallation(gameID: dummyGame.id, buildVariant: .macOS, installOwner: .user, installPath: root.path)
@@ -1237,6 +1271,12 @@ struct ExecutionEngineTests {
         let specs = try await nativeRunner.savePathSpecs(for: dummyGame, installation: dummyInstall, override: tildeOverride)
         let expectedPath = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("MyCustomSaves").standardizedFileURL.path
         #expect(specs.first?.path == expectedPath)
+
+        let switchRunner = SwitchRunner(runtimeManager: RuntimeManager(paths: paths))
+        let switchGame = GameRecord(canonicalKey: "rom:switch:demo", title: "Switch Demo", source: .rom, platformSystem: .nintendoSwitch)
+        let switchInst = GameInstallation(gameID: switchGame.id, buildVariant: .rom, installOwner: .user, installPath: root.appendingPathComponent("demo.nsp").path)
+        let switchSpecs = try await switchRunner.savePathSpecs(for: switchGame, installation: switchInst, override: tildeOverride)
+        #expect(switchSpecs.first?.path == expectedPath)
 
         // 4. RetroArchRunner invalid env override leaves ZERO orphaned RunTmp/<sessionId> directory!
         let appsDir = root.appendingPathComponent("Apps", isDirectory: true)

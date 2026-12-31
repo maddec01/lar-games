@@ -1037,7 +1037,7 @@ private struct CouchModeOverlayView: View {
                         Text("Last played \(last.formatted(date: .abbreviated, time: .omitted))")
                     }
                     Text("·")
-                    Text((game.override?.displayPolicy ?? appState.globalDisplayPolicy).title)
+                    Text(appState.effectiveDisplayPolicy(for: game).title)
                 }
                 .font(.callout)
                 .foregroundStyle(.white.opacity(0.76))

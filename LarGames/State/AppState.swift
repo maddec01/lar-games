@@ -133,7 +133,7 @@ final class AppState {
     var artworkCacheBytes: Int64 { artworkAutomatedCacheBytes + artworkCustomOverrideBytes }
     /// Live runtime verification summaries for `RuntimesView`.
     var runtimeSummaries: [DetectedRuntimeSummary] = []
-    var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Install managed arm64 DepotDownloader to download Windows Steam depots directly.")
+    var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Run `brew tap steamre/tools && brew install depotdownloader` to download Windows Steam depots directly.")
     /// Live active/launching sessions keyed by `gameID`.
     var activeSessionsByGameID: [String: ActiveSessionState] = [:]
     /// Games currently preparing a launch (disables double-click reentrancy).
@@ -654,7 +654,7 @@ final class AppState {
         if let explicit = game.override?.runnerID {
             return explicit
         }
-        if let inst = game.primaryInstallation {
+        if let inst = preferredInstallation(for: game) {
             switch inst.buildVariant {
             case .macOS: return .nativeMacOS
             case .windows: return .windowsProton
@@ -703,11 +703,9 @@ final class AppState {
             return libraryGame.primaryInstallation
         }
         if let profilePref = profileStore.mergedProfile(for: libraryGame.game)?.preferredBuild,
-           profilePref != .auto {
-            let targetVariant: BuildVariant = (profilePref == .macOS) ? .macOS : .windows
-            if let match = libraryGame.installations.first(where: { $0.buildVariant == targetVariant }) {
-                return match
-            }
+           profilePref != .auto,
+           let match = libraryGame.installation(for: profilePref) {
+            return match
         }
         return libraryGame.primaryInstallation
     }
