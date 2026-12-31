@@ -267,6 +267,7 @@ public struct SavePathResolver: Sendable {
     ) async -> ResolvedSavePlan {
         var specs: [SavePathSpec] = []
         var seenPaths: Set<String> = []
+        var seenIdentities: Set<FileSystemIdentity> = []
         var seenRootIDs: Set<String> = []
         var unsupportedRegistry: [String] = []
         var usesSteamCloud = false
@@ -281,10 +282,18 @@ public struct SavePathResolver: Sendable {
         func appendUnique(_ spec: SavePathSpec) {
             let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
             let canonical = DurableFileIO.resolveDeepestExistingPath(norm)
+            let symlinkResolved = DurableFileIO.resolveSymlinkComponentsOnly(norm)
+            var dirIdentity: FileSystemIdentity?
+            var st = stat()
+            if Darwin.lstat(canonical, &st) == 0 {
+                dirIdentity = FileSystemIdentity(dev: st.st_dev, ino: st.st_ino)
+            }
             guard !norm.isEmpty,
                   !seenPaths.contains(norm),
                   !seenPaths.contains(canonical),
-                  !seenRootIDs.contains(spec.rootID) else { return }
+                  !seenPaths.contains(symlinkResolved),
+                  !seenRootIDs.contains(spec.rootID),
+                  dirIdentity.map({ !seenIdentities.contains($0) }) ?? true else { return }
             // Prevent overlapping nested `.gameScoped` roots (e.g. broad `drive_c/users` + specific Ludusavi subdir)
             // so the same physical file is NEVER snapshotted/restored/pruned twice under competing roots!
             if spec.isolation == .gameScoped {
@@ -296,7 +305,9 @@ public struct SavePathResolver: Sendable {
             }
             seenPaths.insert(norm)
             seenPaths.insert(canonical)
+            seenPaths.insert(symlinkResolved)
             seenRootIDs.insert(spec.rootID)
+            if let dirIdentity { seenIdentities.insert(dirIdentity) }
             specs.append(SavePathSpec(
                 rootID: spec.rootID,
                 path: norm,

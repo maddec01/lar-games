@@ -1066,13 +1066,25 @@ struct AchievementsAndSaveVaultTests {
         let idMacA = SaveRootIDGenerator.customRootID(expandedPath: "/Users/alice/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/alice"))
         let idMacB = SaveRootIDGenerator.customRootID(expandedPath: "/Users/bob/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/bob"))
         #expect(idMacA == idMacB)
-        // Greek sigma (`Σ` vs `ς`) on case-insensitive APFS keeps identical rootID before and after deletion!
+        // Greek sigma (`Σ` vs `ς`), `U+03AA U+0301`, and distinct APFS dirs (`U+1FB3 U+0323` vs `U+03B1 U+03B9 U+0323`)
+        // keep exact IDs before/after deletion and NEVER collide!
         let sigmaDir = root.appendingPathComponent("Σ", isDirectory: true)
         try FileManager.default.createDirectory(at: sigmaDir, withIntermediateDirectories: true)
         let idSigmaBefore = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("ς").path)
         try FileManager.default.removeItem(at: sigmaDir)
         let idSigmaAfter = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("ς").path)
         #expect(idSigmaBefore == idSigmaAfter)
+
+        let idDecompBefore = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("\u{03AA}\u{0301}").path)
+        let decompDir = root.appendingPathComponent("\u{03CA}\u{0301}", isDirectory: true)
+        try FileManager.default.createDirectory(at: decompDir, withIntermediateDirectories: true)
+        let idDecompWhileExisting = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("\u{03AA}\u{0301}").path)
+        try FileManager.default.removeItem(at: decompDir)
+        #expect(idDecompBefore == idDecompWhileExisting)
+
+        let idDistinct1 = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("\u{1FB3}\u{0323}").path)
+        let idDistinct2 = SaveRootIDGenerator.customRootID(expandedPath: root.appendingPathComponent("\u{03B1}\u{03B9}\u{0323}").path)
+        #expect(idDistinct1 != idDistinct2)
 
         // Programmatic duplicate rootID throws cleanly in createSnapshot AND restoreSnapshot instead of trapping!
         let dupPlan = ResolvedSavePlan(gameID: gameB.id, specs: [
@@ -1196,6 +1208,37 @@ struct AchievementsAndSaveVaultTests {
         try FileManager.default.removeItem(at: lockedSubdir)
         _ = await freshVault.reconcilePendingRecoveriesOnStartup()
         #expect(await freshMonitor.globalVaultRecoveryBarrier() == nil)
+
+        // 13. Concurrent reconcile pass overlapping with a failed rollback MUST NEVER release the newly acquired
+        //     `recovery-*` lock, while deleting a recovery directory between passes DOES release the orphaned lock!
+        //     Seed a pending promotion for gameB so reconcile suspends across an `await` while gameA fails rollback!
+        let dirBForPromo = root.appendingPathComponent("GameBPromoSaves", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirBForPromo, withIntermediateDirectories: true)
+        try Data("B-promo-v1".utf8).write(to: dirBForPromo.appendingPathComponent("b.sav"))
+        let planBPromo = ResolvedSavePlan(gameID: gameB.id, specs: [SavePathSpec(rootID: "b-promo", path: dirBForPromo.path, isolation: .gameScoped)])
+        guard case let .created(snapBPromo) = try await freshVault.createSnapshot(gameID: gameB.id, savePlan: planBPromo, trigger: .manual, settleMilliseconds: 0) else {
+            Issue.record("Snap B promo failed")
+            return
+        }
+        try Data("B-promo-v2".utf8).write(to: dirBForPromo.appendingPathComponent("b.sav"))
+        _ = try await freshVault.restoreSnapshot(snapBPromo, approvedSavePlan: planBPromo, faultInjection: .simulateVaultOfflineOnPromotion)
+
+        // Race a reconcile pass (promoting gameB) concurrently against gameA's `.failDuringApplyAndRollback`!
+        try Data("A-concurrent-race".utf8).write(to: dirA.appendingPathComponent("a.sav"))
+        async let concurrentReconcile = freshVault.reconcilePendingRecoveriesOnStartup()
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await freshVault.restoreSnapshot(snapA, approvedSavePlan: planA, faultInjection: .failDuringApplyAndRollback)
+        }
+        _ = await concurrentReconcile
+        // Either reconcile already rolled A back cleanly OR A's live recovery lock MUST still be held!
+        let leftoverRecDirs = (try? FileManager.default.contentsOfDirectory(at: paths.restoreRecoveryDirectory, includingPropertiesForKeys: nil)) ?? []
+        if !leftoverRecDirs.isEmpty {
+            #expect(await freshMonitor.isGameLocked(gameA.id))
+            // Removing the recovery directory manually and reconciling MUST release the orphaned lock!
+            for d in leftoverRecDirs { try? FileManager.default.removeItem(at: d) }
+            _ = await freshVault.reconcilePendingRecoveriesOnStartup()
+            #expect(!(await freshMonitor.isGameLocked(gameA.id)))
+        }
 
         // Global barrier (unreadable `RestoreRecovery` dir) MUST fail closed & block `migrateVaultRoot`, then clear on restore!
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: paths.restoreRecoveryDirectory.path)

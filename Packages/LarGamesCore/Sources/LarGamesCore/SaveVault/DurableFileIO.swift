@@ -66,32 +66,22 @@ public enum SaveRootIDGenerator: Sendable {
         expandedPath: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
-        // Resolve the deepest existing ancestor via `realpath` so:
-        // 1. Deleting a leaf save folder under a symlinked parent (`Link/Saves`) keeps the SAME rootID (restorable!).
-        // 2. Retargeting a custom symlink (`Link -> B`) produces a NEW rootID (blocking cross-folder overwrites!).
-        // 3. Normalizing the user's home prefix to `~` keeps `~/...` custom paths portable across Macs!
-        // 4. Canonical NFC Unicode + full Unicode case-folding (`folding(options: .caseInsensitive, locale: nil)`)
-        //    on case-insensitive volumes guarantees EVERY APFS-equivalent spelling (e.g. `SaveLeaf`/`saveleaf`,
-        //    `Σ`/`ς`, NFC/NFD accents) hashes identically before and after leaf deletion!
-        let resolved = DurableFileIO.resolveDeepestExistingPath(expandedPath)
-        let resolvedHome = DurableFileIO.resolveDeepestExistingPath(homeDirectory.path)
-        let existingAnchor = DurableFileIO.deepestExistingAncestor(of: resolved)
-        let foldCase = !DurableFileIO.isVolumeCaseSensitive(forPath: existingAnchor)
-
-        func normalizeComponent(_ s: String) -> String {
-            let nfc = s.precomposedStringWithCanonicalMapping
-            return foldCase ? nfc.folding(options: .caseInsensitive, locale: nil) : nfc
-        }
-
-        let normPath = normalizeComponent(resolved)
-        let normHome = normalizeComponent(resolvedHome)
+        // Resolve ONLY actual symlink (`S_IFLNK`) path components without rewriting non-symlink
+        // directory names through APFS `realpath`, so:
+        // 1. Deleting a leaf save folder (`Link/saveleaf`, `Link/ς`, `Link/U+03AA U+0301`) or unplugging
+        //    a drive ALWAYS yields the exact same `rootID` before and after deletion (zero APFS drift!).
+        // 2. Two distinct directories (e.g. `U+1FB3 U+0323` vs `U+03B1 U+03B9 U+0323`) NEVER collide.
+        // 3. Retargeting a custom symlink (`Link -> B`) resolves the symlink to `B` and yields a NEW `rootID`.
+        // 4. Normalizing the user's home prefix to `~` keeps `~/...` custom paths portable across Macs.
+        let resolved = DurableFileIO.resolveSymlinkComponentsOnly(expandedPath)
+        let resolvedHome = DurableFileIO.resolveSymlinkComponentsOnly(homeDirectory.path)
         let portableKey: String
-        if normPath == normHome {
+        if resolved == resolvedHome {
             portableKey = "~"
-        } else if normPath.hasPrefix(normHome + "/") {
-            portableKey = "~" + String(normPath.dropFirst(normHome.count))
+        } else if resolved.hasPrefix(resolvedHome + "/") {
+            portableKey = "~" + String(resolved.dropFirst(resolvedHome.count))
         } else {
-            portableKey = normPath
+            portableKey = resolved
         }
         let hash = DurableFileIO.sha256Data(Data(portableKey.utf8)).prefix(12)
         return "custom-\(hash)"
@@ -233,6 +223,43 @@ public enum DurableFileIO: Sendable {
 
     public static func sha256Data(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Resolves ONLY symbolic-link (`S_IFLNK`) path components left-to-right via `lstat` + `readlink`,
+    /// preserving the exact configured spelling of every non-symlink component (whether existing or deleted!).
+    /// Guarantees `customRootID` stays 100% invariant across leaf deletion, volume unmount, and Unicode/APFS
+    /// edge cases while still reflecting symlink retargets.
+    public static func resolveSymlinkComponentsOnly(_ rawPath: String) -> String {
+        var remaining = lexicallyNormalizePath(rawPath).split(separator: "/").map(String.init)
+        var resolvedComps: [String] = []
+        var hops = 0
+        let maxHops = 32
+
+        while !remaining.isEmpty {
+            let comp = remaining.removeFirst()
+            if comp.isEmpty || comp == "." { continue }
+            if comp == ".." {
+                if !resolvedComps.isEmpty { resolvedComps.removeLast() }
+                continue
+            }
+
+            let candidate = "/" + (resolvedComps + [comp]).joined(separator: "/")
+            var st = stat()
+            if Darwin.lstat(candidate, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFLNK,
+               hops < maxHops,
+               let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) {
+                hops += 1
+                let targetComps = target.split(separator: "/").map(String.init)
+                if target.hasPrefix("/") {
+                    resolvedComps.removeAll()
+                }
+                remaining.insert(contentsOf: targetComps, at: 0)
+            } else {
+                resolvedComps.append(comp)
+            }
+        }
+        return "/" + resolvedComps.joined(separator: "/")
     }
 
     /// Resolves symlinks on the deepest existing ancestor of `rawPath` via POSIX `realpath`,

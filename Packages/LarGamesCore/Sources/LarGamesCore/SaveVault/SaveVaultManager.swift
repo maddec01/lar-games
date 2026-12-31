@@ -326,9 +326,14 @@ public actor SaveVaultManager {
         let canonicalNewURL = URL(fileURLWithPath: canonicalNewRoot, isDirectory: true)
         var migratedCount = 0
 
-        // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks
-        // at BOTH the root directory and any child entry, AND permission/I/O errors — returning `[]` ONLY on genuine `ENOENT`!).
-        func collectAllFilesStrictly(in rootDir: URL) throws -> [(relativePath: String, url: URL)] {
+        // Helper that walks recursively WITHOUT skipping hidden files: checks `lstat` for symlinks on
+        // EVERY entry (including `.DS_Store`/`.lar-tmp-*`) and throws on symlinks or I/O errors!
+        // When `requireMaterialized == true` (source vault), also rejects evicted `.icloud` stubs;
+        // when `false` (destination pre-check), allows unrelated pre-existing `.icloud` stubs in a shared iCloud vault!
+        func collectAllFilesStrictly(
+            in rootDir: URL,
+            requireMaterialized: Bool
+        ) throws -> [(relativePath: String, url: URL)] {
             var rootSt = stat()
             if Darwin.lstat(rootDir.path, &rootSt) != 0 {
                 let code = errno
@@ -346,12 +351,7 @@ public actor SaveVaultManager {
             func walk(dir: URL, relPrefix: String) throws {
                 let names = try fm.contentsOfDirectory(atPath: dir.path)
                 for name in names {
-                    if name == ".DS_Store" || name.hasPrefix(".lar-tmp-") { continue }
                     let child = dir.appendingPathComponent(name)
-                    if name.hasPrefix(".") && name.hasSuffix(".icloud") {
-                        throw DurableIOError.iCloudNotDownloaded(path: child.path)
-                    }
-                    let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
                     var st = stat()
                     guard Darwin.lstat(child.path, &st) == 0 else {
                         throw DurableIOError.openFailed(path: child.path, errno: errno)
@@ -359,10 +359,21 @@ public actor SaveVaultManager {
                     let ftype = st.st_mode & S_IFMT
                     if ftype == S_IFLNK {
                         throw DurableIOError.symlinkRejected(path: child.path)
-                    } else if ftype == S_IFDIR {
+                    }
+                    if name == ".DS_Store" || name.hasPrefix(".lar-tmp-") { continue }
+                    if name.hasPrefix(".") && name.hasSuffix(".icloud") {
+                        if requireMaterialized {
+                            throw DurableIOError.iCloudNotDownloaded(path: child.path)
+                        }
+                        continue
+                    }
+                    let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+                    if ftype == S_IFDIR {
                         try walk(dir: child, relPrefix: rel)
                     } else if ftype == S_IFREG {
-                        try DurableFileIO.assertLocalAndMaterialized(at: child)
+                        if requireMaterialized {
+                            try DurableFileIO.assertLocalAndMaterialized(at: child)
+                        }
                         found.append((rel, child))
                     }
                 }
@@ -371,14 +382,14 @@ public actor SaveVaultManager {
             return found
         }
 
-        // Pre-validate the ENTIRE existing destination `blobs/` and `manifests/` trees so a symlinked
-        // blob shard (e.g. `blobs/ff -> /outside`) is rejected even if no currently migrated blob uses that shard!
-        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("blobs", isDirectory: true))
-        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("manifests", isDirectory: true))
+        // Pre-validate the ENTIRE existing destination `blobs/` and `manifests/` trees for symlinks & I/O errors
+        // (rejecting even unused symlinked shards like `blobs/ff -> /outside`, while tolerating unrelated `.icloud` stubs)!
+        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("blobs", isDirectory: true), requireMaterialized: false)
+        _ = try collectAllFilesStrictly(in: canonicalNewURL.appendingPathComponent("manifests", isDirectory: true), requireMaterialized: false)
 
         // 1. Copy and SHA-256 verify ALL blobs from oldRoot (verifying zero symlinks inside destination!)
         let oldBlobs = oldRoot.appendingPathComponent("blobs", isDirectory: true)
-        for (_, item) in try collectAllFilesStrictly(in: oldBlobs) {
+        for (_, item) in try collectAllFilesStrictly(in: oldBlobs, requireMaterialized: true) {
             let sha = item.lastPathComponent
             let data = try Data(contentsOf: item)
             let actual = DurableFileIO.sha256Data(data)
@@ -396,7 +407,7 @@ public actor SaveVaultManager {
 
         // 2. Copy ALL manifests durably (verifying zero symlinks inside destination!)
         let oldManifests = oldRoot.appendingPathComponent("manifests", isDirectory: true)
-        for (rel, item) in try collectAllFilesStrictly(in: oldManifests) {
+        for (rel, item) in try collectAllFilesStrictly(in: oldManifests, requireMaterialized: true) {
             let dest = try DurableFileIO.validatedFileURL(
                 relativePath: "manifests/\(rel)",
                 insideCanonicalRoot: canonicalNewRoot
@@ -629,7 +640,7 @@ public actor SaveVaultManager {
         let manifestData = try Self.encodeManifest(manifest)
         let manifestJSON = String(decoding: manifestData, as: UTF8.self)
 
-        let manifestURL = vaultManifestURL(gameID: gameID, snapshotID: snapshotID, inRoot: vaultRootURL)
+        let manifestURL = try validatedVaultManifestURL(gameID: gameID, snapshotID: snapshotID, inRoot: vaultRootURL)
         try DurableFileIO.atomicWriteDurable(manifestData, to: manifestURL, mode: 0o644)
 
         let totalBytes = sortedFiles.reduce(Int64(0)) { $0 + $1.byteSize }
@@ -1642,10 +1653,11 @@ public actor SaveVaultManager {
                 undidRestoreID: undoSet.sourceRestoreID
             )
             let undoManifestData = try Self.encodeManifest(undoManifest)
-            if vaultOnline {
+            if vaultOnline,
+               let undoManifestURL = try? validatedVaultManifestURL(gameID: gameID, snapshotID: undoSnapID, inRoot: vaultRootURL) {
                 try? DurableFileIO.atomicWriteDurable(
                     undoManifestData,
-                    to: vaultManifestURL(gameID: gameID, snapshotID: undoSnapID, inRoot: vaultRootURL),
+                    to: undoManifestURL,
                     mode: 0o644
                 )
             }
@@ -1812,22 +1824,48 @@ public actor SaveVaultManager {
     }
 
     private func performSingleReconcilePass() async -> StartupRecoveryReport {
+        // Snapshot held pending-recovery lock owners BEFORE reading `RestoreRecovery/` (with ZERO `await`
+        // between this snapshot and the directory scan!). Because `restoreSnapshot`/`undoLastRestore` always
+        // create `RestoreRecovery/<id>` synchronously BEFORE upgrading to `recovery-<id>`, a lock acquired
+        // concurrently during an `await` inside this pass will NEVER appear in `heldPendingOwnersBeforeScan`
+        // and can NEVER be falsely released as orphaned!
+        let heldPendingOwnersBeforeScan = await sessionMonitor.pendingRecoveryLockOwners()
+
         let fm = FileManager.default
         let baseDir = paths.restoreRecoveryDirectory
+
+        func isRecoveryDirectoryConfirmedAbsent(forOwner ownerID: String) -> Bool {
+            let dirName: String
+            if ownerID.hasPrefix("recovery-") {
+                dirName = String(ownerID.dropFirst("recovery-".count))
+            } else if ownerID.hasPrefix("corrupt-recovery-") {
+                dirName = String(ownerID.dropFirst("corrupt-recovery-".count))
+            } else {
+                return false
+            }
+            guard !dirName.isEmpty, !dirName.contains("/") else { return false }
+            var st = stat()
+            return Darwin.lstat(baseDir.appendingPathComponent(dirName).path, &st) != 0 && errno == ENOENT
+        }
+
         var baseStat = stat()
         if Darwin.lstat(baseDir.path, &baseStat) != 0 {
             let code = errno
             if code == ENOENT {
-                for staleOwner in activeCorruptLockOwners {
-                    await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
-                }
-                activeCorruptLockOwners.removeAll()
-                for orphanedOwner in await sessionMonitor.pendingRecoveryLockOwners()
-                    where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
-                    await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
-                }
                 lastCorruptedJournalCount = 0
                 await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
+                for staleOwner in activeCorruptLockOwners {
+                    if isRecoveryDirectoryConfirmedAbsent(forOwner: staleOwner) {
+                        await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
+                    }
+                }
+                activeCorruptLockOwners.removeAll()
+                for orphanedOwner in heldPendingOwnersBeforeScan
+                    where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
+                    if isRecoveryDirectoryConfirmedAbsent(forOwner: orphanedOwner) {
+                        await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
+                    }
+                }
                 return StartupRecoveryReport(
                     discardedPreparingCount: 0,
                     rolledBackApplyingCount: 0,
@@ -2049,26 +2087,30 @@ public actor SaveVaultManager {
             }
         }
 
-        // Release any stale `corrupt-recovery-*` OR orphaned `recovery-*` locks whose recovery
-        // directories have been resolved or removed between passes!
-        let staleCorruptOwners = activeCorruptLockOwners.subtracting(seenCorruptLockOwners)
-        for staleOwner in staleCorruptOwners {
-            await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
-        }
-        activeCorruptLockOwners = seenCorruptLockOwners
-
-        let allHeldPendingOwners = await sessionMonitor.pendingRecoveryLockOwners()
-        let livePendingOwners = seenCorruptLockOwners.union(seenActiveRecoveryOwners)
-        for orphanedOwner in allHeldPendingOwners.subtracting(livePendingOwners)
-            where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
-            await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
-        }
-
+        // Set/update global barrier BEFORE releasing any stale locks (zero window with neither barrier nor lock!).
         lastCorruptedJournalCount = corruptedJournal
         if let reason = barrierReason {
             await sessionMonitor.setGlobalVaultRecoveryBarrier(reason)
         } else {
             await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
+        }
+
+        // Release ONLY stale `corrupt-recovery-*` or orphaned `recovery-*` locks from BEFORE the scan
+        // whose recovery directory is CONFIRMED ABSENT (`ENOENT`) on disk right now!
+        let staleCorruptOwners = activeCorruptLockOwners.subtracting(seenCorruptLockOwners)
+        for staleOwner in staleCorruptOwners {
+            if isRecoveryDirectoryConfirmedAbsent(forOwner: staleOwner) {
+                await sessionMonitor.releaseExternalLock(ownerID: staleOwner)
+            }
+        }
+        activeCorruptLockOwners = seenCorruptLockOwners
+
+        let livePendingOwners = seenCorruptLockOwners.union(seenActiveRecoveryOwners)
+        for orphanedOwner in heldPendingOwnersBeforeScan.subtracting(livePendingOwners)
+            where orphanedOwner.hasPrefix("recovery-") || orphanedOwner.hasPrefix("corrupt-recovery-") {
+            if isRecoveryDirectoryConfirmedAbsent(forOwner: orphanedOwner) {
+                await sessionMonitor.releaseExternalLock(ownerID: orphanedOwner)
+            }
         }
 
         return StartupRecoveryReport(
@@ -2144,7 +2186,7 @@ public actor SaveVaultManager {
                 _ = try loadAndVerifyBlob(sha256: sha, fromRoot: vaultRootURL)
             }
 
-            let vaultManifest = vaultManifestURL(
+            let vaultManifest = try validatedVaultManifestURL(
                 gameID: journal.gameID,
                 snapshotID: journal.preRestoreSnapshotID,
                 inRoot: vaultRootURL
@@ -2362,11 +2404,12 @@ public actor SaveVaultManager {
             .appendingPathComponent(sha256, isDirectory: false)
     }
 
-    private func vaultManifestURL(gameID: String, snapshotID: String, inRoot root: URL) -> URL {
-        root
-            .appendingPathComponent("manifests", isDirectory: true)
-            .appendingPathComponent(gameID, isDirectory: true)
-            .appendingPathComponent("\(snapshotID).json", isDirectory: false)
+    private func validatedVaultManifestURL(gameID: String, snapshotID: String, inRoot root: URL) throws -> URL {
+        let canonicalRoot = URL(fileURLWithPath: root.path).resolvingSymlinksInPath().standardizedFileURL.path
+        return try DurableFileIO.validatedFileURL(
+            relativePath: "manifests/\(gameID)/\(snapshotID).json",
+            insideCanonicalRoot: canonicalRoot
+        )
     }
 
     /// Stores a blob durably with symlink confinement and self-healing deduplication:

@@ -617,6 +617,9 @@ public actor ProcessSessionMonitor {
         do {
             switch plan.action {
             case let .spawnProcess(executableURL, arguments, workingDirectory, environment):
+                if arguments.contains(where: { $0.utf8.contains(0) }) {
+                    throw RunnerError.configPreparationFailed("Launch arguments contain an invalid NUL byte.")
+                }
                 let proc = Process()
                 proc.executableURL = executableURL
                 proc.arguments = arguments
