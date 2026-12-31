@@ -748,6 +748,9 @@ final class AppState {
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
             credentialsRevision += 1
+            if cleaned.contains(where: { $0.account == KeychainAccount.steamWebAPIKey }) {
+                Task { await refreshAchievementsFromDB() }
+            }
             return nil
         } catch {
             // Roll back any already-written items in this batch to preserve all-or-nothing semantics.
@@ -777,6 +780,9 @@ final class AppState {
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
             credentialsRevision += 1
+            if accounts.contains(KeychainAccount.steamWebAPIKey) {
+                Task { await refreshAchievementsFromDB() }
+            }
             return nil
         } catch {
             return error.localizedDescription
@@ -1485,7 +1491,8 @@ final class AppState {
             )
             switch outcome {
             case let .created(record):
-                saveVaultStatusMessage = "Captured \(record.fileCount) file(s) (\(Self.formatByteCount(record.totalBytes))) for \(libraryGame.game.title)."
+                let fWord = record.fileCount == 1 ? "file" : "files"
+                saveVaultStatusMessage = "Captured \(record.fileCount) \(fWord) (\(Self.formatByteCount(record.totalBytes))) for \(libraryGame.game.title)."
             case .unchanged:
                 saveVaultStatusMessage = "Saves for \(libraryGame.game.title) are unchanged since the latest snapshot."
             }
@@ -1503,10 +1510,15 @@ final class AppState {
         let plan = await resolveSavePlan(for: libraryGame)
         do {
             let outcome = try await saveVaultManager.restoreSnapshot(snapshot, approvedSavePlan: plan)
-            let promoNote = outcome.promotedToVault
-                ? "Pre-Restore safety snapshot saved to vault."
-                : "Vault offline — local Pre-Restore Undo is ready and will promote automatically."
-            saveVaultStatusMessage = "Restored \(outcome.restoredFileCount) file(s) for \(libraryGame.game.title). \(promoNote)"
+            if snapshot.trigger == .preRestore && outcome.restoredFileCount == 0 && outcome.prunedFileCount == 0 {
+                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) because all live saves were modified since the restore. Undo remains available."
+            } else {
+                let fWord = outcome.restoredFileCount == 1 ? "file" : "files"
+                let promoNote = outcome.promotedToVault
+                    ? "Pre-Restore safety snapshot saved to vault."
+                    : "Vault offline — local Pre-Restore Undo is ready and will promote automatically."
+                saveVaultStatusMessage = "Restored \(outcome.restoredFileCount) \(fWord) for \(libraryGame.game.title). \(promoNote)"
+            }
             await loadSaveSnapshots(for: libraryGame.id)
             await refreshSaveVaultSummary()
         } catch {
@@ -1526,10 +1538,18 @@ final class AppState {
                 gameTitle: libraryGame.game.title,
                 approvedSavePlan: plan
             )
-            let conflictNote = outcome.preservedConflictPaths.isEmpty
-                ? ""
-                : " Preserved \(outcome.preservedConflictPaths.count) file(s) modified since restore."
-            saveVaultStatusMessage = "Undid last restore for \(libraryGame.game.title) (restored \(outcome.restoredFileCount), removed \(outcome.deletedCreatedFileCount)).\(conflictNote)"
+            if outcome.undoSnapshotID == nil && outcome.restoredFileCount == 0 && outcome.deletedCreatedFileCount == 0 {
+                let cCount = outcome.preservedConflictPaths.count
+                let fWord = cCount == 1 ? "file" : "files"
+                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (preserved \(cCount) modified \(fWord)). Undo remains available."
+            } else {
+                let cCount = outcome.preservedConflictPaths.count
+                let fWord = cCount == 1 ? "file" : "files"
+                let conflictNote = cCount == 0
+                    ? ""
+                    : " Preserved \(cCount) \(fWord) modified since restore."
+                saveVaultStatusMessage = "Undid last restore for \(libraryGame.game.title) (restored \(outcome.restoredFileCount), removed \(outcome.deletedCreatedFileCount)).\(conflictNote)"
+            }
             await loadSaveSnapshots(for: libraryGame.id)
             await refreshSaveVaultSummary()
         } catch {
@@ -1547,8 +1567,9 @@ final class AppState {
             customSaveVaultPath = path
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
+            let iWord = migrated == 1 ? "item" : "items"
             saveVaultStatusMessage = migrated > 0
-                ? "Migrated \(migrated) Save Vault item(s) to \(path)."
+                ? "Migrated \(migrated) Save Vault \(iWord) to \(path)."
                 : "Save Vault location updated to \(path)."
         } catch {
             saveVaultStatusMessage = error.localizedDescription
@@ -1570,8 +1591,9 @@ final class AppState {
             customSaveVaultPath = nil
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
+            let iWord = migrated == 1 ? "item" : "items"
             saveVaultStatusMessage = migrated > 0
-                ? "Migrated \(migrated) Save Vault item(s) back to local Application Support."
+                ? "Migrated \(migrated) Save Vault \(iWord) back to local Application Support."
                 : "Save Vault reset to local Application Support."
         } catch {
             saveVaultStatusMessage = error.localizedDescription

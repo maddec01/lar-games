@@ -290,6 +290,16 @@ struct SaveVaultView: View {
                     Text("\(cCount) unreadable restore recovery \(jWord) preserved in Application Support/Lar Games/RestoreRecovery. Launches and vault mutations are paused to protect saves.")
                         .font(.caption.weight(.medium))
                     Spacer()
+                    Button("Reveal in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([appState.paths.restoreRecoveryDirectory])
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Re-Check") {
+                        Task { await appState.retryPendingVaultPromotions() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
@@ -448,11 +458,33 @@ struct SaveVaultView: View {
 
                     // Notices (Locked / Registry Unsupported / Unscoped Shared Dir / Steam Cloud)
                     if appState.pendingRecoveryLockedGameIDs.contains(game.id) {
-                        noticeCard(
-                            icon: "externaldrive.badge.exclamationmark",
-                            tint: warningTint,
-                            title: "Pending Save Recovery",
-                            body: "An interrupted restore left a preserved local backup for this title. Launches and restores are paused automatically until recovery completes (reconnect the original save volume, or click Retry Promotion / relaunch Lar Games)."
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "externaldrive.badge.exclamationmark")
+                                .foregroundStyle(warningTint)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Pending Save Recovery")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("An interrupted restore left a preserved local backup for this title. Launches and restores are paused automatically until recovery completes (reconnect the original save volume, or click Re-Check Recovery).")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Re-Check Recovery") {
+                                Task { await appState.retryPendingVaultPromotions() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(12)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(warningTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(warningTint.opacity(0.24), lineWidth: 1)
                         )
                     } else if appState.activeSessionsByGameID[game.id] != nil || appState.sharedLockedGameIDs.contains(game.id) {
                         noticeCard(
