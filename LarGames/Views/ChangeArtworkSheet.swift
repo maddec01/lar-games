@@ -536,6 +536,7 @@ struct ChangeArtworkSheet: View {
                 url = nil
             }
             Task { @MainActor in
+                guard !isBusyMutating else { return }
                 guard let url, url.isFileURL else {
                     errorBanner = loadError?.localizedDescription ?? "Could not read the dropped file."
                     return
@@ -584,10 +585,6 @@ private struct CandidateThumbnailCard: View {
         case .logo: return 94
         case .icon: return 118
         }
-    }
-
-    private var isBusyMutating: Bool {
-        isApplying || appState.isScrapingArtwork
     }
 
     var body: some View {

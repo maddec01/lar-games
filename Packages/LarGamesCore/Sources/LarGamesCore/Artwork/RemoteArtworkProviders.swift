@@ -204,6 +204,11 @@ public struct LibretroThumbnailsProvider: ArtworkProvider, Sendable {
                         // Stop after first verified region hit per category to stay lightweight.
                         break
                     }
+                } catch let httpErr as ArtworkHTTPError {
+                    if case .httpStatus(429, _) = httpErr {
+                        throw httpErr
+                    }
+                    if firstTransportError == nil { firstTransportError = httpErr }
                 } catch {
                     if firstTransportError == nil { firstTransportError = error }
                 }
@@ -521,11 +526,13 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
         }.joined(separator: "&")
     }
 
-    /// Re-attaches ScreenScraper Keychain credentials strictly for verified `api.screenscraper.fr`
-    /// download URLs during cache re-hydration (never sending credentials to any third-party host).
+    /// Re-attaches ScreenScraper Keychain credentials strictly for verified HTTPS `screenscraper.fr`
+    /// subdomains (e.g., `api.screenscraper.fr`, `neoclone.screenscraper.fr`) during cache re-hydration,
+    /// rejecting any third-party or lookalike host (such as `screenscraper.fr.evil.com`).
     public static func authenticatedDownloadURL(for sanitizedURL: URL, secrets: any SecretStore) -> URL? {
         guard sanitizedURL.scheme?.lowercased() == "https",
-              sanitizedURL.host?.lowercased() == "api.screenscraper.fr",
+              let host = sanitizedURL.host?.lowercased(),
+              host == "screenscraper.fr" || host.hasSuffix(".screenscraper.fr"),
               let devID = try? secrets.secret(forAccount: KeychainAccount.screenScraperDevID),
               let devPassword = try? secrets.secret(forAccount: KeychainAccount.screenScraperDevPassword),
               let username = try? secrets.secret(forAccount: KeychainAccount.screenScraperUsername),

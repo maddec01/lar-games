@@ -442,7 +442,7 @@ public actor ArtworkManager {
     }
 
     public func cacheDiskUsage() async -> ArtworkCacheDiskUsage {
-        let activeCustom = (try? await repository.fetchReferencedCustomArtworkCachePaths()) ?? []
+        let activeCustom = try? await repository.fetchReferencedCustomArtworkCachePaths()
         return await cache.diskUsageSummary(activeCustomPaths: activeCustom)
     }
 

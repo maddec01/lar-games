@@ -569,7 +569,7 @@ struct ArtworkSystemTests {
         let remotePNG = makeTestPNG(width: 400, height: 600, opaque: true)
         let mockHTTP = MockArtworkHTTPClient { req in
             let url = req.url!.absoluteString
-            if url.contains("api.screenscraper.fr/api2/mediaJeu.php") {
+            if url.contains("neoclone.screenscraper.fr/api2/mediaJeu.php") {
                 guard url.contains("devid=dev1"), url.contains("sspassword=ss%2Bpass") else {
                     return ArtworkHTTPResponse(statusCode: 403)
                 }
@@ -625,12 +625,22 @@ struct ArtworkSystemTests {
             #expect(FileManager.default.fileExists(atPath: cacheDir.appendingPathComponent(relPath).path))
         }
 
-        // 2. ScreenScraper clear + hydrate round-trip re-attaches credentials from Keychain while keeping SQLite clean!
+        // 2. ScreenScraper clear + hydrate round-trip supports real `neoclone.screenscraper.fr` subdomain
+        // while rejecting lookalike hosts (`screenscraper.fr.evil.com`) and keeping SQLite clean!
+        #expect(ScreenScraperArtworkProvider.authenticatedDownloadURL(
+            for: URL(string: "https://screenscraper.fr.evil.com/api2/mediaJeu.php?media=box-2D")!,
+            secrets: secrets
+        ) == nil)
+        #expect(ScreenScraperArtworkProvider.authenticatedDownloadURL(
+            for: URL(string: "http://neoclone.screenscraper.fr/api2/mediaJeu.php?media=box-2D")!,
+            secrets: secrets
+        ) == nil)
+
         let ssGame = games[5]
         let ssCand = ArtworkCandidate(
             providerID: .screenScraper,
             slot: .cover,
-            source: .remoteURL(URL(string: "https://api.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=dev%2Bpw&ssid=ssuser&sspassword=ss%2Bpass&media=box-2D")!),
+            source: .remoteURL(URL(string: "https://neoclone.screenscraper.fr/api2/mediaJeu.php?devid=dev1&devpassword=dev%2Bpw&ssid=ssuser&sspassword=ss%2Bpass&media=box-2D")!),
             label: "box-2D (US)"
         )
         let appliedSS = try await manager.applyCandidate(ssCand, for: ssGame, isUserOverride: false)
@@ -642,6 +652,25 @@ struct ArtworkSystemTests {
         let hydratedSS = try #require(try await repo.fetchLibraryGames().first(where: { $0.id == ssGame.id })?.artwork[.cover])
         #expect(hydratedSS.localCachePath != nil)
         #expect(hydratedSS.sourceURL?.contains("sspassword") == false)
+
+        // 2b. Libretro stops immediately on first HTTP 429 (1 request, not 7-14!)
+        let rateLimitHTTP = MockArtworkHTTPClient { _ in ArtworkHTTPResponse(statusCode: 429) }
+        let snesGame = LibraryGame(
+            game: GameRecord(canonicalKey: "rom:snes:rl", title: "Super Metroid", source: .rom, platformSystem: .snes),
+            installations: [GameInstallation(gameID: "g", buildVariant: .rom, installOwner: .user, installPath: "/ROMs/snes/Super Metroid.sfc")]
+        )
+        do {
+            _ = try await LibretroThumbnailsProvider().candidates(
+                for: snesGame, slot: .hero, secrets: secrets, httpClient: rateLimitHTTP
+            )
+            Issue.record("Expected HTTP 429 error from LibretroThumbnailsProvider")
+        } catch let err as ArtworkHTTPError {
+            if case .httpStatus(429, _) = err {
+                #expect(rateLimitHTTP.requests().count == 1)
+            } else {
+                Issue.record("Unexpected ArtworkHTTPError: \(err)")
+            }
+        }
 
         // 3. Large local cover (1200x1800 -> downsampled 600x900) stays cached across subsequent rescans!
         let largeCover = dir.appendingPathComponent("large-cover.png")

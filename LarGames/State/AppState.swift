@@ -493,9 +493,13 @@ final class AppState {
         var previousValues: [(account: String, value: String?)] = []
         var writtenAccounts: [String] = []
         do {
+            // Read all prior values BEFORE writing anything so a Keychain read error aborts cleanly
+            // instead of treating an unreadable item as absent during rollback.
             for item in cleaned {
-                let prior = try? secretStore.secret(forAccount: item.account)
+                let prior = try secretStore.secret(forAccount: item.account)
                 previousValues.append((item.account, prior))
+            }
+            for item in cleaned {
                 try secretStore.setSecret(item.value, forAccount: item.account)
                 writtenAccounts.append(item.account)
             }
