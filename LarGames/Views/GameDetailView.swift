@@ -10,7 +10,6 @@ struct GameDetailView: View {
     @Bindable var appState: AppState
     let libraryGame: LibraryGame
     var confirmTrigger: Int = 0
-    var showsInlineBackButton: Bool = false
     let onBack: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -75,7 +74,7 @@ struct GameDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .ignoresSafeArea(.container, edges: colorScheme == .dark ? .top : [])
+        .ignoresSafeArea(.container, edges: .top)
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
                 libraryGame: libraryGame,
@@ -236,33 +235,15 @@ struct GameDetailView: View {
             .overlay {
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.26), location: 0.0),
-                        .init(color: .clear, location: 0.25),
-                        .init(color: pageBackground.opacity(0.42), location: 0.68),
+                        .init(color: .black.opacity(0.24), location: 0.0),
+                        .init(color: .clear, location: 0.22),
+                        .init(color: pageBackground.opacity(0.32), location: 0.55),
+                        .init(color: pageBackground.opacity(0.78), location: 0.82),
                         .init(color: pageBackground, location: 1.0),
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-            }
-            .overlay(alignment: .topLeading) {
-                if showsInlineBackButton {
-                    Button(action: onBack) {
-                        Label("Library", systemImage: "chevron.left")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(.black.opacity(0.40))
-                                    .overlay(Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.75))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 28)
-                    .padding(.top, 46)
-                }
             }
             .overlay(alignment: .bottomLeading) {
                 VStack(alignment: .leading, spacing: 11) {
@@ -366,16 +347,6 @@ struct GameDetailView: View {
                 .shadow(color: palette.glow.opacity(0.22), radius: 14, y: 6)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    if showsInlineBackButton {
-                        Button(action: onBack) {
-                            Label("Library", systemImage: "chevron.left")
-                                .font(.callout.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .padding(.bottom, 2)
-                    }
-
                     HStack(spacing: 6) {
                         PlatformGlyphView(system: libraryGame.game.platformSystem, size: 13)
                             .foregroundStyle(.secondary)
@@ -408,7 +379,7 @@ struct GameDetailView: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 32)
-            .padding(.top, 24)
+            .padding(.top, 72)
             .padding(.bottom, 22)
         }
         .overlay(alignment: .bottom) {

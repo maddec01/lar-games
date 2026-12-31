@@ -34,6 +34,15 @@ final class LocalImageCache: @unchecked Sendable {
         return nil
     }
 
+    /// Builds a fast cache key that includes file modification date & byte size so replacing an artwork
+    /// image at the same path invalidates cached thumbnails and aspect ratios immediately.
+    private static func fileVersionStamp(atPath path: String) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return "0" }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return "\(Int64(mtime * 1000)):\(size)"
+    }
+
     /// Returns a cached aspect ratio purely from memory (zero disk I/O, safe in SwiftUI `body`).
     func cachedAspectRatio(atPath path: String) -> Double? {
         guard let cached = aspectCache.object(forKey: path as NSString) else { return nil }
@@ -42,35 +51,40 @@ final class LocalImageCache: @unchecked Sendable {
     }
 
     /// Reads image pixel aspect ratio off the main thread via `ImageHeaderProbe` and caches it in memory.
-    func probeAspectRatioAsync(atPath path: String) async -> Double? {
-        if let cached = cachedAspectRatio(atPath: path) {
-            return cached
+    func probeAspectRatioAsync(atPath path: String, versionToken: String = "") async -> Double? {
+        let key = (versionToken.isEmpty ? path : "\(path)#\(versionToken)") as NSString
+        if let cached = aspectCache.object(forKey: key) {
+            let value = cached.doubleValue
+            return value > 0 ? value : nil
         }
-        let key = path as NSString
         return await Task.detached(priority: .utility) { [aspectCache] () -> Double? in
             if Task.isCancelled { return nil }
             let url = URL(fileURLWithPath: path)
             if url.pathExtension.lowercased() == "app" {
                 aspectCache.setObject(NSNumber(value: 1.0), forKey: key)
+                aspectCache.setObject(NSNumber(value: 1.0), forKey: path as NSString)
                 return 1.0
             }
             guard let dims = ImageHeaderProbe.pixelDimensions(atPath: path), dims.width > 0, dims.height > 0 else {
                 aspectCache.setObject(NSNumber(value: 0.0), forKey: key)
+                aspectCache.setObject(NSNumber(value: 0.0), forKey: path as NSString)
                 return nil
             }
             let ratio = Double(dims.width) / Double(dims.height)
             aspectCache.setObject(NSNumber(value: ratio), forKey: key)
+            aspectCache.setObject(NSNumber(value: ratio), forKey: path as NSString)
             return ratio
         }.value
     }
 
-    func loadThumbnail(atPath path: String, maxPixelSize: Int = 600) async -> NSImage? {
-        let key = "\(path)#\(maxPixelSize)" as NSString
-        if let cached = cache.object(forKey: key) {
-            return cached
-        }
+    func loadThumbnail(atPath path: String, maxPixelSize: Int = 600, versionToken: String = "") async -> NSImage? {
         return await Task.detached(priority: .utility) { [cache] () -> NSImage? in
             if Task.isCancelled { return nil }
+            let stamp = versionToken.isEmpty ? Self.fileVersionStamp(atPath: path) : versionToken
+            let key = "\(path)#\(maxPixelSize)#\(stamp)" as NSString
+            if let cached = cache.object(forKey: key) {
+                return cached
+            }
             let url = URL(fileURLWithPath: path)
             if url.pathExtension.lowercased() == "app" {
                 let icon = NSWorkspace.shared.icon(forFile: path)
@@ -208,13 +222,13 @@ struct GameCoverArtworkView: View {
     }
 
     /// Uses a fitted blurred backdrop whenever the image's natural shape diverges materially from
-    /// the card slot (for example 1:1 square GB/GBC covers, 1.38 SNES boxes, or 460x215 Steam headers
-    /// placed inside Uniform 2:3 Posters) so cover art and typography are never clipped.
+    /// the card slot (including tall 0.59 PSP covers, 1:1 square GB/GBC covers, 1.38 SNES boxes,
+    /// and 460x215 Steam headers inside Uniform 2:3 Posters) so cover art and typography are never clipped.
     private func needsFittedBackdrop(_ image: NSImage) -> Bool {
         guard image.size.height > 0, height > 0 else { return false }
         let imageAspect = Double(image.size.width / image.size.height)
         let cardAspect = Double(width / height)
-        return (imageAspect / cardAspect) > 1.20 || (cardAspect / imageAspect) > 1.16
+        return (imageAspect / cardAspect) > 1.12 || (cardAspect / imageAspect) > 1.07
     }
 
     var body: some View {
@@ -235,8 +249,8 @@ struct GameCoverArtworkView: View {
                                     .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
                             }
                     } else if needsFittedBackdrop(loadedImage) {
-                        // Scale oversized BEFORE strong opaque blur over a dark base so the backdrop reads as
-                        // pure dominant-color atmosphere with zero grey edge bleed and zero distracting ghost text.
+                        // Oversized saturated blur over a dark base yields a vibrant dominant-color glow
+                        // with zero grey edge bleed and zero readable ghost text.
                         ZStack {
                             Color.black
                             Image(nsImage: loadedImage)
@@ -244,8 +258,9 @@ struct GameCoverArtworkView: View {
                                 .interpolation(.medium)
                                 .aspectRatio(contentMode: .fill)
                                 .scaleEffect(1.65)
-                                .blur(radius: 42, opaque: true)
-                            Color.black.opacity(0.46)
+                                .saturation(1.28)
+                                .blur(radius: 40, opaque: true)
+                            Color.black.opacity(0.24)
                         }
                     } else {
                         Image(nsImage: loadedImage)
@@ -274,9 +289,9 @@ struct GameCoverArtworkView: View {
                         .padding(7)
                 }
             }
-            // Ultra-clean update indicator only when an update is pending — never noisy platform pills!
+            // Ultra-clean update indicator only when an update is pending — stays visible even on hover.
             .overlay(alignment: .topLeading) {
-                if libraryGame.hasUpdateAvailable && !isHovered {
+                if libraryGame.hasUpdateAvailable {
                     HStack(spacing: 4) {
                         Circle()
                             .fill(Color.orange)

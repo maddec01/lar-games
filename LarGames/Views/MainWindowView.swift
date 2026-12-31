@@ -32,44 +32,47 @@ private struct MainWindowRegistrar: NSViewRepresentable {
         for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
             window.standardWindowButton(buttonType)?.isHidden = isCouchModeActive
         }
+        window.toolbar?.isVisible = !isCouchModeActive
         window.titleVisibility = isCouchModeActive ? .hidden : .visible
         window.titlebarAppearsTransparent = isCouchModeActive
     }
 }
 
-private struct ConditionalSearchableModifier: ViewModifier {
-    let isEnabled: Bool
-    @Binding var text: String
+enum CouchDetailAction: Int, CaseIterable {
+    case primary = 0
+    case favorite = 1
+    case back = 2
+}
 
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.searchable(text: $text, placement: .toolbar, prompt: "Search games")
-        } else {
-            content
-        }
-    }
+private enum WindowFocusTarget: Hashable {
+    case library
+    case detail
+    case couch
 }
 
 struct MainWindowView: View {
     @Bindable var appState: AppState
     @Bindable var gamepad: GamepadNavigator
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var visibilityBeforeCouch: NavigationSplitViewVisibility?
     @State private var detailGameID: String?
     @State private var couchDetailGameID: String?
+    @State private var couchDetailAction: CouchDetailAction = .primary
     @State private var packedRows: [ShelfRow] = []
     @State private var detailConfirmTrigger: Int = 0
+    @FocusState private var activeFocus: WindowFocusTarget?
 
     init(
         appState: AppState,
         gamepad: GamepadNavigator,
-        initialDetailGameID: String? = nil
+        initialDetailGameID: String? = nil,
+        initialCouchDetailGameID: String? = nil
     ) {
         self.appState = appState
         self.gamepad = gamepad
         _detailGameID = State(initialValue: initialDetailGameID)
+        _couchDetailGameID = State(initialValue: initialCouchDetailGameID)
     }
 
     private var activeNavigationTitle: String {
@@ -92,11 +95,72 @@ struct MainWindowView: View {
     }
 
     var body: some View {
-        Group {
+        // Keep `NavigationSplitView` mounted with a stable identity (never swapping `.searchable` or
+        // replacing the split view tree!) so macOS keyboard focus is never orphaned when opening a game
+        // or entering/exiting Couch Mode from the sidebar.
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar
+        } detail: {
+            VStack(spacing: 0) {
+                if let errorMessage = appState.errorMessage {
+                    errorBanner(errorMessage)
+                }
+                detailContent
+            }
+            .navigationTitle(activeNavigationTitle)
+            .navigationSubtitle(activeNavigationSubtitle)
+            .toolbarBackgroundVisibility(
+                (appState.isCouchModeActive || detailGameID != nil) ? .hidden : .automatic,
+                for: .windowToolbar
+            )
+        }
+        .navigationSplitViewStyle(.balanced)
+        .searchable(text: $appState.searchText, placement: .toolbar, prompt: "Search games")
+        .toolbar {
+            if !appState.isCouchModeActive && detailGameID != nil {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        detailGameID = nil
+                    } label: {
+                        Label("Back", systemImage: "chevron.left")
+                    }
+                    .help("Back to \(appState.selectedSection.title)")
+                }
+            }
+
+            if !appState.isCouchModeActive {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if !gamepad.connectedControllerNames.isEmpty {
+                        Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if detailGameID == nil {
+                        viewOptionsMenu
+                    }
+
+                    Button {
+                        couchDetailGameID = nil
+                        couchDetailAction = .primary
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            appState.isCouchModeActive = true
+                        }
+                    } label: {
+                        Label("Couch Mode", systemImage: "tv")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("Enter Couch Mode (⇧⌘F)")
+                }
+            }
+        }
+        .toolbar(appState.isCouchModeActive ? .hidden : .visible, for: .windowToolbar)
+        .overlay {
             if appState.isCouchModeActive {
                 CouchModeOverlayView(
                     appState: appState,
                     couchDetailGameID: $couchDetailGameID,
+                    focusedDetailAction: $couchDetailAction,
                     confirmTrigger: detailConfirmTrigger,
                     onExit: {
                         couchDetailGameID = nil
@@ -105,83 +169,46 @@ struct MainWindowView: View {
                         }
                     }
                 )
-                .toolbar(removing: .title)
-                .toolbar(.hidden, for: .windowToolbar)
-            } else {
-                NavigationSplitView(columnVisibility: $columnVisibility) {
-                    sidebar
-                } detail: {
-                    VStack(spacing: 0) {
-                        if let errorMessage = appState.errorMessage {
-                            errorBanner(errorMessage)
-                        }
-                        detailContent
-                    }
-                    .navigationTitle(activeNavigationTitle)
-                    .navigationSubtitle(activeNavigationSubtitle)
-                    .toolbarBackgroundVisibility(
-                        (detailGameID != nil && colorScheme == .dark) ? .hidden : .automatic,
-                        for: .windowToolbar
-                    )
-                }
-                .navigationSplitViewStyle(.balanced)
-                .modifier(ConditionalSearchableModifier(isEnabled: detailGameID == nil, text: $appState.searchText))
-                .toolbar {
-                    if detailGameID != nil {
-                        ToolbarItem(placement: .navigation) {
-                            Button {
-                                detailGameID = nil
-                            } label: {
-                                Label("Back", systemImage: "chevron.left")
-                            }
-                            .help("Back to \(appState.selectedSection.title)")
-                        }
-                    }
-
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        if !gamepad.connectedControllerNames.isEmpty {
-                            Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if detailGameID == nil {
-                            viewOptionsMenu
-                        }
-
-                        Button {
-                            couchDetailGameID = nil
-                            withAnimation(.easeInOut(duration: 0.22)) {
-                                appState.isCouchModeActive = true
-                            }
-                        } label: {
-                            Label("Couch Mode", systemImage: "tv")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .help("Enter Couch Mode (⇧⌘F)")
+                .ignoresSafeArea()
+                .focusable()
+                .focusEffectDisabled()
+                .focused($activeFocus, equals: .couch)
+                .onAppear {
+                    DispatchQueue.main.async {
+                        activeFocus = .couch
                     }
                 }
+                .onKeyPress(.rightArrow) { handleGamepadCommand(.moveRight); return .handled }
+                .onKeyPress(.leftArrow) { handleGamepadCommand(.moveLeft); return .handled }
+                .onKeyPress(.downArrow) { handleGamepadCommand(.moveDown); return .handled }
+                .onKeyPress(.upArrow) { handleGamepadCommand(.moveUp); return .handled }
+                .onKeyPress(.return) { handleGamepadCommand(.confirm); return .handled }
+                .onKeyPress(.escape) { handleGamepadCommand(.back); return .handled }
+                .transition(.opacity)
             }
         }
-        .focusable()
-        .focusEffectDisabled()
         .onKeyPress(.rightArrow) {
+            guard !appState.isCouchModeActive else { return .ignored }
             handleGamepadCommand(.moveRight)
             return .handled
         }
         .onKeyPress(.leftArrow) {
+            guard !appState.isCouchModeActive else { return .ignored }
             handleGamepadCommand(.moveLeft)
             return .handled
         }
         .onKeyPress(.downArrow) {
+            guard !appState.isCouchModeActive else { return .ignored }
             handleGamepadCommand(.moveDown)
             return .handled
         }
         .onKeyPress(.upArrow) {
+            guard !appState.isCouchModeActive else { return .ignored }
             handleGamepadCommand(.moveUp)
             return .handled
         }
         .onKeyPress(.return) {
+            guard !appState.isCouchModeActive else { return .ignored }
             handleGamepadCommand(.confirm)
             return .handled
         }
@@ -192,15 +219,37 @@ struct MainWindowView: View {
             }
             return .ignored
         }
+        .onChange(of: detailGameID) { _, newDetail in
+            DispatchQueue.main.async {
+                activeFocus = newDetail != nil ? .detail : .library
+            }
+        }
+        .onChange(of: couchDetailGameID) { _, newID in
+            if newID != nil {
+                couchDetailAction = .primary
+            }
+            if appState.isCouchModeActive {
+                DispatchQueue.main.async {
+                    activeFocus = .couch
+                }
+            }
+        }
         .onChange(of: appState.isCouchModeActive) { _, isCouch in
             if isCouch {
                 visibilityBeforeCouch = columnVisibility
                 columnVisibility = .detailOnly
+                couchDetailAction = .primary
+                DispatchQueue.main.async {
+                    activeFocus = .couch
+                }
             } else {
                 couchDetailGameID = nil
                 if let prior = visibilityBeforeCouch {
                     columnVisibility = prior
                     visibilityBeforeCouch = nil
+                }
+                DispatchQueue.main.async {
+                    activeFocus = detailGameID != nil ? .detail : .library
                 }
             }
         }
@@ -212,6 +261,11 @@ struct MainWindowView: View {
         .task {
             gamepad.onCommand = { command in
                 handleGamepadCommand(command)
+            }
+            if appState.isCouchModeActive {
+                activeFocus = .couch
+            } else if detailGameID != nil {
+                activeFocus = .detail
             }
             await appState.bootstrap()
         }
@@ -388,6 +442,16 @@ struct MainWindowView: View {
             ) {
                 self.detailGameID = nil
             }
+            .focusable()
+            .focusEffectDisabled()
+            .focused($activeFocus, equals: .detail)
+            .onAppear {
+                DispatchQueue.main.async {
+                    activeFocus = .detail
+                }
+            }
+            .onKeyPress(.return) { handleGamepadCommand(.confirm); return .handled }
+            .onKeyPress(.escape) { handleGamepadCommand(.back); return .handled }
         } else {
             switch appState.selectedSection {
             case .allGames, .recentlyPlayed, .favorites, .platform:
@@ -398,6 +462,9 @@ struct MainWindowView: View {
                         detailGameID = selected.id
                     }
                 )
+                .focusable()
+                .focusEffectDisabled()
+                .focused($activeFocus, equals: .library)
             case .achievements:
                 ContentUnavailableView(
                     "Unified Achievements",
@@ -432,10 +499,27 @@ struct MainWindowView: View {
         let visible = appState.filteredGames
 
         if appState.isCouchModeActive {
-            if couchDetailGameID != nil {
+            if let activeDetailID = couchDetailGameID {
                 switch command {
+                case .moveRight:
+                    let all = CouchDetailAction.allCases
+                    let next = min(couchDetailAction.rawValue + 1, all.count - 1)
+                    couchDetailAction = all[next]
+                case .moveLeft:
+                    let all = CouchDetailAction.allCases
+                    let prev = max(couchDetailAction.rawValue - 1, 0)
+                    couchDetailAction = all[prev]
                 case .confirm:
-                    detailConfirmTrigger += 1
+                    switch couchDetailAction {
+                    case .primary:
+                        detailConfirmTrigger += 1
+                    case .favorite:
+                        Task { await appState.toggleFavorite(gameID: activeDetailID) }
+                    case .back:
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            couchDetailGameID = nil
+                        }
+                    }
                 case .back:
                     withAnimation(.easeInOut(duration: 0.18)) {
                         couchDetailGameID = nil
@@ -459,6 +543,7 @@ struct MainWindowView: View {
             case .confirm:
                 if let focused = Self.resolvedCouchFocus(in: visible, selectedGameID: appState.selectedGameID) {
                     appState.selectedGameID = focused.id
+                    couchDetailAction = .primary
                     withAnimation(.easeInOut(duration: 0.18)) {
                         couchDetailGameID = focused.id
                     }
@@ -507,6 +592,7 @@ struct MainWindowView: View {
             cycleSection(delta: -1)
         case .toggleCouchMode:
             couchDetailGameID = nil
+            couchDetailAction = .primary
             withAnimation(.easeInOut(duration: 0.22)) {
                 appState.isCouchModeActive.toggle()
             }
@@ -538,12 +624,14 @@ struct MainWindowView: View {
 }
 
 /// Full-window chrome-free controller-first Couch Mode experience:
-/// - Zero desktop traffic lights or sidebar chrome
+/// - Zero desktop traffic lights or sidebar chrome (via `MainWindowRegistrar`)
 /// - Vivid hero backdrop + equal-height natural-aspect cover carousel with flat baseline captions
-/// - Opening a game stays INSIDE Couch Mode (`CouchGameDetailOverlay`) until the user presses B/Esc or exits Couch Mode.
+/// - Opening a game stays INSIDE Couch Mode (`couchDetailPanel`) with full controller & keyboard focus across
+///   Play/Install, Favorite, and Back to Shelf.
 private struct CouchModeOverlayView: View {
     @Bindable var appState: AppState
     @Binding var couchDetailGameID: String?
+    @Binding var focusedDetailAction: CouchDetailAction
     let confirmTrigger: Int
     let onExit: () -> Void
 
@@ -561,10 +649,14 @@ private struct CouchModeOverlayView: View {
         let focusedPalette = focusedGame.map { CollectorPalette.swatch(for: $0.game.syncID) }
 
         ZStack {
+            // Strictly opaque base layer so zero desktop library chrome can ever bleed through Couch Mode.
+            Color(red: 0.05, green: 0.05, blue: 0.08)
+                .ignoresSafeArea()
+
             LinearGradient(
                 colors: [
                     Color(red: 0.05, green: 0.05, blue: 0.08),
-                    (focusedPalette?.bottom ?? Color(red: 0.10, green: 0.08, blue: 0.14)).opacity(0.90),
+                    (focusedPalette?.bottom ?? Color(red: 0.10, green: 0.08, blue: 0.14)).opacity(0.92),
                     Color(red: 0.04, green: 0.04, blue: 0.07),
                 ],
                 startPoint: .topLeading,
@@ -580,12 +672,12 @@ private struct CouchModeOverlayView: View {
                         .aspectRatio(contentMode: .fill)
                         .frame(width: geo.size.width, height: geo.size.height * 0.72)
                         .clipped()
-                        .opacity(0.46)
+                        .opacity(0.50)
                         .mask(
                             LinearGradient(
                                 stops: [
                                     .init(color: .white, location: 0.0),
-                                    .init(color: .white.opacity(0.56), location: 0.52),
+                                    .init(color: .white.opacity(0.58), location: 0.52),
                                     .init(color: .clear, location: 1.0),
                                 ],
                                 startPoint: .top,
@@ -596,7 +688,7 @@ private struct CouchModeOverlayView: View {
                 .ignoresSafeArea()
             } else if let focusedPalette {
                 RadialGradient(
-                    colors: [focusedPalette.glow.opacity(0.28), Color.clear],
+                    colors: [focusedPalette.glow.opacity(0.30), Color.clear],
                     center: .topTrailing,
                     startRadius: 40,
                     endRadius: 680
@@ -654,11 +746,12 @@ private struct CouchModeOverlayView: View {
 
                 HStack(spacing: 24) {
                     if detailGame != nil {
-                        couchHint("A", label: detailGame?.isInstalled == true ? "Play" : "Install")
+                        couchHint("D-Pad", label: "Select Action")
+                        couchHint("A / Return", label: "Confirm")
                         couchHint("B / Esc", label: "Back to Shelf")
                     } else {
                         couchHint("D-Pad", label: "Browse")
-                        couchHint("A", label: "Open")
+                        couchHint("A / Return", label: "Open")
                         couchHint("B / Esc", label: "Exit")
                         couchHint("LB / RB", label: "Section")
                     }
@@ -749,14 +842,15 @@ private struct CouchModeOverlayView: View {
 
             HStack(spacing: 12) {
                 Button {
+                    focusedDetailAction = .primary
                     withAnimation(.easeInOut(duration: 0.18)) {
                         couchDetailGameID = focusedGame.id
                     }
                 } label: {
-                    Label("Open Game", systemImage: "play.fill")
+                    Label("Open Details", systemImage: "arrow.up.right.square")
                         .font(.headline)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 26)
+                        .padding(.horizontal, 24)
                         .padding(.vertical, 11)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -785,6 +879,7 @@ private struct CouchModeOverlayView: View {
 
                         Button {
                             appState.selectedGameID = item.id
+                            focusedDetailAction = .primary
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 couchDetailGameID = item.id
                             }
@@ -835,7 +930,7 @@ private struct CouchModeOverlayView: View {
                 libraryGame: game,
                 width: cardWidth,
                 height: cardHeight,
-                isSelected: true
+                isSelected: false
             )
 
             VStack(alignment: .leading, spacing: 14) {
@@ -873,44 +968,50 @@ private struct CouchModeOverlayView: View {
                 }
 
                 HStack(spacing: 12) {
-                    Button {
-                        triggerCouchPlay(for: game)
-                    } label: {
-                        Label(game.isInstalled ? "Play" : "Install", systemImage: game.isInstalled ? "play.fill" : "arrow.down.circle")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 12)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(LarTheme.brandFill))
-                            .shadow(color: LarTheme.brandFill.opacity(0.55), radius: 14, y: 5)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        Task { await appState.toggleFavorite(gameID: game.id) }
-                    } label: {
-                        Label(game.game.isFavorite ? "Favorited" : "Favorite", systemImage: game.game.isFavorite ? "star.fill" : "star")
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 12)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.14)))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            couchDetailGameID = nil
+                    couchActionButton(
+                        action: .primary,
+                        isPrimaryStyle: true,
+                        onTap: {
+                            focusedDetailAction = .primary
+                            triggerCouchPlay(for: game)
                         }
-                    } label: {
+                    ) {
+                        Label(
+                            game.isInstalled ? "Play" : "Install",
+                            systemImage: game.isInstalled ? "play.fill" : "arrow.down.circle"
+                        )
+                        .font(.headline)
+                    }
+
+                    couchActionButton(
+                        action: .favorite,
+                        isPrimaryStyle: false,
+                        onTap: {
+                            focusedDetailAction = .favorite
+                            Task { await appState.toggleFavorite(gameID: game.id) }
+                        }
+                    ) {
+                        HStack(spacing: 7) {
+                            Image(systemName: game.game.isFavorite ? "star.fill" : "star")
+                                .foregroundStyle(game.game.isFavorite ? Color.yellow : Color.white)
+                            Text(game.game.isFavorite ? "Favorited" : "Favorite")
+                        }
+                        .font(.callout.weight(.semibold))
+                    }
+
+                    couchActionButton(
+                        action: .back,
+                        isPrimaryStyle: false,
+                        onTap: {
+                            focusedDetailAction = .back
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                couchDetailGameID = nil
+                            }
+                        }
+                    ) {
                         Label("Back to Shelf", systemImage: "chevron.left")
                             .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.92))
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 12)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.10)))
                     }
-                    .buttonStyle(.plain)
                 }
                 .padding(.top, 6)
             }
@@ -918,6 +1019,42 @@ private struct CouchModeOverlayView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 40)
+    }
+
+    private func couchActionButton<LabelContent: View>(
+        action: CouchDetailAction,
+        isPrimaryStyle: Bool,
+        onTap: @escaping () -> Void,
+        @ViewBuilder label: () -> LabelContent
+    ) -> some View {
+        let isFocused = focusedDetailAction == action
+        return Button(action: onTap) {
+            label()
+                .foregroundStyle(.white)
+                .padding(.horizontal, isPrimaryStyle ? 28 : 18)
+                .padding(.vertical, 12)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(isPrimaryStyle ? LarTheme.brandFill : Color.white.opacity(isFocused ? 0.22 : 0.12))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isFocused ? Color.white : Color.white.opacity(isPrimaryStyle ? 0.24 : 0.16),
+                            lineWidth: isFocused ? 2.2 : 0.75
+                        )
+                )
+                .shadow(
+                    color: isFocused
+                        ? (isPrimaryStyle ? LarTheme.brandFill.opacity(0.65) : Color.white.opacity(0.28))
+                        : Color.clear,
+                    radius: isFocused ? 14 : 0,
+                    y: isFocused ? 4 : 0
+                )
+                .scaleEffect(isFocused ? 1.03 : 1.0)
+                .animation(.easeOut(duration: 0.14), value: isFocused)
+        }
+        .buttonStyle(.plain)
     }
 
     private func couchAspect(for item: LibraryGame) -> CGFloat {
