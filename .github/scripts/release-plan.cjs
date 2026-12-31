@@ -32,7 +32,7 @@ function parseAppcastBuildVersion(appcastXml) {
     }
 
     const pyScript = `
-import sys, xml.etree.ElementTree as ET
+import re, sys, xml.etree.ElementTree as ET
 NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 try:
     root = ET.fromstring(sys.stdin.read())
@@ -42,27 +42,40 @@ except ET.ParseError as exc:
 if root.tag != "rss":
     sys.stderr.write(f"Unexpected root element <{root.tag}>; expected <rss>.\\n")
     sys.exit(1)
-channel = root.find("channel")
-if channel is None:
-    sys.stderr.write("Missing <channel> in appcast.xml.\\n")
+channels = root.findall("channel")
+if len(channels) != 1:
+    sys.stderr.write(f"Expected exactly 1 <channel> in appcast.xml, found {len(channels)}.\\n")
     sys.exit(1)
-items = channel.findall("item")
+items = channels[0].findall("item")
 if not items:
     sys.stderr.write("No <item> elements found in appcast.xml.\\n")
     sys.exit(1)
 builds = []
 for item in items:
-    val = None
-    ver_el = item.find(f"{{{NS}}}version")
-    if ver_el is not None and ver_el.text is not None:
-        val = ver_el.text.strip()
-    else:
-        enc = item.find("enclosure")
-        if enc is not None:
-            val = enc.attrib.get(f"{{{NS}}}version")
-            if val is not None:
-                val = val.strip()
-    if val is None or not val.isdigit():
+    ver_els = item.findall(f"{{{NS}}}version")
+    if len(ver_els) > 1:
+        sys.stderr.write("Duplicate <sparkle:version> elements in appcast <item>.\\n")
+        sys.exit(1)
+    el_val = None
+    if ver_els:
+        if len(ver_els[0]) > 0 or ver_els[0].text is None:
+            sys.stderr.write("Invalid <sparkle:version> element markup in appcast <item>.\\n")
+            sys.exit(1)
+        el_val = ver_els[0].text.strip()
+    enc_vals = []
+    for enc in item.findall("enclosure"):
+        v = enc.attrib.get(f"{{{NS}}}version")
+        if v is not None:
+            enc_vals.append(v.strip())
+    if len(enc_vals) > 1:
+        sys.stderr.write("Multiple enclosure sparkle:version attributes in appcast <item>.\\n")
+        sys.exit(1)
+    enc_val = enc_vals[0] if enc_vals else None
+    if el_val is not None and enc_val is not None and el_val != enc_val:
+        sys.stderr.write(f"Mismatched sparkle:version element ({el_val}) and enclosure ({enc_val}).\\n")
+        sys.exit(1)
+    val = enc_val if enc_val is not None else el_val
+    if val is None or not re.fullmatch(r"[0-9]+", val):
         sys.stderr.write("Missing or non-numeric sparkle:version in appcast <item>.\\n")
         sys.exit(1)
     builds.append(int(val))

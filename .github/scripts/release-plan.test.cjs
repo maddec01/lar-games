@@ -186,11 +186,15 @@ test('parses Sparkle 2 element and legacy attribute build numbers from appcast X
     const legacyXml = `<rss version="2.0" ${ns}><channel><item><enclosure url="x" sparkle:version="42"/></item></channel></rss>`;
     const truncatedXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>58</sparkle:version></item>`;
     const unclosedItemXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>56</sparkle:version></item><item><sparkle:version>60</sparkle:version></channel></rss>`;
+    const childMarkupXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>5<em/>8</sparkle:version></item></channel></rss>`;
+    const twoChannelsXml = `<rss version="2.0" ${ns}><channel><item><sparkle:version>56</sparkle:version></item></channel><channel><item><sparkle:version>60</sparkle:version></item></channel></rss>`;
     assert.equal(parseAppcastBuildVersion(sparkle2Xml), 60);
     assert.equal(parseAppcastBuildVersion(legacyXml), 42);
     assert.throws(() => parseAppcastBuildVersion(`<rss version="2.0" ${ns}><channel></channel></rss>`), /No <item>/);
     assert.throws(() => parseAppcastBuildVersion(truncatedXml), /Malformed appcast\.xml/);
     assert.throws(() => parseAppcastBuildVersion(unclosedItemXml), /Malformed appcast\.xml/);
+    assert.throws(() => parseAppcastBuildVersion(childMarkupXml), /Invalid <sparkle:version>/);
+    assert.throws(() => parseAppcastBuildVersion(twoChannelsXml), /Expected exactly 1 <channel>/);
 });
 
 test('evaluateNightlyFeedUpdate blocks rollback across deleted or incomplete newer Nightlies', () => {
