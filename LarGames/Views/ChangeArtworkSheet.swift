@@ -4,21 +4,24 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Native macOS per-game Change Artwork picker sheet:
-/// - Switch across all 4 slots (`Cover`, `Hero Backdrop`, `Logo`, `Icon`)
-/// - Preview active artwork, provider source, dimensions, and `Reset to Auto`
-/// - Drag-and-drop or browse a custom local image override per slot
-/// - Browse and one-click apply candidates across enabled providers, or re-scrape all slots
+/// - Switch across all 4 slots (`Cover`, `Hero Backdrop`, `Logo`, `Icon`) with structured cancellation
+/// - Preview active artwork at natural proportions (zero cropping), provider source, dimensions, and `Reset to Auto`
+/// - Drag-and-drop or browse a custom local image override bound to the initiating slot
+/// - Browse and one-click apply candidates routed strictly through the guarded HTTPS client
 struct ChangeArtworkSheet: View {
     @Bindable var appState: AppState
     let gameID: String
     let fallbackGame: LibraryGame
     var initialSlot: ArtworkSlot = .cover
     var previewCandidates: [ArtworkCandidate]? = nil
+    var initialStatusBanner: String? = nil
+    var initialErrorBanner: String? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedSlot: ArtworkSlot
+    @State private var refreshNonce: Int = 0
     @State private var candidates: [ArtworkCandidate] = []
     @State private var providerErrors: [ArtworkProviderID: String] = [:]
     @State private var isLoadingCandidates = false
@@ -32,14 +35,20 @@ struct ChangeArtworkSheet: View {
         appState: AppState,
         libraryGame: LibraryGame,
         initialSlot: ArtworkSlot = .cover,
-        previewCandidates: [ArtworkCandidate]? = nil
+        previewCandidates: [ArtworkCandidate]? = nil,
+        initialStatusBanner: String? = nil,
+        initialErrorBanner: String? = nil
     ) {
         self.appState = appState
         self.gameID = libraryGame.id
         self.fallbackGame = libraryGame
         self.initialSlot = initialSlot
         self.previewCandidates = previewCandidates
+        self.initialStatusBanner = initialStatusBanner
+        self.initialErrorBanner = initialErrorBanner
         _selectedSlot = State(initialValue: initialSlot)
+        _statusBanner = State(initialValue: initialStatusBanner)
+        _errorBanner = State(initialValue: initialErrorBanner)
     }
 
     private var currentGame: LibraryGame {
@@ -56,6 +65,10 @@ struct ChangeArtworkSheet: View {
 
     private var accentColor: Color {
         LarTheme.accent(for: colorScheme)
+    }
+
+    private var visibleCandidatesForSelectedSlot: [ArtworkCandidate] {
+        candidates.filter { $0.slot == selectedSlot }
     }
 
     var body: some View {
@@ -86,12 +99,12 @@ struct ChangeArtworkSheet: View {
             Divider()
             footerBar
         }
-        .frame(width: 720, height: 630)
+        .frame(width: 740, height: 670)
         .task(id: "\(selectedSlot.rawValue)|\(currentLocalPath ?? "none")|\(currentRecord?.updatedAt.timeIntervalSince1970 ?? 0)") {
             await loadCurrentSlotPreview()
         }
-        .task(id: selectedSlot) {
-            await loadCandidates()
+        .task(id: "\(selectedSlot.rawValue)|\(refreshNonce)") {
+            await loadCandidates(for: selectedSlot)
         }
     }
 
@@ -103,7 +116,7 @@ struct ChangeArtworkSheet: View {
                 Text(currentGame.game.title)
                     .font(.headline)
                     .lineLimit(1)
-                Text("\(currentGame.game.platformSystem.displayName) · Artwork Slots")
+                Text("\(currentGame.game.platformSystem.displayName) · Artwork")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -112,7 +125,7 @@ struct ChangeArtworkSheet: View {
                 Task { await performScrapeAll() }
             } label: {
                 Label(
-                    appState.isScrapingArtwork ? "Scraping…" : "Re-scrape All Slots",
+                    appState.isScrapingArtwork ? "Refreshing…" : "Refresh All Artwork",
                     systemImage: "sparkles"
                 )
             }
@@ -125,11 +138,14 @@ struct ChangeArtworkSheet: View {
     }
 
     private func inlineNotice(_ message: String, isError: Bool) -> some View {
-        HStack(spacing: 8) {
+        let tint: Color = isError
+            ? (colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.30, blue: 0.0))
+            : (colorScheme == .dark ? .green : Color(red: 0.06, green: 0.44, blue: 0.18))
+        return HStack(spacing: 8) {
             Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(isError ? Color.orange : Color.green)
+                .foregroundStyle(tint)
             Text(message)
-                .font(.caption)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(2)
             Spacer()
@@ -147,7 +163,7 @@ struct ChangeArtworkSheet: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill((isError ? Color.orange : Color.green).opacity(0.11))
+                .fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
         )
     }
 
@@ -177,7 +193,7 @@ struct ChangeArtworkSheet: View {
                         if let w = record.width, let h = record.height, w > 0, h > 0 {
                             Text(verbatim: "\(w) × \(h) px")
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         }
                     } else {
                         Text("Using fallback presentation")
@@ -189,7 +205,8 @@ struct ChangeArtworkSheet: View {
 
                     if currentRecord != nil {
                         Button("Reset to Auto") {
-                            Task { await performResetSlot() }
+                            let targetSlot = selectedSlot
+                            Task { await performResetSlot(targetSlot) }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -221,7 +238,7 @@ struct ChangeArtworkSheet: View {
                     .foregroundStyle(.primary)
 
                 Button("Choose Image…") {
-                    chooseLocalImage()
+                    chooseLocalImage(for: selectedSlot)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -244,7 +261,8 @@ struct ChangeArtworkSheet: View {
                     )
             )
             .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                handleDrop(providers: providers)
+                let targetSlot = selectedSlot
+                return handleDrop(providers: providers, for: targetSlot)
             }
         }
     }
@@ -252,22 +270,25 @@ struct ChangeArtworkSheet: View {
     private var currentSlotPreviewFrame: some View {
         let previewWidth: CGFloat = switch selectedSlot {
         case .cover: 72
-        case .hero: 148
-        case .logo: 128
-        case .icon: 86
+        case .hero: 176
+        case .logo: 144
+        case .icon: 92
         }
-        let previewHeight: CGFloat = 100
+        let previewHeight: CGFloat = switch selectedSlot {
+        case .hero: 84
+        default: 100
+        }
 
         return Color.clear
             .frame(width: previewWidth, height: previewHeight)
-            .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+            .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
             .overlay {
                 if let currentSlotImage {
                     Image(nsImage: currentSlotImage)
                         .resizable()
                         .interpolation(.high)
-                        .aspectRatio(contentMode: selectedSlot == .logo ? .fit : .fill)
-                        .padding(selectedSlot == .logo ? 6 : 0)
+                        .aspectRatio(contentMode: .fit)
+                        .padding(selectedSlot == .logo ? 6 : 2)
                 } else {
                     PlatformGlyphView(system: currentGame.game.platformSystem, size: 28)
                         .foregroundStyle(.secondary)
@@ -281,12 +302,13 @@ struct ChangeArtworkSheet: View {
     }
 
     private var candidatesSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let slotCandidates = visibleCandidatesForSelectedSlot
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Available Candidates")
                     .font(.subheadline.weight(.semibold))
-                if !candidates.isEmpty {
-                    Text("\(candidates.count)")
+                if !slotCandidates.isEmpty {
+                    Text(verbatim: "\(slotCandidates.count)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -296,7 +318,7 @@ struct ChangeArtworkSheet: View {
                         .controlSize(.small)
                 }
                 Button {
-                    Task { await loadCandidates() }
+                    refreshNonce += 1
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
@@ -318,7 +340,7 @@ struct ChangeArtworkSheet: View {
             }
 
             Group {
-                if isLoadingCandidates && candidates.isEmpty {
+                if isLoadingCandidates && slotCandidates.isEmpty {
                     VStack(spacing: 10) {
                         ProgressView()
                         Text("Searching enabled artwork providers…")
@@ -326,7 +348,7 @@ struct ChangeArtworkSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if candidates.isEmpty {
+                } else if slotCandidates.isEmpty {
                     ContentUnavailableView(
                         "No Candidates Found",
                         systemImage: "photo.on.rectangle.angled",
@@ -336,10 +358,11 @@ struct ChangeArtworkSheet: View {
                     let columns = candidateColumns(for: selectedSlot)
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(candidates) { candidate in
+                            ForEach(slotCandidates) { candidate in
                                 CandidateThumbnailCard(
+                                    appState: appState,
                                     candidate: candidate,
-                                    slot: selectedSlot,
+                                    slot: candidate.slot,
                                     isCurrent: isCandidateCurrentlyApplied(candidate),
                                     isApplying: isApplying
                                 ) {
@@ -349,13 +372,13 @@ struct ChangeArtworkSheet: View {
                         }
                         .padding(12)
                     }
+                    .scrollIndicators(.visible)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.60))
-            )
+            .background(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.60))
+            // Clip scrolled content cleanly inside the rounded container BEFORE stroking its border.
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                     .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
@@ -371,7 +394,7 @@ struct ChangeArtworkSheet: View {
                 GridItem(.flexible(), spacing: 12),
             ]
         case .cover, .icon:
-            return [GridItem(.adaptive(minimum: 144, maximum: 180), spacing: 12)]
+            return [GridItem(.adaptive(minimum: 146, maximum: 184), spacing: 12)]
         }
     }
 
@@ -399,8 +422,8 @@ struct ChangeArtworkSheet: View {
     }
 
     private func isCandidateCurrentlyApplied(_ candidate: ArtworkCandidate) -> Bool {
-        guard let currentRecord else { return false }
-        return currentRecord.sourceURL == candidate.sourceReferenceString
+        guard let record = currentGame.artwork[candidate.slot] else { return false }
+        return record.sourceURL == candidate.sourceReferenceString
     }
 
     private func loadCurrentSlotPreview() async {
@@ -414,19 +437,24 @@ struct ChangeArtworkSheet: View {
         currentSlotImage = img
     }
 
-    private func loadCandidates() async {
-        errorBanner = nil
+    private func loadCandidates(for targetSlot: ArtworkSlot) async {
+        // Clear previous slot candidates immediately so stale cards from another slot are never clickable.
+        candidates = []
+        providerErrors = [:]
+        if initialErrorBanner == nil { errorBanner = nil }
+
         if let previewCandidates {
-            candidates = previewCandidates.filter { $0.slot == selectedSlot }
-            providerErrors = [:]
+            candidates = previewCandidates.filter { $0.slot == targetSlot }
+            isLoadingCandidates = false
             return
         }
+
         isLoadingCandidates = true
-        defer { isLoadingCandidates = false }
-        let report = await appState.fetchArtworkCandidates(for: currentGame, slot: selectedSlot)
-        guard !Task.isCancelled else { return }
-        candidates = report.candidates
+        let report = await appState.fetchArtworkCandidates(for: currentGame, slot: targetSlot)
+        guard !Task.isCancelled, targetSlot == selectedSlot else { return }
+        candidates = report.candidates.filter { $0.slot == targetSlot }
         providerErrors = report.providerErrors
+        isLoadingCandidates = false
     }
 
     private func performApplyCandidate(_ candidate: ArtworkCandidate) async {
@@ -438,21 +466,23 @@ struct ChangeArtworkSheet: View {
         if let err = await appState.applyArtworkCandidate(candidate, for: currentGame, isUserOverride: true) {
             errorBanner = err
         } else {
-            statusBanner = "Updated \(selectedSlot.displayName.lowercased()) from \(candidate.providerID.displayName)."
+            statusBanner = "Updated \(candidate.slot.displayName.lowercased()) from \(candidate.providerID.displayName)."
         }
     }
 
-    private func performResetSlot() async {
+    private func performResetSlot(_ targetSlot: ArtworkSlot) async {
         isApplying = true
         errorBanner = nil
         statusBanner = nil
         defer { isApplying = false }
 
-        if let err = await appState.resetArtworkSlot(selectedSlot, for: currentGame) {
+        if let err = await appState.resetArtworkSlot(targetSlot, for: currentGame) {
             errorBanner = err
         } else {
-            statusBanner = "Reset \(selectedSlot.displayName.lowercased()) to automatic selection."
-            await loadCandidates()
+            statusBanner = "Reset \(targetSlot.displayName.lowercased()) to automatic selection."
+            if targetSlot == selectedSlot {
+                refreshNonce += 1
+            }
         }
     }
 
@@ -469,19 +499,19 @@ struct ChangeArtworkSheet: View {
         }
     }
 
-    private func chooseLocalImage() {
+    private func chooseLocalImage(for targetSlot: ArtworkSlot) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.png, .jpeg, .webP, .heic, .tiff, .icns]
-        panel.prompt = "Set \(selectedSlot.displayName)"
+        panel.prompt = "Set \(targetSlot.displayName)"
         if panel.runModal() == .OK, let url = panel.url {
-            Task { await applyDroppedOrPickedFile(url) }
+            Task { await applyDroppedOrPickedFile(url, for: targetSlot) }
         }
     }
 
-    private func handleDrop(providers: [NSItemProvider]) -> Bool {
+    private func handleDrop(providers: [NSItemProvider], for targetSlot: ArtworkSlot) -> Bool {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             errorBanner = "Drop a local PNG, JPEG, WebP, HEIC, TIFF, or ICNS image file."
             return false
@@ -500,27 +530,28 @@ struct ChangeArtworkSheet: View {
                     errorBanner = loadError?.localizedDescription ?? "Could not read the dropped file."
                     return
                 }
-                await applyDroppedOrPickedFile(url)
+                await applyDroppedOrPickedFile(url, for: targetSlot)
             }
         }
         return true
     }
 
-    private func applyDroppedOrPickedFile(_ url: URL) async {
+    private func applyDroppedOrPickedFile(_ url: URL, for targetSlot: ArtworkSlot) async {
         isApplying = true
         errorBanner = nil
         statusBanner = nil
         defer { isApplying = false }
 
-        if let err = await appState.applyCustomArtworkFile(url: url, for: currentGame, slot: selectedSlot) {
+        if let err = await appState.applyCustomArtworkFile(url: url, for: currentGame, slot: targetSlot) {
             errorBanner = err
         } else {
-            statusBanner = "Applied custom \(selectedSlot.displayName.lowercased()) override."
+            statusBanner = "Applied custom \(targetSlot.displayName.lowercased()) override."
         }
     }
 }
 
 private struct CandidateThumbnailCard: View {
+    let appState: AppState
     let candidate: ArtworkCandidate
     let slot: ArtworkSlot
     let isCurrent: Bool
@@ -528,7 +559,8 @@ private struct CandidateThumbnailCard: View {
     let onSelect: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var localImage: NSImage?
+    @State private var loadedImage: NSImage?
+    @State private var loadFailed = false
     @State private var isHovered = false
 
     private var accentColor: Color {
@@ -537,9 +569,9 @@ private struct CandidateThumbnailCard: View {
 
     private var previewHeight: CGFloat {
         switch slot {
-        case .cover: return 164
+        case .cover: return 196
         case .hero: return 108
-        case .logo: return 92
+        case .logo: return 94
         case .icon: return 118
         }
     }
@@ -547,8 +579,8 @@ private struct CandidateThumbnailCard: View {
     var body: some View {
         Button(action: onSelect) {
             VStack(alignment: .leading, spacing: 7) {
-                // Constrain strictly via `Color.clear` + `.overlay` so wide 16:9 / 3:1 `.fill`
-                // hero thumbnails can never push outside their LazyVGrid column bounds.
+                // Constrain strictly via `Color.clear` + `.overlay` so wide 16:9 / 3:1 thumbnails
+                // never push outside their LazyVGrid column bounds.
                 Color.clear
                     .frame(maxWidth: .infinity)
                     .frame(height: previewHeight)
@@ -578,18 +610,15 @@ private struct CandidateThumbnailCard: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    HStack(spacing: 4) {
-                        Text(candidate.label)
-                            .font(.caption2)
+                    Text(candidate.label)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let w = candidate.width, let h = candidate.height, w > 0, h > 0 {
+                        Text(verbatim: "\(w) × \(h) px")
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        if let w = candidate.width, let h = candidate.height, w > 0, h > 0 {
-                            Spacer(minLength: 2)
-                            Text(verbatim: "\(w)×\(h)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                                .fixedSize()
-                        }
                     }
                 }
             }
@@ -609,54 +638,48 @@ private struct CandidateThumbnailCard: View {
         .disabled(isApplying)
         .onHover { isHovered = $0 }
         .task(id: candidate.id) {
+            loadedImage = nil
+            loadFailed = false
             switch candidate.source {
             case let .localFile(path):
-                localImage = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 480)
+                let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: 480)
+                guard !Task.isCancelled else { return }
+                loadedImage = img
+                loadFailed = (img == nil)
             case let .embeddedData(data, _):
-                localImage = NSImage(data: data)
-            case .remoteURL:
-                localImage = nil
+                let img = await LocalImageCache.shared.decodeDownsampledThumbnail(
+                    from: data,
+                    cacheKey: "embedded|\(candidate.id)",
+                    maxPixelSize: 480
+                )
+                guard !Task.isCancelled else { return }
+                loadedImage = img
+                loadFailed = (img == nil)
+            case let .remoteURL(url):
+                let target = candidate.previewURL ?? url
+                let img = await appState.loadRemotePreviewImage(from: target, maxPixelSize: 480)
+                guard !Task.isCancelled else { return }
+                loadedImage = img
+                loadFailed = (img == nil)
             }
         }
     }
 
     @ViewBuilder
     private var thumbnailContent: some View {
-        switch candidate.source {
-        case .localFile, .embeddedData:
-            if let localImage {
-                Image(nsImage: localImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: slot == .logo ? .fit : .fill)
-                    .padding(slot == .logo ? 8 : 0)
-            } else {
-                ProgressView().controlSize(.small)
-            }
-        case let .remoteURL(url):
-            let resolvedURL = candidate.previewURL ?? url
-            if resolvedURL.scheme?.lowercased() == "https" {
-                AsyncImage(url: resolvedURL) { phase in
-                    switch phase {
-                    case let .success(image):
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: slot == .logo ? .fit : .fill)
-                            .padding(slot == .logo ? 8 : 0)
-                    case .failure:
-                        Image(systemName: "photo")
-                            .foregroundStyle(.secondary)
-                    case .empty:
-                        ProgressView().controlSize(.small)
-                    @unknown default:
-                        EmptyView()
-                    }
-                }
-            } else {
-                Image(systemName: "lock.slash")
-                    .foregroundStyle(.secondary)
-            }
+        if let loadedImage {
+            Image(nsImage: loadedImage)
+                .resizable()
+                .interpolation(.high)
+                // Fit covers/logos/icons inside the preview frame so users see the entire uncropped candidate;
+                // heroes fill cleanly within their wide 2-up landscape frame.
+                .aspectRatio(contentMode: slot == .hero ? .fill : .fit)
+                .padding(slot == .logo ? 8 : (slot == .hero ? 0 : 2))
+        } else if loadFailed {
+            Image(systemName: "photo")
+                .foregroundStyle(.secondary)
+        } else {
+            ProgressView().controlSize(.small)
         }
     }
 }

@@ -1087,15 +1087,15 @@ private struct CouchModeOverlayView: View {
     }
 
     private func couchAspect(for item: LibraryGame) -> CGFloat {
-        if let record = item.artwork[.cover] ?? item.artwork[.icon] {
+        if let record = item.artwork[.cover] ?? item.artwork[.icon],
+           let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory) {
             if let w = record.width, let h = record.height, w > 0, h > 0 {
                 return CGFloat(min(max(Double(w) / Double(h), 0.58), 2.15))
             }
             if let probed = probedAspects[item.id] {
                 return CGFloat(min(max(probed, 0.58), 2.15))
             }
-            if let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory),
-               let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
+            if let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
                 return CGFloat(min(max(cached, 0.58), 2.15))
             }
         }

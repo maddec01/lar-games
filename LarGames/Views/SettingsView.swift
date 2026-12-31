@@ -22,12 +22,22 @@ struct SettingsView: View {
     @State private var editingProvider: ArtworkProviderID?
     @State private var credentialFieldA: String = ""
     @State private var credentialFieldB: String = ""
+    @State private var credentialFieldC: String = ""
+    @State private var credentialFieldD: String = ""
     @State private var credentialFeedback: String?
+    @State private var confirmingClearCache = false
+    @State private var cacheActionMessage: String?
 
-    init(appState: AppState, appDelegate: AppDelegate, initialTab: SettingsTab = .display) {
+    init(
+        appState: AppState,
+        appDelegate: AppDelegate,
+        initialTab: SettingsTab = .display,
+        initialEditingProvider: ArtworkProviderID? = nil
+    ) {
         self.appState = appState
         self.appDelegate = appDelegate
         _selectedTab = State(initialValue: initialTab)
+        _editingProvider = State(initialValue: initialEditingProvider)
     }
 
     var body: some View {
@@ -52,7 +62,7 @@ struct SettingsView: View {
                 .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
                 .tag(SettingsTab.updates)
         }
-        .frame(width: 710, height: 560)
+        .frame(width: 710, height: 620)
         .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .onAppear {
             autoChecks = appDelegate.automaticallyChecksForUpdates
@@ -285,7 +295,7 @@ struct SettingsView: View {
             } header: {
                 Text("Artwork Providers & Fallback Priority")
             } footer: {
-                Text("Providers are queried top-to-bottom when fetching or re-scraping artwork. API keys and logins are stored strictly in your macOS Keychain.")
+                Text("Providers are queried top-to-bottom when fetching or refreshing artwork. API keys and logins are stored strictly in your macOS Keychain.")
             }
 
             Section("Custom Console Art Pack") {
@@ -293,7 +303,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(appState.customConsoleArtFolderPath == nil ? "Built-in Lar Hardware Silhouettes" : "Custom Folder Active")
                             .font(.subheadline.weight(.medium))
-                        Text(appState.customConsoleArtFolderPath ?? "Optional local folder containing <system>.png icons (e.g. gba.png, snes.png) and banners/.")
+                        Text(appState.customConsoleArtFolderPath ?? "Optional local folder containing <system>.png console icons (e.g. gba.png, snes.png).")
                             .font(appState.customConsoleArtFolderPath == nil ? .caption : .caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -314,24 +324,59 @@ struct SettingsView: View {
             }
 
             Section("Local Artwork Cache") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Disk Usage: \(AppState.formatByteCount(appState.artworkCacheBytes))")
-                            .font(.subheadline.weight(.medium))
-                        Text("Downsampled images stay strictly local (never synced to iCloud). Clearing preserves custom overrides.")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Automated Cache: \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) · Custom Overrides: \(AppState.formatByteCount(appState.artworkCustomOverrideBytes))")
+                                .font(.subheadline.weight(.medium))
+                            Text("Downsampled images stay strictly local (never synced to iCloud). Clearing removes automated cache while preserving custom overrides.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if appState.unhydratedRemoteArtworkCount > 0 {
+                            Button(appState.isHydratingArtwork ? "Downloading…" : "Re-download Missing (\(appState.unhydratedRemoteArtworkCount))") {
+                                Task {
+                                    let count = await appState.hydrateClearedRemoteArtwork()
+                                    cacheActionMessage = count > 0
+                                        ? "Re-downloaded \(count) cached artwork image\(count == 1 ? "" : "s")."
+                                        : "No remote artwork could be re-downloaded right now."
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(appState.isHydratingArtwork)
+                        }
+                        Button("Clear Automated Cache…") {
+                            confirmingClearCache = true
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.artworkAutomatedCacheBytes == 0)
+                    }
+
+                    if let cacheActionMessage {
+                        Text(cacheActionMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Button("Clear Cache") {
-                        Task { await appState.clearArtworkCache() }
-                    }
-                    .controlSize(.small)
-                    .disabled(appState.artworkCacheBytes == 0)
                 }
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog(
+            "Clear Automated Artwork Cache?",
+            isPresented: $confirmingClearCache,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Automated Cache", role: .destructive) {
+                Task {
+                    await appState.clearArtworkCache()
+                    cacheActionMessage = "Automated artwork cache cleared. Custom overrides were kept."
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes downsampled automated artwork from disk (\(AppState.formatByteCount(appState.artworkAutomatedCacheBytes))). Your custom overrides remain intact, and cleared remote artwork can be re-downloaded anytime.")
+        }
     }
 
     @ViewBuilder
@@ -339,6 +384,8 @@ struct SettingsView: View {
         let providerID = config.providerID
         let hasCreds = appState.hasCredentials(for: providerID)
         let isEditing = editingProvider == providerID
+        let savedTextColor: Color = colorScheme == .dark ? .green : Color(red: 0.06, green: 0.44, blue: 0.18)
+        let requiredTextColor: Color = colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
@@ -352,21 +399,21 @@ struct SettingsView: View {
                                 .font(.subheadline.weight(.medium))
                             if providerID == .retroAchievements {
                                 Text(hasCreds ? "Connected" : "Connect in Achievements")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(hasCreds ? Color.green : Color.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(hasCreds ? savedTextColor : .secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
                                     .background(
-                                        Capsule().fill((hasCreds ? Color.green : Color.primary).opacity(colorScheme == .dark ? 0.16 : 0.08))
+                                        Capsule().fill((hasCreds ? savedTextColor : Color.primary).opacity(colorScheme == .dark ? 0.18 : 0.09))
                                     )
                             } else if providerID.requiresCredentials {
                                 Text(hasCreds ? "Keychain Saved" : "Key Required")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(hasCreds ? Color.green : Color.orange)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(hasCreds ? savedTextColor : requiredTextColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
                                     .background(
-                                        Capsule().fill((hasCreds ? Color.green : Color.orange).opacity(colorScheme == .dark ? 0.20 : 0.12))
+                                        Capsule().fill((hasCreds ? savedTextColor : requiredTextColor).opacity(colorScheme == .dark ? 0.20 : 0.12))
                                     )
                             }
                         }
@@ -383,14 +430,13 @@ struct SettingsView: View {
                 if providerID.requiresCredentials && providerID != .retroAchievements {
                     Button(isEditing ? "Close" : (hasCreds ? "Manage Key" : "Sign In…")) {
                         if isEditing {
-                            editingProvider = nil
-                            credentialFieldA = ""
-                            credentialFieldB = ""
-                            credentialFeedback = nil
+                            closeCredentialEditor()
                         } else {
                             editingProvider = providerID
                             credentialFieldA = ""
                             credentialFieldB = ""
+                            credentialFieldC = ""
+                            credentialFieldD = ""
                             credentialFeedback = nil
                         }
                     }
@@ -398,17 +444,18 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
-                HStack(spacing: 2) {
+                HStack(spacing: 4) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.14)) {
                             appState.moveArtworkProvider(providerID, offset: -1)
                         }
                     } label: {
                         Image(systemName: "chevron.up")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .disabled(index == 0)
                     .help("Move up in priority")
 
@@ -418,10 +465,11 @@ struct SettingsView: View {
                         }
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.semibold))
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 18, height: 18)
                     }
                     .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .controlSize(.small)
                     .disabled(index == total - 1)
                     .help("Move down in priority")
                 }
@@ -431,7 +479,16 @@ struct SettingsView: View {
                 credentialEditor(for: providerID, hasCreds: hasCreds)
             }
         }
-        .padding(.vertical, 0)
+        .padding(.vertical, 1)
+    }
+
+    private func closeCredentialEditor() {
+        editingProvider = nil
+        credentialFieldA = ""
+        credentialFieldB = ""
+        credentialFieldC = ""
+        credentialFieldD = ""
+        credentialFeedback = nil
     }
 
     private func credentialEditor(for providerID: ArtworkProviderID, hasCreds: Bool) -> some View {
@@ -441,9 +498,13 @@ struct SettingsView: View {
                 SecureField("SteamGridDB API Key", text: $credentialFieldA)
                     .textFieldStyle(.roundedBorder)
             case .screenScraper:
-                TextField("ScreenScraper Username", text: $credentialFieldA)
+                TextField("ScreenScraper Developer ID", text: $credentialFieldA)
                     .textFieldStyle(.roundedBorder)
-                SecureField("ScreenScraper Password", text: $credentialFieldB)
+                SecureField("ScreenScraper Developer Password", text: $credentialFieldB)
+                    .textFieldStyle(.roundedBorder)
+                TextField("ScreenScraper Username", text: $credentialFieldC)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("ScreenScraper Password", text: $credentialFieldD)
                     .textFieldStyle(.roundedBorder)
             case .igdb:
                 TextField("Twitch Client ID", text: $credentialFieldA)
@@ -456,8 +517,8 @@ struct SettingsView: View {
 
             if let credentialFeedback {
                 Text(credentialFeedback)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
             }
 
             HStack(spacing: 8) {
@@ -487,46 +548,49 @@ struct SettingsView: View {
 
     private func saveCredentials(for providerID: ArtworkProviderID) {
         credentialFeedback = nil
-        switch providerID {
+        let pairs: [(account: String, value: String)] = switch providerID {
         case .steamGridDB:
-            if let err = appState.saveSecret(credentialFieldA, forAccount: KeychainAccount.steamGridDBAPIKey) {
-                credentialFeedback = err
-                return
-            }
-            appState.toggleArtworkProvider(.steamGridDB, enabled: true)
+            [(KeychainAccount.steamGridDBAPIKey, credentialFieldA)]
         case .screenScraper:
-            if let err = appState.saveSecret(credentialFieldA, forAccount: KeychainAccount.screenScraperUsername)
-                ?? appState.saveSecret(credentialFieldB, forAccount: KeychainAccount.screenScraperPassword) {
-                credentialFeedback = err
-                return
-            }
-            appState.toggleArtworkProvider(.screenScraper, enabled: true)
+            [
+                (KeychainAccount.screenScraperDevID, credentialFieldA),
+                (KeychainAccount.screenScraperDevPassword, credentialFieldB),
+                (KeychainAccount.screenScraperUsername, credentialFieldC),
+                (KeychainAccount.screenScraperPassword, credentialFieldD),
+            ]
         case .igdb:
-            if let err = appState.saveSecret(credentialFieldA, forAccount: KeychainAccount.igdbClientID)
-                ?? appState.saveSecret(credentialFieldB, forAccount: KeychainAccount.igdbClientSecret) {
-                credentialFeedback = err
-                return
-            }
-            appState.toggleArtworkProvider(.igdb, enabled: true)
+            [
+                (KeychainAccount.igdbClientID, credentialFieldA),
+                (KeychainAccount.igdbClientSecret, credentialFieldB),
+            ]
         default:
-            break
+            []
         }
-        credentialFieldA = ""
-        credentialFieldB = ""
-        editingProvider = nil
+
+        if let err = appState.saveSecrets(pairs) {
+            credentialFeedback = err
+            return
+        }
+        appState.toggleArtworkProvider(providerID, enabled: true)
+        closeCredentialEditor()
     }
 
     private func clearCredentials(for providerID: ArtworkProviderID) {
         let accounts: [String] = switch providerID {
         case .steamGridDB: [KeychainAccount.steamGridDBAPIKey]
-        case .screenScraper: [KeychainAccount.screenScraperUsername, KeychainAccount.screenScraperPassword]
+        case .screenScraper: [
+            KeychainAccount.screenScraperDevID,
+            KeychainAccount.screenScraperDevPassword,
+            KeychainAccount.screenScraperUsername,
+            KeychainAccount.screenScraperPassword,
+        ]
         case .igdb: [KeychainAccount.igdbClientID, KeychainAccount.igdbClientSecret]
         default: []
         }
         if let err = appState.deleteSecrets(forAccounts: accounts) {
             credentialFeedback = err
         } else {
-            editingProvider = nil
+            closeCredentialEditor()
         }
     }
 

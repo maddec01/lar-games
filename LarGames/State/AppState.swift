@@ -104,12 +104,18 @@ final class AppState {
     var sortMode: LibrarySortMode = .title
     var isScanning: Bool = false
     var isScrapingArtwork: Bool = false
+    var isHydratingArtwork: Bool = false
     var lastScanSummary: LibraryScanSummary?
     var statusMessage: String?
     var errorMessage: String?
     var isCouchModeActive: Bool = false
-    var artworkCacheBytes: Int64 = 0
-    /// Incremented whenever Keychain credentials change so Settings UI refreshes status badges cleanly.
+    var artworkAutomatedCacheBytes: Int64 = 0
+    var artworkCustomOverrideBytes: Int64 = 0
+    var unhydratedRemoteArtworkCount: Int = 0
+    var artworkCacheBytes: Int64 { artworkAutomatedCacheBytes + artworkCustomOverrideBytes }
+    /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
+    var providerCredentialStatus: [ArtworkProviderID: Bool] = [:]
+    /// Incremented whenever Keychain credentials change so Settings UI refreshes cleanly.
     var credentialsRevision: Int = 0
 
     var globalDisplayPolicy: DisplayPolicy {
@@ -161,6 +167,7 @@ final class AppState {
         self.gridAspectMode = savedAspect
         self.artworkProviderConfigs = savedConfigs
         self.customConsoleArtFolderPath = savedConsoleArt
+        self.providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
 
         do {
             let db = try SQLiteDatabase(path: paths.databaseURL.path)
@@ -182,11 +189,14 @@ final class AppState {
         gridAspectMode: GridAspectMode = .nativeBoxShape,
         artworkProviderConfigs: [ArtworkProviderConfig] = ArtworkProviderConfig.defaultConfigs,
         previewSecrets: [String: String] = [:],
-        previewCacheBytes: Int64 = 18_400_000,
+        previewAutomatedCacheBytes: Int64 = 38_400_000,
+        previewCustomOverrideBytes: Int64 = 4_400_000,
+        previewUnhydratedRemoteCount: Int = 0,
         customConsoleArtFolderPath: String? = nil
     ) {
         self.paths = .defaultLocal()
-        self.secretStore = InMemorySecretStore(initial: previewSecrets)
+        let memStore = InMemorySecretStore(initial: previewSecrets)
+        self.secretStore = memStore
         self.repository = nil
         self.scanner = nil
         self.artworkManager = nil
@@ -195,8 +205,11 @@ final class AppState {
         self.globalDisplayPolicy = displayPolicy
         self.gridAspectMode = gridAspectMode
         self.artworkProviderConfigs = ArtworkProviderConfig.reconciled(artworkProviderConfigs)
-        self.artworkCacheBytes = previewCacheBytes
+        self.artworkAutomatedCacheBytes = previewAutomatedCacheBytes
+        self.artworkCustomOverrideBytes = previewCustomOverrideBytes
+        self.unhydratedRemoteArtworkCount = previewUnhydratedRemoteCount
         self.customConsoleArtFolderPath = customConsoleArtFolderPath
+        self.providerCredentialStatus = Self.computeCredentialStatus(using: memStore)
     }
 
     func bootstrap() async {
@@ -344,6 +357,27 @@ final class AppState {
 
     // MARK: - Artwork Providers, Credentials & Cache
 
+    /// Loads a remote candidate preview strictly through `ArtworkManager`'s guarded HTTPS client
+    /// (redirect downgrade blocking + byte cap) and downsamples it via `CGImageSource` off-main-thread.
+    func loadRemotePreviewImage(from url: URL, maxPixelSize: Int = 480) async -> NSImage? {
+        guard url.scheme?.lowercased() == "https" else { return nil }
+        let cacheKey = "remote-preview|\(url.absoluteString)|\(maxPixelSize)"
+        if let cached = LocalImageCache.shared.cachedImage(forKey: cacheKey) {
+            return cached
+        }
+        guard let artworkManager else { return nil }
+        do {
+            let data = try await artworkManager.fetchPreviewImageData(from: url, maxBytes: 6 * 1024 * 1024)
+            return await LocalImageCache.shared.decodeDownsampledThumbnail(
+                from: data,
+                cacheKey: cacheKey,
+                maxPixelSize: maxPixelSize
+            )
+        } catch {
+            return nil
+        }
+    }
+
     func fetchArtworkCandidates(for game: LibraryGame, slot: ArtworkSlot) async -> ArtworkFetchReport {
         guard let artworkManager else {
             return ArtworkFetchReport(candidates: [], providerErrors: [:])
@@ -417,28 +451,50 @@ final class AppState {
 
     func hasCredentials(for providerID: ArtworkProviderID) -> Bool {
         _ = credentialsRevision
-        switch providerID {
-        case .local, .steamCDN, .libretroThumbnails, .userCustom:
-            return true
-        case .retroAchievements:
-            return secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
-                && secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsToken)
-        case .steamGridDB:
-            return secretStore.hasSecret(forAccount: KeychainAccount.steamGridDBAPIKey)
-        case .screenScraper:
-            return secretStore.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
-                && secretStore.hasSecret(forAccount: KeychainAccount.screenScraperPassword)
-        case .igdb:
-            return secretStore.hasSecret(forAccount: KeychainAccount.igdbClientID)
-                && secretStore.hasSecret(forAccount: KeychainAccount.igdbClientSecret)
-        }
+        return providerCredentialStatus[providerID] ?? !providerID.requiresCredentials
     }
 
-    func saveSecret(_ value: String, forAccount account: String) -> String? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "Credential value cannot be empty." }
+    private static func computeCredentialStatus(using store: any SecretStore) -> [ArtworkProviderID: Bool] {
+        var map: [ArtworkProviderID: Bool] = [:]
+        for id in ArtworkProviderID.allCases {
+            switch id {
+            case .local, .steamCDN, .libretroThumbnails, .userCustom:
+                map[id] = true
+            case .retroAchievements:
+                map[id] = store.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
+                    && store.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
+            case .steamGridDB:
+                map[id] = store.hasSecret(forAccount: KeychainAccount.steamGridDBAPIKey)
+            case .screenScraper:
+                map[id] = store.hasSecret(forAccount: KeychainAccount.screenScraperDevID)
+                    && store.hasSecret(forAccount: KeychainAccount.screenScraperDevPassword)
+                    && store.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
+                    && store.hasSecret(forAccount: KeychainAccount.screenScraperPassword)
+            case .igdb:
+                map[id] = store.hasSecret(forAccount: KeychainAccount.igdbClientID)
+                    && store.hasSecret(forAccount: KeychainAccount.igdbClientSecret)
+            }
+        }
+        return map
+    }
+
+    /// Validates ALL fields upfront before writing any item to Keychain so a missing field
+    /// never leaves an orphaned partial credential.
+    func saveSecrets(_ entries: [(account: String, value: String)]) -> String? {
+        var cleaned: [(account: String, value: String)] = []
+        cleaned.reserveCapacity(entries.count)
+        for entry in entries {
+            let trimmed = entry.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return "All required credential fields must be filled in."
+            }
+            cleaned.append((entry.account, trimmed))
+        }
         do {
-            try secretStore.setSecret(trimmed, forAccount: account)
+            for item in cleaned {
+                try secretStore.setSecret(item.value, forAccount: item.account)
+            }
+            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             credentialsRevision += 1
             return nil
         } catch {
@@ -446,11 +502,16 @@ final class AppState {
         }
     }
 
+    func saveSecret(_ value: String, forAccount account: String) -> String? {
+        saveSecrets([(account: account, value: value)])
+    }
+
     func deleteSecrets(forAccounts accounts: [String]) -> String? {
         do {
             for account in accounts {
                 try secretStore.deleteSecret(forAccount: account)
             }
+            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             credentialsRevision += 1
             return nil
         } catch {
@@ -460,7 +521,10 @@ final class AppState {
 
     func refreshArtworkCacheUsage() async {
         guard let artworkManager else { return }
-        artworkCacheBytes = await artworkManager.cacheDiskUsageBytes()
+        let usage = await artworkManager.cacheDiskUsage()
+        artworkAutomatedCacheBytes = usage.automatedBytes
+        artworkCustomOverrideBytes = usage.customOverrideBytes
+        unhydratedRemoteArtworkCount = await artworkManager.unhydratedRemoteArtworkCount()
     }
 
     func clearArtworkCache() async {
@@ -472,6 +536,16 @@ final class AppState {
         } catch {
             self.errorMessage = "Could not clear artwork cache: \(error.localizedDescription)"
         }
+    }
+
+    func hydrateClearedRemoteArtwork() async -> Int {
+        guard let artworkManager else { return 0 }
+        isHydratingArtwork = true
+        defer { isHydratingArtwork = false }
+        let restored = await artworkManager.hydrateClearedRemoteArtwork()
+        await reloadFromDatabase()
+        await refreshArtworkCacheUsage()
+        return restored
     }
 
     func dismissError() {

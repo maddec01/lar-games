@@ -22,13 +22,14 @@ struct PlatformGlyphView: View {
     let system: PlatformSystem
     var size: CGFloat = 15
     var color: Color? = nil
+    var allowCustomPack: Bool = true
 
     @Environment(\.consoleArtPackPath) private var customPackPath
     @State private var customImage: NSImage?
 
     var body: some View {
         Group {
-            if let customImage {
+            if allowCustomPack, let customImage {
                 Image(nsImage: customImage)
                     .resizable()
                     .interpolation(.high)
@@ -39,8 +40,8 @@ struct PlatformGlyphView: View {
                 vectorGlyph
             }
         }
-        .task(id: "\(system.rawValue)|\(customPackPath ?? "builtin")|\(Int(size))") {
-            guard let packRoot = customPackPath, !packRoot.isEmpty else {
+        .task(id: "\(system.rawValue)|\(allowCustomPack ? (customPackPath ?? "builtin") : "disabled")|\(Int(size))") {
+            guard allowCustomPack, let packRoot = customPackPath, !packRoot.isEmpty else {
                 customImage = nil
                 return
             }
