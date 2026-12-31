@@ -292,7 +292,37 @@ public actor SaveVaultManager {
             }
         }
 
+        // Reject symlinked destination root OR symlinked destination `blobs`/`manifests` subdirs BEFORE writing!
+        var newRootStat = stat()
+        if Darwin.lstat(newURL.path, &newRootStat) == 0 {
+            let newRootType = newRootStat.st_mode & S_IFMT
+            if newRootType == S_IFLNK {
+                throw DurableIOError.symlinkRejected(path: newURL.path)
+            }
+            guard newRootType == S_IFDIR else {
+                throw DurableIOError.openFailed(path: newURL.path, errno: ENOTDIR)
+            }
+        } else if errno != ENOENT {
+            throw DurableIOError.openFailed(path: newURL.path, errno: errno)
+        }
+        for sub in ["blobs", "manifests"] {
+            let subPath = newURL.appendingPathComponent(sub).path
+            var subSt = stat()
+            if Darwin.lstat(subPath, &subSt) == 0 {
+                let stype = subSt.st_mode & S_IFMT
+                if stype == S_IFLNK {
+                    throw DurableIOError.symlinkRejected(path: subPath)
+                }
+                guard stype == S_IFDIR else {
+                    throw DurableIOError.openFailed(path: subPath, errno: ENOTDIR)
+                }
+            } else if errno != ENOENT {
+                throw DurableIOError.openFailed(path: subPath, errno: errno)
+            }
+        }
+
         try DurableFileIO.createDirectoryDurably(at: newURL, mode: 0o755)
+        let canonicalNewRoot = URL(fileURLWithPath: newURL.path).resolvingSymlinksInPath().standardizedFileURL.path
         var migratedCount = 0
 
         // Helper that walks recursively WITHOUT skipping hidden files (catching `.icloud` stubs, symlinks
@@ -340,7 +370,7 @@ public actor SaveVaultManager {
             return found
         }
 
-        // 1. Copy and SHA-256 verify ALL blobs from oldRoot
+        // 1. Copy and SHA-256 verify ALL blobs from oldRoot (verifying zero symlinks inside destination!)
         let oldBlobs = oldRoot.appendingPathComponent("blobs", isDirectory: true)
         for (_, item) in try collectAllFilesStrictly(in: oldBlobs) {
             let sha = item.lastPathComponent
@@ -349,15 +379,22 @@ public actor SaveVaultManager {
             guard actual == sha else {
                 throw SaveVaultError.corruptedBlob(sha256: sha, actual: actual)
             }
+            _ = try DurableFileIO.validatedFileURL(
+                relativePath: "blobs/\(String(sha.prefix(2)))/\(sha)",
+                insideCanonicalRoot: canonicalNewRoot
+            )
             try storeBlobDurably(data: data, sha256: sha, inRoot: newURL)
             _ = try loadAndVerifyBlob(sha256: sha, fromRoot: newURL)
             migratedCount += 1
         }
 
-        // 2. Copy ALL manifests durably
+        // 2. Copy ALL manifests durably (verifying zero symlinks inside destination!)
         let oldManifests = oldRoot.appendingPathComponent("manifests", isDirectory: true)
         for (rel, item) in try collectAllFilesStrictly(in: oldManifests) {
-            let dest = newURL.appendingPathComponent("manifests/\(rel)", isDirectory: false)
+            let dest = try DurableFileIO.validatedFileURL(
+                relativePath: "manifests/\(rel)",
+                insideCanonicalRoot: canonicalNewRoot
+            )
             let data = try Data(contentsOf: item)
             try DurableFileIO.atomicWriteDurable(data, to: dest, mode: 0o644)
             migratedCount += 1
@@ -420,6 +457,12 @@ public actor SaveVaultManager {
         }
         guard !savePlan.specs.isEmpty else {
             throw SaveVaultError.noSaveRootsConfigured
+        }
+        var seenPlanRootIDs: Set<String> = []
+        for spec in savePlan.specs {
+            if !seenPlanRootIDs.insert(spec.rootID).inserted {
+                throw SaveVaultError.duplicateSaveRootID(rootID: spec.rootID)
+            }
         }
 
         let lockOwner = "snapshot-\(UUID().uuidString.lowercased())"
@@ -677,7 +720,11 @@ public actor SaveVaultManager {
             specByRootID[spec.rootID] = spec
         }
         var approvedRoots: [ApprovedRestoreRoot] = []
+        var seenManifestRootIDs: Set<String> = []
         for root in manifest.roots {
+            if !seenManifestRootIDs.insert(root.rootID).inserted {
+                throw SaveVaultError.duplicateSaveRootID(rootID: root.rootID)
+            }
             if root.status == .unavailable { continue }
             guard let spec = specByRootID[root.rootID] else {
                 throw SaveVaultError.unapprovedSaveRoot(rootID: root.rootID)
@@ -1268,6 +1315,12 @@ public actor SaveVaultManager {
             }
             approvedByID[spec.rootID] = spec
         }
+        var seenUndoRootIDs: Set<String> = []
+        for root in undoSet.roots {
+            if !seenUndoRootIDs.insert(root.rootID).inserted {
+                throw SaveVaultError.duplicateSaveRootID(rootID: root.rootID)
+            }
+        }
         let resolvedRoots: [(root: SaveUndoRootInfo, targetPath: String, globPatterns: [String])] = try undoSet.roots.map { root in
             if approvedSavePlan != nil {
                 guard let spec = approvedByID[root.rootID] else {
@@ -1818,7 +1871,7 @@ public actor SaveVaultManager {
         var stillOfflinePromotion = 0
         var cleanedTerminal = 0
         var corruptedJournal = 0
-        var unidentifiableCorruptDir: String?
+        var barrierReason: String?
         var seenCorruptLockOwners: Set<String> = []
 
         for recoveryDir in entries {
@@ -1827,7 +1880,7 @@ public actor SaveVaultManager {
                 let code = errno
                 if code == ENOENT { continue }
                 corruptedJournal += 1
-                unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                barrierReason = "Corrupted or unreadable recovery directory (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
                 continue
             }
             guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { continue }
@@ -1843,7 +1896,7 @@ public actor SaveVaultManager {
                     discardedPreparing += 1
                 } else {
                     corruptedJournal += 1
-                    unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                    barrierReason = "Unreadable save recovery directory (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
                 }
                 continue
             }
@@ -1867,10 +1920,10 @@ public actor SaveVaultManager {
                         seenCorruptLockOwners.insert(corruptOwner)
                     } catch {
                         // Could not lock game/shared container (e.g. another game currently holds it) -> fail CLOSED globally!
-                        unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                        barrierReason = "Corrupted save recovery journal (\(recoveryDir.lastPathComponent)) could not acquire its game lock — launches and vault mutations paused."
                     }
                 } else {
-                    unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                    barrierReason = "Corrupted save recovery journal (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
                 }
                 continue
             }
@@ -1907,14 +1960,21 @@ public actor SaveVaultManager {
                     } catch {
                         // Could not acquire recovery lock -> engage global safety barrier instead of leaving unprotected!
                         deferredApplying += 1
-                        unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                        barrierReason = "Pending save recovery (\(recoveryDir.lastPathComponent)) is waiting on an active lock — launches and vault mutations paused."
                         continue
                     }
                 }
 
-                // Re-check after `await` in case the recovery dir was already resolved.
-                guard fm.fileExists(atPath: journalURL.path) else {
-                    await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
+                // Re-check via POSIX `lstat` after `await`: release lock ONLY on confirmed `ENOENT`!
+                // If access failed mid-pass (e.g. `EACCES`), KEEP the recovery lock & engage the barrier!
+                var postLockStat = stat()
+                if Darwin.lstat(journalURL.path, &postLockStat) != 0 {
+                    if errno == ENOENT {
+                        await sessionMonitor.releaseExternalLock(ownerID: lockOwner)
+                    } else {
+                        corruptedJournal += 1
+                        barrierReason = "Save recovery journal (\(recoveryDir.lastPathComponent)) became unreadable — launches and vault mutations paused."
+                    }
                     continue
                 }
 
@@ -1970,7 +2030,7 @@ public actor SaveVaultManager {
                     }
                 } else {
                     corruptedJournal += 1
-                    unidentifiableCorruptDir = recoveryDir.lastPathComponent
+                    barrierReason = "Corrupted undo commit record (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
                 }
             }
         }
@@ -1983,10 +2043,8 @@ public actor SaveVaultManager {
         activeCorruptLockOwners = seenCorruptLockOwners
 
         lastCorruptedJournalCount = corruptedJournal
-        if let badDir = unidentifiableCorruptDir {
-            await sessionMonitor.setGlobalVaultRecoveryBarrier(
-                "Corrupted save recovery journal (\(badDir)) — launches and vault mutations paused to protect saves."
-            )
+        if let reason = barrierReason {
+            await sessionMonitor.setGlobalVaultRecoveryBarrier(reason)
         } else {
             await sessionMonitor.setGlobalVaultRecoveryBarrier(nil)
         }

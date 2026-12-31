@@ -426,6 +426,8 @@ struct AchievementsAndSaveVaultTests {
                 "-Hc/tmp/evil-host-grouped.cfg",
                 "-vHc", "/tmp/evil-host-next.cfg",
                 "-s", "--", "-c", "/tmp/evil-after-s-dashdash.cfg",
+                "-M", "--", "-c", "/tmp/evil-after-M-dashdash.cfg",
+                "--save", "--", "-c", "/tmp/evil-after-long-dashdash.cfg",
                 "--conf=/tmp/evil2.cfg",
                 "--ap=/tmp/evil-abbrev.cfg",
                 "--app", "/tmp/evil-abbrev-next.cfg",
@@ -1038,20 +1040,21 @@ struct AchievementsAndSaveVaultTests {
         let customLink = root.appendingPathComponent("CustomLink")
         try FileManager.default.createSymbolicLink(atPath: customLink.path, withDestinationPath: symTargetA.path)
 
-        let leafSaves = customLink.appendingPathComponent("Saves", isDirectory: true)
+        let leafSaves = customLink.appendingPathComponent("SaveLeaf", isDirectory: true)
+        let leafSavesTypedLower = customLink.appendingPathComponent("saveleaf", isDirectory: true)
         try FileManager.default.createDirectory(at: leafSaves, withIntermediateDirectories: true)
         try Data("precious-leaf".utf8).write(to: leafSaves.appendingPathComponent("hero.sav"))
-        let leafPlanBefore = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSaves.path, symTargetA.appendingPathComponent("Saves").path]))
+        let leafPlanBefore = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSavesTypedLower.path, symTargetA.appendingPathComponent("SaveLeaf").path]))
         #expect(leafPlanBefore.specs.count == 1) // Alias deduplicated cleanly!
         guard case let .created(leafSnap) = try await vault.createSnapshot(gameID: gameB.id, savePlan: leafPlanBefore, trigger: .manual, settleMilliseconds: 0) else {
             Issue.record("Leaf snap failed")
             return
         }
         try FileManager.default.removeItem(at: leafSaves)
-        let leafPlanAfterDelete = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSaves.path]))
+        let leafPlanAfterDelete = await resolver.resolve(for: gameB.game, installation: nil, override: GameOverride(gameID: gameB.id, customSavePaths: [leafSavesTypedLower.path]))
         #expect(leafPlanBefore.specs[0].rootID == leafPlanAfterDelete.specs[0].rootID)
         _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: leafPlanAfterDelete)
-        #expect(try String(contentsOf: leafSaves.appendingPathComponent("hero.sav"), encoding: .utf8) == "precious-leaf")
+        #expect(try String(contentsOf: leafSavesTypedLower.appendingPathComponent("hero.sav"), encoding: .utf8) == "precious-leaf")
 
         let idBeforeRetarget = SaveRootIDGenerator.customRootID(expandedPath: customLink.path)
         try FileManager.default.removeItem(at: customLink)
@@ -1062,11 +1065,14 @@ struct AchievementsAndSaveVaultTests {
         let idMacB = SaveRootIDGenerator.customRootID(expandedPath: "/Users/bob/MySaves", homeDirectory: URL(fileURLWithPath: "/Users/bob"))
         #expect(idMacA == idMacB)
 
-        // Programmatic duplicate rootID throws cleanly instead of trapping!
+        // Programmatic duplicate rootID throws cleanly in createSnapshot AND restoreSnapshot instead of trapping!
         let dupPlan = ResolvedSavePlan(gameID: gameB.id, specs: [
             SavePathSpec(rootID: "dup", path: symTargetA.path, isolation: .gameScoped),
             SavePathSpec(rootID: "dup", path: symTargetB.path, isolation: .gameScoped),
         ])
+        await #expect(throws: SaveVaultError.self) {
+            _ = try await vault.createSnapshot(gameID: gameB.id, savePlan: dupPlan, trigger: .manual, settleMilliseconds: 0)
+        }
         await #expect(throws: SaveVaultError.self) {
             _ = try await vault.restoreSnapshot(leafSnap, approvedSavePlan: dupPlan)
         }
@@ -1105,6 +1111,16 @@ struct AchievementsAndSaveVaultTests {
             _ = try await vault.migrateVaultRoot(to: newDest)
         }
         #expect(await vault.currentVaultRoot() == symVault)
+
+        // Symlinked destination `manifests` directory MUST be rejected before writing any migrated files!
+        await vault.setVaultRoot(prevVault)
+        let symDestVault = root.appendingPathComponent("SymDestVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: symDestVault, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: symDestVault.appendingPathComponent("manifests").path, withDestinationPath: outsideDir.path)
+        await #expect(throws: DurableIOError.self) {
+            _ = try await vault.migrateVaultRoot(to: symDestVault)
+        }
+        #expect(await vault.currentVaultRoot() == prevVault)
 
         // Evicted `.icloud` blob inside source vault MUST also fail migration before switching!
         await vault.setVaultRoot(prevVault)

@@ -70,15 +70,22 @@ public enum SaveRootIDGenerator: Sendable {
         // 1. Deleting a leaf save folder under a symlinked parent (`Link/Saves`) keeps the SAME rootID (restorable!).
         // 2. Retargeting a custom symlink (`Link -> B`) produces a NEW rootID (blocking cross-folder overwrites!).
         // 3. Normalizing the user's home prefix to `~` keeps `~/...` custom paths portable across Macs!
+        // 4. Canonical NFC Unicode + case-folding on case-insensitive volumes (default macOS APFS) guarantees
+        //    typed case (`Link/saveleaf` vs on-disk `SaveLeaf`) hashes identically before and after leaf deletion!
         let resolved = DurableFileIO.resolveDeepestExistingPath(expandedPath)
         let resolvedHome = DurableFileIO.resolveDeepestExistingPath(homeDirectory.path)
-        let portableKey: String
+        var portableKey: String
         if resolved == resolvedHome {
             portableKey = "~"
         } else if resolved.hasPrefix(resolvedHome + "/") {
             portableKey = "~" + String(resolved.dropFirst(resolvedHome.count))
         } else {
             portableKey = resolved
+        }
+        portableKey = portableKey.precomposedStringWithCanonicalMapping
+        let existingAnchor = DurableFileIO.deepestExistingAncestor(of: resolved)
+        if !DurableFileIO.isVolumeCaseSensitive(forPath: existingAnchor) {
+            portableKey = portableKey.lowercased()
         }
         let hash = DurableFileIO.sha256Data(Data(portableKey.utf8)).prefix(12)
         return "custom-\(hash)"
@@ -223,8 +230,7 @@ public enum DurableFileIO: Sendable {
     }
 
     /// Resolves symlinks on the deepest existing ancestor of `rawPath` via POSIX `realpath`,
-    /// then appends any non-existent trailing path components. Unlike `URL.resolvingSymlinksInPath()`,
-    /// this produces the exact same canonical path even after a leaf save directory is deleted!
+    /// then appends any non-existent trailing path components.
     public static func resolveDeepestExistingPath(_ rawPath: String) -> String {
         let normalized = lexicallyNormalizePath(rawPath)
         let comps = normalized.split(separator: "/").map(String.init)
@@ -245,6 +251,22 @@ public enum DurableFileIO: Sendable {
             prefixCount -= 1
         }
         return normalized
+    }
+
+    /// Returns the deepest existing ancestor path of `rawPath` (falling back to `"/"`).
+    public static func deepestExistingAncestor(of rawPath: String) -> String {
+        let normalized = lexicallyNormalizePath(rawPath)
+        let comps = normalized.split(separator: "/").map(String.init)
+        var prefixCount = comps.count
+        while prefixCount > 0 {
+            let candidate = "/" + comps.prefix(prefixCount).joined(separator: "/")
+            var st = stat()
+            if Darwin.lstat(candidate, &st) == 0 {
+                return candidate
+            }
+            prefixCount -= 1
+        }
+        return "/"
     }
 
     /// Resolves symlinks (including intermediate symlinks) and detects BOTH unmounted `/Volumes/<Name>`

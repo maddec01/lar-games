@@ -1056,28 +1056,22 @@ public struct RetroArchRunner: GameRunner, Sendable {
     }
 
     /// Strips `-c`, attached `-c<path>`, grouped short flags containing `-c` (e.g. `-vc/path`,
-    /// `-Hc /path` per RetroArch's `getopt_long` short optstring), `--config`, `--appendconfig`,
+    /// `-Hc /path` per RetroArch 1.22.2's `getopt_long` short optstring), `--config`, `--appendconfig`,
     /// and their unambiguous GNU `getopt_long` prefixes (`--conf*`, `--ap*`) from user/profile extra
     /// arguments so they can never override Lar's isolated `0600` `RunTmp/<sessionId>/retroarch.cfg`.
+    /// Never stops scanning at `--` (because `romURL.path` is already passed before `extraArgs`, and
+    /// options like `-M -- -c /evil` or `--save -- -c /evil` would otherwise smuggle `-c` past `--`).
     private static func stripUnsafeConfigArgs(_ args: [String]) -> [String] {
-        // Exact RetroArch `getopt_long` short option table (`retroarch.c`):
-        // No-argument short flags that can precede `c` in a group:
-        let noArgShortFlags: Set<Character> = ["h", "v", "f", "D", "H", "V"]
-        // Short flags that consume an argument (either remaining chars in the same token or the next argv element):
-        let argShortFlags: Set<Character> = ["s", "S", "L", "C", "e", "U", "P", "F", "r", "R"]
+        // Exact RetroArch 1.22.2 `getopt_long` short option string: `hs:fvVS:A:U:DN:d:e:P:R:M:HC:F:L:r:c:`
+        let noArgShortFlags: Set<Character> = ["h", "f", "v", "V", "D", "H"]
+        let argShortFlags: Set<Character> = ["s", "S", "A", "U", "N", "d", "e", "P", "R", "M", "C", "F", "L", "r"]
         var result: [String] = []
         var i = 0
-        var endOfOptions = false
         while i < args.count {
             let arg = args[i]
-            if endOfOptions {
-                result.append(arg)
-                i += 1
-                continue
-            }
             if arg == "--" {
-                endOfOptions = true
-                result.append(arg)
+                // Drop bare `--` in extraArgs so a preceding option value or sentinel cannot disable filtering
+                // or confuse RetroArch's option parsing after `romURL.path`.
                 i += 1
                 continue
             }
@@ -1117,8 +1111,6 @@ public struct RetroArchRunner: GameRunner, Sendable {
                     } else if noArgShortFlags.contains(ch) {
                         safePrefix.append(ch)
                     } else {
-                        // Another short option that takes an argument consumes either the rest of `arg`
-                        // OR the next argv token (so `-s -- -c /evil` does NOT treat `--` as end-of-options!).
                         if argShortFlags.contains(ch) && idx == body.count - 1 {
                             consumesNextArgValue = true
                         }

@@ -284,10 +284,12 @@ struct SaveVaultView: View {
             if appState.corruptedRecoveryJournalCount > 0 || appState.globalVaultRecoveryBarrier != nil {
                 let cCount = max(1, appState.corruptedRecoveryJournalCount)
                 let jWord = cCount == 1 ? "journal" : "journals"
+                let bannerText = appState.globalVaultRecoveryBarrier
+                    ?? "\(cCount) unreadable restore recovery \(jWord) preserved in Application Support/Lar Games/RestoreRecovery. Launches and vault mutations are paused to protect saves."
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.octagon.fill")
                         .foregroundStyle(.red)
-                    Text("\(cCount) unreadable restore recovery \(jWord) preserved in Application Support/Lar Games/RestoreRecovery. Launches and vault mutations are paused to protect saves.")
+                    Text(bannerText)
                         .font(.caption.weight(.medium))
                     Spacer()
                     Button("Reveal in Finder") {
