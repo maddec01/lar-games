@@ -96,6 +96,8 @@ final class AppState {
     private static let artworkProvidersKey = "works.lar.games.artworkProviders"
     private static let customConsoleArtFolderKey = "works.lar.games.customConsoleArtFolder"
     private static let steamID64Key = "works.lar.games.steamID64"
+    private static let raHardcoreKey = "works.lar.games.raHardcore"
+    private static let saveVaultPathKey = "works.lar.games.saveVaultPath"
 
     let paths: LarGamesPaths
     let hostCapabilities: HostCapabilities
@@ -108,6 +110,10 @@ final class AppState {
     private var runtimeManager: RuntimeManager?
     private var runnerRegistry: RunnerRegistry?
     private var sessionMonitor: ProcessSessionMonitor?
+    private var achievementsService: AchievementsService?
+    private var savePathResolver: SavePathResolver?
+    private var saveVaultManager: SaveVaultManager?
+    private var previewSavePlansByGameID: [String: ResolvedSavePlan] = [:]
     private let steamClient: SteamWebAPIClient
     private var pendingRescan = false
 
@@ -156,6 +162,42 @@ final class AppState {
     var hasSteamWebAPIKey: Bool = false
     /// Incremented whenever Keychain credentials change so Settings UI refreshes cleanly.
     var credentialsRevision: Int = 0
+
+    // MARK: - Unified Achievements & Safe Save Vault State
+    var achievementFeed: [UnifiedAchievementFeedItem] = []
+    var achievementSummariesByGameID: [String: AchievementSummary] = [:]
+    var raSession: RetroAchievementsSessionInfo? = nil
+    var isSyncingAchievements: Bool = false
+    var achievementStatusMessage: String? = nil
+
+    var saveSnapshotsByGameID: [String: [SaveSnapshotRecord]] = [:]
+    var saveSnapshotCountsByGameID: [String: SaveSnapshotCountSummary] = [:]
+    var pendingLocalUndos: [PendingLocalUndoInfo] = []
+    var pendingRecoveryLockedGameIDs: Set<String> = []
+    var saveVaultStats: SaveVaultStats = SaveVaultStats(
+        vaultPath: LarGamesPaths.defaultLocal().defaultSaveVaultDirectory.path,
+        isAvailable: true,
+        blobCount: 0,
+        totalBytes: 0
+    )
+    var isPerformingSaveVaultOp: Bool = false
+    var saveVaultStatusMessage: String? = nil
+
+    var retroAchievementsHardcore: Bool {
+        didSet {
+            UserDefaults.standard.set(retroAchievementsHardcore, forKey: Self.raHardcoreKey)
+        }
+    }
+
+    var customSaveVaultPath: String? {
+        didSet {
+            if let path = customSaveVaultPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Self.saveVaultPathKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.saveVaultPathKey)
+            }
+        }
+    }
 
     var steamID64: String {
         didSet {
@@ -217,18 +259,22 @@ final class AppState {
         }()
         let savedConsoleArt = UserDefaults.standard.string(forKey: Self.customConsoleArtFolderKey)
         let savedSteamID = UserDefaults.standard.string(forKey: Self.steamID64Key) ?? ""
+        let savedRAHardcore = UserDefaults.standard.bool(forKey: Self.raHardcoreKey)
+        let savedVaultPath = UserDefaults.standard.string(forKey: Self.saveVaultPathKey)
 
         self.globalDisplayPolicy = savedPolicy
         self.gridAspectMode = savedAspect
         self.artworkProviderConfigs = savedConfigs
         self.customConsoleArtFolderPath = savedConsoleArt
         self.steamID64 = savedSteamID
+        self.retroAchievementsHardcore = savedRAHardcore
+        self.customSaveVaultPath = savedVaultPath
         self.providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
         self.hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
 
         let rtManager = RuntimeManager(paths: paths, hostCapabilities: hostCapabilities)
         self.runtimeManager = rtManager
-        self.runnerRegistry = RunnerRegistry(
+        let registry = RunnerRegistry(
             runtimeManager: rtManager,
             paths: paths,
             hostCapabilities: hostCapabilities,
@@ -239,6 +285,12 @@ final class AppState {
                 }
             }
         )
+        self.runnerRegistry = registry
+        self.savePathResolver = SavePathResolver(
+            runnerRegistry: registry,
+            manifestStore: .bundled(),
+            paths: paths
+        )
 
         do {
             let db = try SQLiteDatabase(path: paths.databaseURL.path)
@@ -247,7 +299,7 @@ final class AppState {
             self.scanner = LibraryScannerCoordinator(repository: repo)
             let cache = ArtworkDiskCache(rootDirectory: paths.artworkCacheDirectory)
             self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: secretStore)
-            self.sessionMonitor = ProcessSessionMonitor(
+            let monitor = ProcessSessionMonitor(
                 repository: repo,
                 runtimeManager: rtManager,
                 paths: paths,
@@ -257,7 +309,22 @@ final class AppState {
                         await self?.refreshActiveSessions()
                         await self?.reloadFromDatabase()
                     }
+                },
+                onSessionFinished: { [weak self] finishedSession in
+                    Task { @MainActor [weak self] in
+                        await self?.capturePostExitSnapshot(for: finishedSession)
+                    }
                 }
+            )
+            self.sessionMonitor = monitor
+            self.achievementsService = AchievementsService(secretStore: secretStore, repository: repo)
+            let effectiveVaultURL = savedVaultPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+                ?? paths.defaultSaveVaultDirectory
+            self.saveVaultManager = SaveVaultManager(
+                repository: repo,
+                sessionMonitor: monitor,
+                paths: paths,
+                vaultRootURL: effectiveVaultURL
             )
         } catch {
             self.errorMessage = "Could not open local library database: \(error.localizedDescription)"
@@ -279,7 +346,13 @@ final class AppState {
         previewHostCapabilities: HostCapabilities = HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 3, isAppleSilicon: true),
         previewRuntimeSummaries: [DetectedRuntimeSummary] = [],
         previewDepotDownloaderStatus: RuntimeStatus = .ready(version: "3.4.0", path: "/opt/homebrew/bin/DepotDownloader", source: .systemApplication),
-        previewActiveSessions: [ActiveSessionState] = []
+        previewActiveSessions: [ActiveSessionState] = [],
+        previewAchievements: [UnifiedAchievementFeedItem] = [],
+        previewRASession: RetroAchievementsSessionInfo? = nil,
+        previewSaveSnapshots: [String: [SaveSnapshotRecord]] = [:],
+        previewPendingLocalUndos: [PendingLocalUndoInfo] = [],
+        previewSaveVaultStats: SaveVaultStats? = nil,
+        previewSavePlans: [String: ResolvedSavePlan] = [:]
     ) {
         self.paths = .defaultLocal()
         self.hostCapabilities = previewHostCapabilities
@@ -294,6 +367,10 @@ final class AppState {
         self.runtimeManager = nil
         self.runnerRegistry = nil
         self.sessionMonitor = nil
+        self.achievementsService = nil
+        self.savePathResolver = nil
+        self.saveVaultManager = nil
+        self.previewSavePlansByGameID = previewSavePlans
         self.games = previewGames
         self.folders = previewFolders
         self.globalDisplayPolicy = displayPolicy
@@ -304,18 +381,34 @@ final class AppState {
         self.unhydratedRemoteArtworkCount = previewUnhydratedRemoteCount
         self.customConsoleArtFolderPath = customConsoleArtFolderPath
         self.steamID64 = ""
+        self.retroAchievementsHardcore = true
+        self.customSaveVaultPath = nil
         self.providerCredentialStatus = Self.computeCredentialStatus(using: memStore)
         self.hasSteamWebAPIKey = memStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
         self.runtimeSummaries = previewRuntimeSummaries
         self.depotDownloaderStatus = previewDepotDownloaderStatus
         self.activeSessionsByGameID = Dictionary(uniqueKeysWithValues: previewActiveSessions.map { ($0.gameID, $0) })
+        self.achievementFeed = previewAchievements
+        self.raSession = previewRASession
+        self.saveSnapshotsByGameID = previewSaveSnapshots
+        self.saveSnapshotCountsByGameID = previewSaveSnapshots.mapValues { list in
+            SaveSnapshotCountSummary(count: list.count, latestAt: list.first?.createdAt)
+        }
+        self.pendingLocalUndos = previewPendingLocalUndos
+        if let previewSaveVaultStats {
+            self.saveVaultStats = previewSaveVaultStats
+        }
     }
 
     func bootstrap() async {
-        // Reconcile any unfinished sessions BEFORE admitting launches!
+        // 1. Reconcile unfinished sessions FIRST before admitting launches OR running Save Vault recovery!
         await sessionMonitor?.startupReconcile()
+        // 2. Reconcile pending crash recoveries SECOND (after live sessions have reattached)!
+        await saveVaultManager?.reconcilePendingRecoveriesOnStartup()
         await refreshActiveSessions()
         await reloadFromDatabase()
+        await refreshAchievementsFromDB()
+        await refreshSaveVaultSummary()
         await refreshArtworkCacheUsage()
         await refreshRuntimes()
         await scanLibrary()
@@ -718,12 +811,14 @@ final class AppState {
     }
 
     func refreshActiveSessions() async {
-        guard let sessionMonitor else { return }
-        let live = await sessionMonitor.currentActiveSessions()
-        activeSessionsByGameID = Dictionary(
-            live.map { ($0.gameID, $0) },
-            uniquingKeysWith: { existing, _ in existing }
-        )
+        if let sessionMonitor {
+            let live = await sessionMonitor.currentActiveSessions()
+            activeSessionsByGameID = Dictionary(
+                live.map { ($0.gameID, $0) },
+                uniquingKeysWith: { existing, _ in existing }
+            )
+            pendingRecoveryLockedGameIDs = await sessionMonitor.pendingRecoveryLockedGameIDs()
+        }
     }
 
     func flushSessionTimestampsForTermination() async {
@@ -775,6 +870,14 @@ final class AppState {
         }
 
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
+        let credentialHandoff: RunnerCredentialHandoff?
+        if runner.id == .retroArch, let achievementsService {
+            credentialHandoff = await achievementsService.buildRetroArchCredentialHandoff(
+                hardcoreEnabled: retroAchievementsHardcore
+            )
+        } else {
+            credentialHandoff = nil
+        }
 
         do {
             let plan = try await runner.prepareLaunch(
@@ -783,7 +886,7 @@ final class AppState {
                 displayPolicy: requestedPolicy,
                 profile: mergedProfile,
                 override: libraryGame.override,
-                credentialHandoff: nil
+                credentialHandoff: credentialHandoff
             )
             _ = try await sessionMonitor.launch(plan: plan)
             await refreshActiveSessions()
@@ -1090,6 +1193,221 @@ final class AppState {
         return counts
             .map { (system: $0.key, count: $0.value) }
             .sorted { $0.system.displayName < $1.system.displayName }
+    }
+
+    // MARK: - Unified Achievements Actions
+
+    func refreshAchievementsFromDB() async {
+        if let achievementsService {
+            raSession = await achievementsService.currentRetroAchievementsSession()
+        }
+        guard let repository else { return }
+        do {
+            async let feed = repository.fetchUnifiedAchievementFeed()
+            async let summaries = repository.fetchAchievementSummariesByGameID()
+            self.achievementFeed = try await feed
+            self.achievementSummariesByGameID = try await summaries
+        } catch {
+            self.achievementStatusMessage = "Could not load achievements: \(error.localizedDescription)"
+        }
+    }
+
+    func loginRetroAchievements(username: String, password: String, webAPIKey: String?) async -> String? {
+        guard let achievementsService else {
+            return "Achievements service is unavailable in preview mode."
+        }
+        do {
+            let info = try await achievementsService.loginRetroAchievements(
+                username: username,
+                password: password,
+                webAPIKey: webAPIKey
+            )
+            raSession = info
+            credentialsRevision += 1
+            achievementStatusMessage = "Signed in to RetroAchievements as \(info.username)."
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    func signOutRetroAchievements() {
+        Task {
+            guard let achievementsService else { return }
+            try? await achievementsService.signOutRetroAchievements()
+            raSession = nil
+            credentialsRevision += 1
+            achievementStatusMessage = "Signed out of RetroAchievements and removed token from Keychain."
+        }
+    }
+
+    func syncAllAchievements() async {
+        guard let achievementsService, !isSyncingAchievements else { return }
+        isSyncingAchievements = true
+        defer { isSyncingAchievements = false }
+        let summary = await achievementsService.syncAll(games: games, steamID64: steamID64)
+        await reloadFromDatabase()
+        await refreshAchievementsFromDB()
+        var parts: [String] = []
+        if summary.steamGamesSynced > 0 { parts.append("\(summary.steamGamesSynced) Steam") }
+        if summary.raGamesSynced > 0 { parts.append("\(summary.raGamesSynced) RetroAchievements") }
+        if parts.isEmpty {
+            achievementStatusMessage = summary.warnings.first ?? "Sync completed with no new achievements found."
+        } else {
+            let promo = summary.promotedROMsCount > 0 ? " (\(summary.promotedROMsCount) ROM hash promoted)" : ""
+            achievementStatusMessage = "Synced \(summary.totalAchievementsUpserted) achievements across \(parts.joined(separator: " + "))\(promo)."
+        }
+    }
+
+    // MARK: - Safe Unified Save Vault Actions
+
+    func refreshSaveVaultSummary() async {
+        if let saveVaultManager {
+            saveVaultStats = await saveVaultManager.vaultStats()
+            pendingLocalUndos = await saveVaultManager.pendingLocalUndos()
+        }
+        if let sessionMonitor {
+            pendingRecoveryLockedGameIDs = await sessionMonitor.pendingRecoveryLockedGameIDs()
+        }
+        guard let repository else { return }
+        if let counts = try? await repository.fetchSaveSnapshotCountsByGameID() {
+            saveSnapshotCountsByGameID = counts
+        }
+    }
+
+    func resolveSavePlan(for libraryGame: LibraryGame) async -> ResolvedSavePlan {
+        if let previewPlan = previewSavePlansByGameID[libraryGame.id] {
+            return previewPlan
+        }
+        guard let savePathResolver else {
+            return ResolvedSavePlan(specs: [])
+        }
+        let inst = preferredInstallation(for: libraryGame)
+        let profile = profileStore.mergedProfile(for: libraryGame.game)
+        return await savePathResolver.resolve(
+            for: libraryGame.game,
+            installation: inst,
+            override: libraryGame.override,
+            profile: profile
+        )
+    }
+
+    func loadSaveSnapshots(for gameID: String) async {
+        guard let repository else { return }
+        if let snaps = try? await repository.fetchSaveSnapshots(gameID: gameID) {
+            saveSnapshotsByGameID[gameID] = snaps
+        }
+    }
+
+    func createManualSaveSnapshot(for libraryGame: LibraryGame, note: String? = nil) async {
+        guard let saveVaultManager, !isPerformingSaveVaultOp else { return }
+        isPerformingSaveVaultOp = true
+        defer { isPerformingSaveVaultOp = false }
+        let plan = await resolveSavePlan(for: libraryGame)
+        do {
+            let outcome = try await saveVaultManager.createSnapshot(
+                gameID: libraryGame.id,
+                savePlan: plan,
+                trigger: .manual,
+                note: note,
+                settleMilliseconds: 200
+            )
+            switch outcome {
+            case let .created(record):
+                saveVaultStatusMessage = "Captured \(record.fileCount) file(s) (\(Self.formatByteCount(record.totalBytes))) for \(libraryGame.game.title)."
+            case .unchanged:
+                saveVaultStatusMessage = "Saves for \(libraryGame.game.title) are unchanged since the latest snapshot."
+            }
+            await loadSaveSnapshots(for: libraryGame.id)
+            await refreshSaveVaultSummary()
+        } catch {
+            saveVaultStatusMessage = error.localizedDescription
+        }
+    }
+
+    func restoreSaveSnapshot(_ snapshot: SaveSnapshotRecord, for libraryGame: LibraryGame) async {
+        guard let saveVaultManager, !isPerformingSaveVaultOp else { return }
+        isPerformingSaveVaultOp = true
+        defer { isPerformingSaveVaultOp = false }
+        do {
+            let outcome = try await saveVaultManager.restoreSnapshot(snapshot)
+            let promoNote = outcome.promotedToVault
+                ? "Pre-Restore safety snapshot saved to vault."
+                : "Vault offline — local Pre-Restore Undo is ready and will promote automatically."
+            saveVaultStatusMessage = "Restored \(outcome.restoredFileCount) file(s) for \(libraryGame.game.title). \(promoNote)"
+            await loadSaveSnapshots(for: libraryGame.id)
+            await refreshSaveVaultSummary()
+        } catch {
+            saveVaultStatusMessage = error.localizedDescription
+            await refreshSaveVaultSummary()
+        }
+    }
+
+    func undoLastRestore(for libraryGame: LibraryGame) async {
+        guard let saveVaultManager, !isPerformingSaveVaultOp else { return }
+        isPerformingSaveVaultOp = true
+        defer { isPerformingSaveVaultOp = false }
+        do {
+            let outcome = try await saveVaultManager.undoLastRestore(
+                for: libraryGame.id,
+                gameTitle: libraryGame.game.title
+            )
+            let conflictNote = outcome.preservedConflictPaths.isEmpty
+                ? ""
+                : " Preserved \(outcome.preservedConflictPaths.count) externally modified file(s)."
+            saveVaultStatusMessage = "Undid last restore for \(libraryGame.game.title) (restored \(outcome.restoredFileCount), removed \(outcome.deletedCreatedFileCount)).\(conflictNote)"
+            await loadSaveSnapshots(for: libraryGame.id)
+            await refreshSaveVaultSummary()
+        } catch {
+            saveVaultStatusMessage = error.localizedDescription
+        }
+    }
+
+    func setCustomSaveVaultPath(_ path: String) async {
+        customSaveVaultPath = path
+        await saveVaultManager?.setVaultRoot(URL(fileURLWithPath: path, isDirectory: true))
+        await retryPendingVaultPromotions()
+        await refreshSaveVaultSummary()
+    }
+
+    func useICloudSaveVault() async {
+        let iCloudBase = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Lar Games Vault", isDirectory: true)
+        await setCustomSaveVaultPath(iCloudBase.path)
+        saveVaultStatusMessage = "Save Vault set to iCloud Drive (`Lar Games Vault`). SQLite & recovery journals stay strictly local."
+    }
+
+    func useDefaultLocalSaveVault() async {
+        customSaveVaultPath = nil
+        await saveVaultManager?.setVaultRoot(paths.defaultSaveVaultDirectory)
+        await retryPendingVaultPromotions()
+        await refreshSaveVaultSummary()
+        saveVaultStatusMessage = "Save Vault reset to local Application Support."
+    }
+
+    func retryPendingVaultPromotions() async {
+        guard let saveVaultManager else { return }
+        let report = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
+        if report.promotedPendingCount > 0 {
+            saveVaultStatusMessage = "Promoted \(report.promotedPendingCount) pending pre-restore snapshot(s) to Save Vault."
+        }
+        await refreshSaveVaultSummary()
+    }
+
+    private func capturePostExitSnapshot(for session: PlaySessionRecord) async {
+        guard let saveVaultManager,
+              let libraryGame = games.first(where: { $0.id == session.gameID }) else { return }
+        let plan = await resolveSavePlan(for: libraryGame)
+        guard !plan.specs.isEmpty else { return }
+        _ = try? await saveVaultManager.createSnapshot(
+            gameID: libraryGame.id,
+            savePlan: plan,
+            trigger: .postExit,
+            note: "Automatic post-exit snapshot",
+            settleMilliseconds: 500
+        )
+        await loadSaveSnapshots(for: libraryGame.id)
+        await refreshSaveVaultSummary()
     }
 
     var filteredGames: [LibraryGame] {

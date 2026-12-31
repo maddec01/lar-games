@@ -517,17 +517,9 @@ struct MainWindowView: View {
                 .focusEffectDisabled()
                 .focused($activeFocus, equals: .library)
             case .achievements:
-                ContentUnavailableView(
-                    "Unified Achievements",
-                    systemImage: "trophy",
-                    description: Text("Steam Achievements and RetroAchievements (including Hardcore mode) will appear here once connected.")
-                )
+                AchievementsView(appState: appState)
             case .saveVault:
-                ContentUnavailableView(
-                    "Unified Save Vault",
-                    systemImage: "externaldrive.badge.checkmark",
-                    description: Text("Automatic save snapshots and one-click rollback across your Macs are coming soon.")
-                )
+                SaveVaultView(appState: appState)
             case .runtimes:
                 RuntimesView(appState: appState)
             }
