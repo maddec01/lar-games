@@ -174,6 +174,15 @@ public enum PathConfinement: Sendable {
 
         return currentPath == rootPath || currentPath.hasPrefix(rootPrefix)
     }
+
+    /// Returns `true` ONLY when `url` (after resolving all symlinks and standardizing) is equal to
+    /// or strictly inside `canonicalRoot`.
+    public static func isContained(_ url: URL, inside canonicalRoot: URL) -> Bool {
+        let rootPath = canonicalRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let targetPath = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return targetPath == rootPath || targetPath.hasPrefix(rootPrefix)
+    }
 }
 
 public struct CodeSignCheckResult: Sendable, Equatable {
@@ -381,12 +390,12 @@ public actor RuntimeManager {
         "com.apple.security.custom-x18-abi-toggle",
     ]
 
-    public let paths: LarGamesPaths
+    public private(set) var paths: LarGamesPaths
     public let hostCapabilities: HostCapabilities
     private let codeSignVerifier: any CodeSignVerifying
     private let protiumRuntimeOverridePath: String?
     private let applicationsDirectory: URL
-    private let retroArchCoresDirectory: URL
+    private let explicitRetroArchCoresDirectory: URL?
     /// Reference-counted active-session pins: canonical runtime path -> set of owning sessionIDs.
     private var pinnedSessionsByPath: [String: Set<String>] = [:]
 
@@ -436,15 +445,152 @@ public actor RuntimeManager {
         codeSignVerifier: any CodeSignVerifying = SystemCodeSignVerifier(),
         protiumRuntimeOverridePath: String? = nil,
         applicationsDirectory: URL = URL(fileURLWithPath: "/Applications", isDirectory: true),
-        retroArchCoresDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
+        retroArchCoresDirectory: URL? = nil
     ) {
         self.paths = paths
         self.hostCapabilities = hostCapabilities
         self.codeSignVerifier = codeSignVerifier
         self.protiumRuntimeOverridePath = protiumRuntimeOverridePath
         self.applicationsDirectory = applicationsDirectory
-        self.retroArchCoresDirectory = retroArchCoresDirectory
+        self.explicitRetroArchCoresDirectory = retroArchCoresDirectory
+    }
+
+    public func updatePaths(_ newPaths: LarGamesPaths) {
+        self.paths = newPaths
+    }
+
+    /// Primary destination directory where Lar Games installs RetroArch cores (`<portableRoot>/Cores`
+    /// when a portable drive is configured, or standard `~/Library/Application Support/RetroArch/cores`).
+    public func effectiveRetroArchCoresDirectory() -> URL {
+        explicitRetroArchCoresDirectory ?? paths.retroArchCoresDirectory
+    }
+
+    /// Anchor root for all Lar-managed runtimes & portable cores: the selected portable folder when
+    /// configured, otherwise Lar Games' Application Support root. Every discovery, installation,
+    /// rollback, and uninstall check is anchored here so a symlinked `Runtimes/` or `Cores/` parent
+    /// directory on a portable drive can never escape outside the user's chosen root.
+    private var storageAnchorRoot: URL {
+        paths.customRuntimesRoot ?? paths.applicationSupportRoot
+    }
+
+    private nonisolated static func isRealNonSymlinkEntry(at url: URL, fileManager fm: FileManager = .default) -> Bool {
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return true }
+        return (attrs[.type] as? FileAttributeType) != .typeSymbolicLink
+    }
+
+    private func isDirectoryAnchored(_ dir: URL, fileManager fm: FileManager = .default) -> Bool {
+        guard Self.isRealNonSymlinkEntry(at: dir, fileManager: fm) else { return false }
+        return PathConfinement.isContained(dir, inside: storageAnchorRoot)
+    }
+
+    /// Resolves a libretro core by checking the active portable/configured cores folder first,
+    /// then falling back to standard `~/Library/Application Support/RetroArch/cores`.
+    /// Enforces canonical containment inside both the cores directory AND the selected portable root
+    /// (rejecting symlinked `Cores/` parent directories or escaping core symlinks without falling back).
+    public func resolveRetroArchCorePath(coreName: String) -> URL? {
+        guard (try? Self.validateSafePathSegment(coreName)) != nil else { return nil }
+        let fm = FileManager.default
+        let primaryDir = effectiveRetroArchCoresDirectory()
+        if paths.isUsingCustomRuntimesRoot {
+            guard paths.isCustomRuntimesRootAvailable else { return nil }
+            if fm.fileExists(atPath: primaryDir.path) || !Self.isRealNonSymlinkEntry(at: primaryDir, fileManager: fm) {
+                guard isDirectoryAnchored(primaryDir, fileManager: fm) else { return nil }
+            }
+        }
+        let primaryCandidate = primaryDir.appendingPathComponent(coreName)
+        if (try? fm.attributesOfItem(atPath: primaryCandidate.path)) != nil {
+            // An entry exists in the configured cores folder: either it is safely contained and regular,
+            // or it is a tampered/escaping symlink (in which case refuse to fall back!).
+            guard let safe = Self.containedRegularFile(named: coreName, inside: primaryDir, fileManager: fm) else {
+                return nil
+            }
+            if paths.isUsingCustomRuntimesRoot && !PathConfinement.isContained(safe, inside: storageAnchorRoot) {
+                return nil
+            }
+            return safe
+        }
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return nil
+        }
+        let standardDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
+        if standardDir.path != primaryDir.path,
+           let safe = Self.containedRegularFile(named: coreName, inside: standardDir, fileManager: fm) {
+            return safe
+        }
+        return nil
+    }
+
+    private nonisolated static func containedRegularFile(named fileName: String, inside directory: URL, fileManager fm: FileManager) -> URL? {
+        let candidate = directory.appendingPathComponent(fileName)
+        guard fm.fileExists(atPath: candidate.path) else { return nil }
+        let canonicalDir = directory.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalFile = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard PathConfinement.isContained(canonicalFile, inside: canonicalDir) else { return nil }
+        guard let attrs = try? fm.attributesOfItem(atPath: canonicalFile.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular
+        else { return nil }
+        return canonicalFile
+    }
+
+    private nonisolated static func isManagedPathContained(_ resolvedPath: URL, inside managedRoot: URL) -> Bool {
+        let canonicalRoot = managedRoot.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalTarget = resolvedPath.resolvingSymlinksInPath().standardizedFileURL
+        return PathConfinement.isContained(canonicalTarget, inside: canonicalRoot)
+    }
+
+    /// Expected Developer ID Team IDs for signed managed/portable emulators (prevents tampered portable drives
+    /// from supplying forged RetroArch/Dolphin bundles that receive session tokens or execute code).
+    private nonisolated static func expectedTeamID(forManagedID managedID: String) -> String? {
+        switch managedID {
+        case "retroarch": return RuntimeUpdateService.retroArchExpectedTeamID
+        case "dolphin": return RuntimeUpdateService.dolphinExpectedTeamID
+        default: return nil
+        }
+    }
+
+    /// Verifies canonical containment AND Developer ID Team signature (for RetroArch & Dolphin) on a
+    /// managed/portable runtime before activation or credential handoff.
+    public func verifyManagedEmulatorIntegrity(appPath: String, managedID: String) async -> CodeSignCheckResult? {
+        guard let expectedTeam = Self.expectedTeamID(forManagedID: managedID) else { return nil }
+        return await codeSignVerifier.verifyBinary(
+            atPath: appPath,
+            expectedTeamID: expectedTeam,
+            requiredEntitlements: []
+        )
+    }
+
+    /// Scans a candidate portable folder (e.g. `/Volumes/PORTABLE/LarGames`) to summarize already-installed
+    /// emulators and RetroArch cores for plug-and-play setup on another Mac.
+    public nonisolated static func inspectPortableFolder(at root: URL) -> PortableDriveInspection {
+        let fm = FileManager.default
+        let runtimesDir = root.appendingPathComponent("Runtimes", isDirectory: true)
+        let coresDir = root.appendingPathComponent("Cores", isDirectory: true)
+        let saveVaultDir = root.appendingPathComponent("SaveVault", isDirectory: true)
+
+        var foundRuntimes: [String] = []
+        for (id, label) in [
+            ("retroarch", "RetroArch"),
+            ("ppsspp", "PPSSPP"),
+            ("dolphin", "Dolphin"),
+            ("depotdownloader-arm64", "Steam Download Helper"),
+        ] {
+            let current = runtimesDir.appendingPathComponent("\(id)/current", isDirectory: true)
+            if fm.fileExists(atPath: current.path) {
+                let resolved = current.resolvingSymlinksInPath()
+                let ver = resolved.lastPathComponent
+                foundRuntimes.append(ver.isEmpty ? label : "\(label) \(ver)")
+            }
+        }
+        let coreCount = ((try? fm.contentsOfDirectory(atPath: coresDir.path)) ?? [])
+            .filter { $0.hasSuffix("_libretro.dylib") }.count
+        let hasSaveVault = fm.fileExists(atPath: saveVaultDir.path)
+        return PortableDriveInspection(
+            rootPath: root.path,
+            foundRuntimes: foundRuntimes,
+            coreCount: coreCount,
+            hasSaveVault: hasSaveVault
+        )
     }
 
     /// Reference-counted pin tied to a specific `sessionID` so two concurrent sessions sharing a runtime
@@ -554,15 +700,28 @@ public actor RuntimeManager {
 
     public func resolveEmulatorApp(names: [String], managedID: String) -> RuntimeStatus {
         let fm = FileManager.default
-        let managedCurrent = paths.runtimesDirectory
-            .appendingPathComponent("\(managedID)/current", isDirectory: true)
-        if fm.fileExists(atPath: managedCurrent.path) {
-            // Resolve symlink BEFORE calling `contentsOfDirectory` so macOS enumerates the versioned target dir!
-            let resolvedCurrent = managedCurrent.resolvingSymlinksInPath()
-            if let apps = try? fm.contentsOfDirectory(at: resolvedCurrent, includingPropertiesForKeys: nil),
-               let app = apps.first(where: { $0.pathExtension.lowercased() == "app" && Self.hasBundleExecutable(at: $0) }) {
-                let ver = Self.bundleShortVersion(at: app) ?? resolvedCurrent.lastPathComponent
-                return .ready(version: ver, path: app.path, source: .managed, isCodeSignVerified: false)
+        if paths.isCustomRuntimesRootAvailable {
+            let runtimesDir = paths.runtimesDirectory
+            let managedRuntimeRoot = runtimesDir.appendingPathComponent(managedID, isDirectory: true)
+            let managedCurrent = managedRuntimeRoot.appendingPathComponent("current", isDirectory: true)
+            if isDirectoryAnchored(runtimesDir, fileManager: fm),
+               isDirectoryAnchored(managedRuntimeRoot, fileManager: fm),
+               fm.fileExists(atPath: managedCurrent.path) {
+                // Enforce strict canonical containment inside BOTH `Runtimes/<managedID>/` AND the selected
+                // storage anchor root so a tampered portable drive cannot redirect parent or `.app` symlinks.
+                let resolvedCurrent = managedCurrent.resolvingSymlinksInPath()
+                if Self.isManagedPathContained(resolvedCurrent, inside: managedRuntimeRoot),
+                   PathConfinement.isContained(resolvedCurrent, inside: storageAnchorRoot),
+                   let apps = try? fm.contentsOfDirectory(at: resolvedCurrent, includingPropertiesForKeys: nil),
+                   let app = apps.first(where: {
+                       $0.pathExtension.lowercased() == "app"
+                           && Self.isManagedPathContained($0, inside: resolvedCurrent)
+                           && PathConfinement.isContained($0, inside: storageAnchorRoot)
+                           && Self.hasBundleExecutable(at: $0)
+                   }) {
+                    let ver = Self.bundleShortVersion(at: app) ?? resolvedCurrent.lastPathComponent
+                    return .ready(version: ver, path: app.path, source: .managed, isCodeSignVerified: false)
+                }
             }
         }
 
@@ -574,19 +733,31 @@ public actor RuntimeManager {
             }
         }
 
-        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications to launch games for this platform.")
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return .missing(guidance: "Portable drive is disconnected. Reconnect your drive to use your portable \(names.first ?? managedID) runtime.")
+        }
+        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications or let Lar Games install it automatically.")
     }
 
     public func resolveDepotDownloaderBinary() -> RuntimeStatus {
         let fm = FileManager.default
-        let managedLink = paths.runtimesDirectory
-            .appendingPathComponent("depotdownloader-arm64/current", isDirectory: true)
-        if fm.fileExists(atPath: managedLink.path) {
-            let resolvedDir = managedLink.resolvingSymlinksInPath()
-            let resolved = resolvedDir.appendingPathComponent("DepotDownloader")
-            if fm.isExecutableFile(atPath: resolved.path) {
-                let ver = resolvedDir.lastPathComponent.isEmpty ? "managed" : resolvedDir.lastPathComponent
-                return .ready(version: ver, path: resolved.path, source: .managed, isCodeSignVerified: false)
+        if paths.isCustomRuntimesRootAvailable {
+            let runtimesDir = paths.runtimesDirectory
+            let managedRuntimeRoot = runtimesDir.appendingPathComponent("depotdownloader-arm64", isDirectory: true)
+            let managedLink = managedRuntimeRoot.appendingPathComponent("current", isDirectory: true)
+            if isDirectoryAnchored(runtimesDir, fileManager: fm),
+               isDirectoryAnchored(managedRuntimeRoot, fileManager: fm),
+               fm.fileExists(atPath: managedLink.path) {
+                let resolvedDir = managedLink.resolvingSymlinksInPath()
+                let resolved = resolvedDir.appendingPathComponent("DepotDownloader")
+                if Self.isManagedPathContained(resolvedDir, inside: managedRuntimeRoot),
+                   PathConfinement.isContained(resolvedDir, inside: storageAnchorRoot),
+                   Self.isManagedPathContained(resolved, inside: resolvedDir),
+                   PathConfinement.isContained(resolved, inside: storageAnchorRoot),
+                   fm.isExecutableFile(atPath: resolved.path) {
+                    let ver = resolvedDir.lastPathComponent.isEmpty ? "managed" : resolvedDir.lastPathComponent
+                    return .ready(version: ver, path: resolved.path, source: .managed, isCodeSignVerified: false)
+                }
             }
         }
         for systemCandidate in ["/opt/homebrew/bin/DepotDownloader", "/usr/local/bin/DepotDownloader"] {
@@ -594,15 +765,25 @@ public actor RuntimeManager {
                 return .ready(version: "Homebrew", path: systemCandidate, source: .systemApplication, isCodeSignVerified: false)
             }
         }
-        return .missing(guidance: "Install DepotDownloader (`brew tap steamre/tools && brew install depotdownloader`) to download Windows Steam depots directly.")
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return .missing(guidance: "Portable drive is disconnected. Reconnect your drive to access the Windows game downloader.")
+        }
+        return .missing(guidance: "Lar Games can install the Windows Steam game downloader automatically in the background.")
     }
 
     public func installedRetroArchCoreNames() -> [String] {
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(atPath: retroArchCoresDirectory.path) else {
-            return []
+        var names: Set<String> = []
+        let primary = effectiveRetroArchCoresDirectory()
+        if let entries = try? fm.contentsOfDirectory(atPath: primary.path) {
+            for e in entries where e.hasSuffix("_libretro.dylib") { names.insert(e) }
         }
-        return entries.filter { $0.hasSuffix("_libretro.dylib") }.sorted()
+        let standard = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
+        if standard.path != primary.path, let entries = try? fm.contentsOfDirectory(atPath: standard.path) {
+            for e in entries where e.hasSuffix("_libretro.dylib") { names.insert(e) }
+        }
+        return names.sorted()
     }
 
     /// Detects every runner's live runtime readiness for the Runtimes & Updates view.
@@ -701,9 +882,9 @@ public actor RuntimeManager {
         switch status {
         case let .ready(_, _, source, _):
             if source == .externalProtium {
-                return "Verified intact Protium runtime (Developer ID Team \(Self.protiumExpectedTeamID), Apple FEX entitlements confirmed)."
+                return "Verified Apple silicon Windows compatibility runtime (Protium)."
             }
-            return "Verified managed ARM64 Proton/FEX + Metal runtime."
+            return "Verified Apple silicon Windows compatibility runtime."
         case let .invalidSignature(detail):
             return "Signature verification failed: \(detail)"
         case let .unsupportedHost(reason):
@@ -757,9 +938,23 @@ public actor RuntimeManager {
         }
 
         let fm = FileManager.default
-        let stagingDir = paths.runtimesDirectory
-            .appendingPathComponent(".staging/\(UUID().uuidString.lowercased())", isDirectory: true)
+        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
+        }
+        let stagingParent = paths.runtimesDirectory.appendingPathComponent(".staging", isDirectory: true)
+        guard isDirectoryAnchored(stagingParent, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Staging directory escapes the configured storage root.")
+        }
+        let runtimeRootCheck = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard isDirectoryAnchored(runtimeRootCheck, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
+        }
+        let stagingDir = stagingParent
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        guard isDirectoryAnchored(stagingDir, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Created staging directory escapes the configured storage root.")
+        }
         defer { try? fm.removeItem(at: stagingDir) }
 
         try Self.extractArchiveSafely(archiveURL: archiveURL, into: stagingDir)
@@ -912,7 +1107,13 @@ public actor RuntimeManager {
         try Self.validateSafePathSegment(runtimeID)
         try Self.validateSafePathSegment(activeVersion)
         let fm = FileManager.default
+        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
+        }
         let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
+        }
         guard let entries = try? fm.contentsOfDirectory(at: runtimeRoot, includingPropertiesForKeys: nil) else {
             return
         }
@@ -929,15 +1130,25 @@ public actor RuntimeManager {
     public func rollback(runtimeID: String) throws -> String {
         try Self.validateSafePathSegment(runtimeID)
         let fm = FileManager.default
+        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
+        }
         let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
+        }
         let currentLink = runtimeRoot.appendingPathComponent("current")
         let previousLink = runtimeRoot.appendingPathComponent("previous")
 
         guard let prevTarget = try? fm.destinationOfSymbolicLink(atPath: previousLink.path) else {
             throw RuntimeManagerError.noPreviousVersion(runtimeID)
         }
+        try Self.validateSafePathSegment(prevTarget)
         let prevAbs = runtimeRoot.appendingPathComponent(prevTarget).standardizedFileURL
-        guard fm.fileExists(atPath: prevAbs.path) else {
+        guard fm.fileExists(atPath: prevAbs.path),
+              Self.isManagedPathContained(prevAbs, inside: runtimeRoot),
+              PathConfinement.isContained(prevAbs, inside: storageAnchorRoot)
+        else {
             throw RuntimeManagerError.noPreviousVersion(runtimeID)
         }
 
@@ -950,12 +1161,19 @@ public actor RuntimeManager {
     }
 
     /// Uninstalls a Lar-managed runtime under `Runtimes/<runtimeID>/` (NEVER touches `/Applications` or system tools).
-    /// Refuses with `.runtimeInUse` if any active game session currently pins a path inside this runtime directory.
+    /// Anchors containment to `storageAnchorRoot` (rejecting symlinked `Runtimes/` or `Runtimes/<runtimeID>` parents
+    /// so external files can never be deleted), and refuses with `.runtimeInUse` while pinned by an active session.
     public func uninstallManagedRuntime(runtimeID: String) throws {
         try Self.validateSafePathSegment(runtimeID)
         let fm = FileManager.default
+        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Refused to uninstall: Runtimes directory escapes the configured storage root.")
+        }
         let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
-        guard fm.fileExists(atPath: runtimeRoot.path) else { return }
+        guard (try? fm.attributesOfItem(atPath: runtimeRoot.path)) != nil else { return }
+        guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Refused to uninstall: managed runtime path '\(runtimeID)' escapes the configured storage root.")
+        }
 
         let canonicalRoot = runtimeRoot.resolvingSymlinksInPath().standardizedFileURL.path
         let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"

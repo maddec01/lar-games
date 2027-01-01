@@ -67,12 +67,65 @@ public struct RuntimeInstallProgress: Sendable, Equatable {
     public let displayName: String
     public let message: String
     public let fractionCompleted: Double?
+    public let downloadedBytes: Int64?
+    public let expectedBytes: Int64?
+    public let stage: String
 
-    public init(runtimeID: String, displayName: String, message: String, fractionCompleted: Double? = nil) {
+    public init(
+        runtimeID: String,
+        displayName: String,
+        message: String,
+        fractionCompleted: Double? = nil,
+        downloadedBytes: Int64? = nil,
+        expectedBytes: Int64? = nil,
+        stage: String = "Preparing"
+    ) {
         self.runtimeID = runtimeID
         self.displayName = displayName
         self.message = message
         self.fractionCompleted = fractionCompleted
+        self.downloadedBytes = downloadedBytes
+        self.expectedBytes = expectedBytes
+        self.stage = stage
+    }
+}
+
+public struct PortableDriveInspection: Sendable, Equatable {
+    public let rootPath: String
+    public let foundRuntimes: [String]
+    public let coreCount: Int
+    public let hasSaveVault: Bool
+
+    public init(rootPath: String, foundRuntimes: [String], coreCount: Int, hasSaveVault: Bool) {
+        self.rootPath = rootPath
+        self.foundRuntimes = foundRuntimes
+        self.coreCount = coreCount
+        self.hasSaveVault = hasSaveVault
+    }
+
+    public var isEmpty: Bool {
+        foundRuntimes.isEmpty && coreCount == 0 && !hasSaveVault
+    }
+
+    public var summaryText: String {
+        var readyParts: [String] = []
+        if !foundRuntimes.isEmpty {
+            readyParts.append(foundRuntimes.joined(separator: ", "))
+        }
+        if coreCount > 0 {
+            readyParts.append("\(coreCount) emulator \(coreCount == 1 ? "core" : "cores")")
+        }
+        var segments: [String] = []
+        if !readyParts.isEmpty {
+            segments.append("Found on drive: \(readyParts.joined(separator: " · ")) — ready to play immediately.")
+        }
+        if hasSaveVault {
+            segments.append("Existing Save Vault folder detected (local snapshot history stays per-Mac).")
+        }
+        if segments.isEmpty {
+            return "Ready for portable setup — emulators and cores will be installed into this folder."
+        }
+        return segments.joined(separator: " ")
     }
 }
 
@@ -109,17 +162,16 @@ public actor RuntimeUpdateService {
 
     private let runtimeManager: RuntimeManager
     private let httpClient: any ArtworkHTTPClient
-    private let retroArchCoresDirectory: URL
+    private let explicitCoresDirectory: URL?
 
     public init(
         runtimeManager: RuntimeManager,
         httpClient: any ArtworkHTTPClient = URLSessionArtworkHTTPClient(),
-        retroArchCoresDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
+        retroArchCoresDirectory: URL? = nil
     ) {
         self.runtimeManager = runtimeManager
         self.httpClient = httpClient
-        self.retroArchCoresDirectory = retroArchCoresDirectory
+        self.explicitCoresDirectory = retroArchCoresDirectory
     }
 
     // MARK: - Version Normalization & Comparison
@@ -553,6 +605,11 @@ public actor RuntimeUpdateService {
         expectedSHA256: String? = nil,
         progress: @escaping @Sendable (RuntimeInstallProgress) -> Void
     ) async throws -> URL {
+        let currentPaths = await runtimeManager.paths
+        if currentPaths.isUsingCustomRuntimesRoot && !currentPaths.isCustomRuntimesRootAvailable {
+            throw RuntimeManagerError.extractionFailed("Portable drive is disconnected. Reconnect your drive before installing or updating runtimes.")
+        }
+
         guard downloadURL.scheme?.lowercased() == "https",
               let host = downloadURL.host?.lowercased(),
               Self.allowedDownloadHosts.contains(host)
@@ -569,7 +626,13 @@ public actor RuntimeUpdateService {
             )
         }
 
-        progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Downloading \(displayName) \(safeVersion)…", fractionCompleted: 0.15))
+        progress(RuntimeInstallProgress(
+            runtimeID: id,
+            displayName: displayName,
+            message: "Connecting to download \(displayName) \(safeVersion)…",
+            fractionCompleted: 0.05,
+            stage: "Downloading"
+        ))
 
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("lar-rt-dl-\(UUID().uuidString.lowercased())", isDirectory: true)
@@ -583,7 +646,7 @@ public actor RuntimeUpdateService {
             to: downloadedURL,
             maxBytes: Self.maxRuntimeDownloadBytes,
             onProgress: { frac, downloadedBytes, expectedBytes in
-                let pct = 0.08 + frac * 0.62
+                let pct = 0.08 + frac * 0.64
                 let sizeLabel: String
                 if expectedBytes > 0 {
                     sizeLabel = " (\(ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: expectedBytes, countStyle: .file)))"
@@ -594,14 +657,23 @@ public actor RuntimeUpdateService {
                     runtimeID: id,
                     displayName: displayName,
                     message: "Downloading \(displayName) \(safeVersion)\(sizeLabel)…",
-                    fractionCompleted: pct
+                    fractionCompleted: pct,
+                    downloadedBytes: downloadedBytes,
+                    expectedBytes: expectedBytes > 0 ? expectedBytes : nil,
+                    stage: "Downloading"
                 ))
             }
         )
 
         let ext = downloadedURL.pathExtension.lowercased()
         if ext == "dmg" {
-            progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Verifying & installing \(displayName) \(safeVersion)…", fractionCompleted: 0.72))
+            progress(RuntimeInstallProgress(
+                runtimeID: id,
+                displayName: displayName,
+                message: "Verifying signature & installing \(displayName) \(safeVersion)…",
+                fractionCompleted: 0.78,
+                stage: "Installing"
+            ))
             let installed = try await installAppFromDMG(
                 dmgURL: downloadedURL,
                 runtimeID: id,
@@ -609,11 +681,23 @@ public actor RuntimeUpdateService {
                 requiredCodeSignBinaries: verification.requiredBinaries,
                 expectedTeamID: verification.expectedTeamID
             )
-            progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Installed \(displayName) \(safeVersion).", fractionCompleted: 1.0))
+            progress(RuntimeInstallProgress(
+                runtimeID: id,
+                displayName: displayName,
+                message: "Installed \(displayName) \(safeVersion).",
+                fractionCompleted: 1.0,
+                stage: "Done"
+            ))
             return installed
         }
 
-        progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Verifying & extracting \(displayName) \(safeVersion)…", fractionCompleted: 0.65))
+        progress(RuntimeInstallProgress(
+            runtimeID: id,
+            displayName: displayName,
+            message: "Verifying & extracting \(displayName) \(safeVersion)…",
+            fractionCompleted: 0.78,
+            stage: "Installing"
+        ))
         let dest = try await runtimeManager.installVerifiedArchive(
             archiveURL: downloadedURL,
             expectedSHA256: verification.expectedSHA256,
@@ -630,7 +714,7 @@ public actor RuntimeUpdateService {
             }
         }
 
-        progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Installed \(displayName) \(safeVersion).", fractionCompleted: 1.0))
+        progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Installed \(displayName) \(safeVersion).", fractionCompleted: 1.0, stage: "Done"))
         return dest
     }
 
@@ -692,9 +776,20 @@ public actor RuntimeUpdateService {
         for system: PlatformSystem,
         progress: @escaping @Sendable (RuntimeInstallProgress) -> Void
     ) async throws -> URL? {
+        let currentPaths = await runtimeManager.paths
+        if currentPaths.isUsingCustomRuntimesRoot && !currentPaths.isCustomRuntimesRootAvailable {
+            throw RuntimeManagerError.extractionFailed("Portable drive is disconnected. Reconnect your drive before installing emulator cores.")
+        }
+
         guard let coreName = RetroArchRunner.coreFilename(for: system) else { return nil }
         let fm = FileManager.default
-        let destURL = retroArchCoresDirectory.appendingPathComponent(coreName)
+        let targetCoresDir: URL
+        if let explicitCoresDirectory {
+            targetCoresDir = explicitCoresDirectory
+        } else {
+            targetCoresDir = await runtimeManager.effectiveRetroArchCoresDirectory()
+        }
+        let destURL = targetCoresDir.appendingPathComponent(coreName)
         if fm.fileExists(atPath: destURL.path) {
             return destURL
         }
@@ -706,8 +801,9 @@ public actor RuntimeUpdateService {
         progress(RuntimeInstallProgress(
             runtimeID: "retroarch-core:\(coreName)",
             displayName: "\(system.displayName) Core",
-            message: "Installing \(coreName) for \(system.displayName)…",
-            fractionCompleted: 0.25
+            message: "Downloading \(system.displayName) core…",
+            fractionCompleted: 0.12,
+            stage: "Downloading"
         ))
 
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("lar-core-\(UUID().uuidString.lowercased())", isDirectory: true)
@@ -719,12 +815,15 @@ public actor RuntimeUpdateService {
             from: url,
             to: zipURL,
             maxBytes: Self.maxCoreDownloadBytes,
-            onProgress: { frac, _, _ in
+            onProgress: { frac, downloadedBytes, expectedBytes in
                 progress(RuntimeInstallProgress(
                     runtimeID: "retroarch-core:\(coreName)",
                     displayName: "\(system.displayName) Core",
-                    message: "Downloading \(coreName) for \(system.displayName)…",
-                    fractionCompleted: 0.10 + frac * 0.65
+                    message: "Downloading \(system.displayName) core…",
+                    fractionCompleted: 0.10 + frac * 0.65,
+                    downloadedBytes: downloadedBytes,
+                    expectedBytes: expectedBytes > 0 ? expectedBytes : nil,
+                    stage: "Downloading"
                 ))
             }
         )
@@ -732,7 +831,7 @@ public actor RuntimeUpdateService {
         return try Self.installCoreFromArchive(
             zipURL: zipURL,
             coreName: coreName,
-            destinationDirectory: retroArchCoresDirectory,
+            destinationDirectory: targetCoresDir,
             displayName: "\(system.displayName) Core",
             progress: progress
         )
@@ -983,7 +1082,9 @@ public actor RuntimeUpdateService {
 
         let attach = Process()
         attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        attach.arguments = ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir.path, dmgURL.path]
+        // `-nobrowse -noverify -noautoopen` keeps DMG staging 100% silent with zero Finder or DiskImageMounter popups
+        // while preserving stderr diagnostics if mounting fails (we independently verify Developer ID Team signature after).
+        attach.arguments = ["attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mountDir.path, dmgURL.path]
         let attachRes = ProcessPipeReader.runAndDrain(attach)
         guard attachRes.exitCode == 0 else {
             throw RuntimeManagerError.extractionFailed("Could not mount DMG: \(attachRes.stderr)")

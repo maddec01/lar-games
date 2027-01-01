@@ -206,6 +206,10 @@ public enum RetroArchConfigIsolator: Sendable {
         "config_save_on_exit",
         "rgui_config_directory",
         "core_options_path",
+        "libretro_directory",
+        "menu_show_online_updater",
+        "notification_show_autoconfig",
+        "check_firmware_before_boot",
         "video_fullscreen",
         "video_windowed_fullscreen",
         "video_window_show_decorations",
@@ -237,6 +241,7 @@ public enum RetroArchConfigIsolator: Sendable {
         userCoreOptionsURL: URL,
         displayPolicy: DisplayPolicy,
         screenMetrics: DisplayScreenMetrics = .defaultMacDisplay,
+        libretroDirectory: URL? = nil,
         credentialHandoff: RunnerCredentialHandoff?
     ) throws -> SessionConfigResult {
         let fm = FileManager.default
@@ -280,7 +285,13 @@ public enum RetroArchConfigIsolator: Sendable {
             "config_save_on_exit = \"false\"",
             "rgui_config_directory = \"\(escapeConfigValue(savedConfigsDir.path))\"",
             "core_options_path = \"\(escapeConfigValue(coreOptionsURL.path))\"",
+            "menu_show_online_updater = \"false\"",
+            "notification_show_autoconfig = \"false\"",
+            "check_firmware_before_boot = \"false\"",
         ]
+        if let libretroDirectory {
+            headerLines.append("libretro_directory = \"\(escapeConfigValue(libretroDirectory.path))\"")
+        }
 
         switch displayPolicy {
         case .desktopWindow:
@@ -947,15 +958,28 @@ public struct RetroArchRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, source, _) = status else {
+            if case let .missing(guidance) = status, !guidance.isEmpty {
+                throw RunnerError.runtimeUnavailable(guidance)
+            }
             throw RunnerError.runtimeUnavailable("Install RetroArch.app to launch \(game.platformSystem.displayName) games.")
+        }
+        if source == .managed,
+           let check = await runtimeManager.verifyManagedEmulatorIntegrity(appPath: appPath, managedID: "retroarch"),
+           !check.isValid {
+            throw RunnerError.runtimeUnavailable("Managed RetroArch failed signature verification: \(check.detail)")
         }
 
         guard let coreName = Self.coreFilename(for: game.platformSystem) else {
             throw RunnerError.runtimeUnavailable("No RetroArch core mapping for \(game.platformSystem.displayName).")
         }
-        let coreURL = userConfigDirectory.appendingPathComponent("cores/\(coreName)")
-        guard FileManager.default.fileExists(atPath: coreURL.path) else {
-            throw RunnerError.runtimeUnavailable("Required libretro core '\(coreName)' is not installed in \(coreURL.deletingLastPathComponent().path).")
+        let userCoreURL = userConfigDirectory.appendingPathComponent("cores/\(coreName)")
+        let coreURL: URL
+        if let resolvedCore = await runtimeManager.resolveRetroArchCorePath(coreName: coreName) {
+            coreURL = resolvedCore
+        } else if FileManager.default.fileExists(atPath: userCoreURL.path) {
+            coreURL = userCoreURL
+        } else {
+            throw RunnerError.runtimeUnavailable("Required emulator core (\(coreName)) is not installed yet for \(game.platformSystem.displayName).")
         }
 
         let romURL = URL(fileURLWithPath: installation.installPath)
@@ -994,6 +1018,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 userCoreOptionsURL: userCoreOpts,
                 displayPolicy: displayPolicy,
                 screenMetrics: liveMetrics,
+                libretroDirectory: coreURL.deletingLastPathComponent(),
                 credentialHandoff: credentialHandoff
             )
         } catch {
@@ -1361,7 +1386,15 @@ public struct DolphinRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, source, _) = status else {
+            if case let .missing(guidance) = status, !guidance.isEmpty {
+                throw RunnerError.runtimeUnavailable(guidance)
+            }
             throw RunnerError.runtimeUnavailable("Install Dolphin.app to launch \(game.platformSystem.displayName) games.")
+        }
+        if source == .managed,
+           let check = await runtimeManager.verifyManagedEmulatorIntegrity(appPath: appPath, managedID: "dolphin"),
+           !check.isValid {
+            throw RunnerError.runtimeUnavailable("Managed Dolphin failed signature verification: \(check.detail)")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1383,6 +1416,9 @@ public struct DolphinRunner: GameRunner, Sendable {
         let fullscreenFlag = (displayPolicy == .couchFullscreen) ? "True" : "False"
         var arguments = [
             "-b",
+            "-C", "Dolphin.Analytics.Enabled=False",
+            "-C", "Dolphin.Analytics.PermissionAsked=True",
+            "-C", "Dolphin.AutoUpdate.UpdateTrack=",
             "-C", "Dolphin.Display.Fullscreen=\(fullscreenFlag)",
             "-C", "Dolphin.Display.RenderToMain=False",
             "-C", "Dolphin.Display.RenderWindowAutoSize=False",

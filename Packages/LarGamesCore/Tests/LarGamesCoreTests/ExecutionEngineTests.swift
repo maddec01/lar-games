@@ -2035,6 +2035,500 @@ struct ExecutionEngineTests {
         }
     }
 
+    @Test("Steam QR access_token achievements sync via IPlayerService/GetGameAchievements + GetUserAchievements internal_key join")
+    func testSteamQRAccessTokenAchievementsSync() async throws {
+        let root = try makeTempDir("steam-ach-qr")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteDatabase(path: root.appendingPathComponent("test.sqlite").path)
+        let repo = LibraryRepository(database: db, deviceID: "test-dev")
+
+        let game = GameRecord(
+            canonicalKey: "steam:1145360",
+            title: "Hades",
+            source: .steam,
+            platformSystem: .macOS,
+            steamAppID: 1145360,
+            steamOwnerAccountID: "76561198000000001"
+        )
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 1145360, title: "Hades", playtimeSeconds: 3600, lastPlayedAt: Date()),
+        ], accountID: "76561198000000001")
+        let storedGame = try #require((try await repo.fetchLibraryGames()).first { $0.game.steamAppID == 1145360 }?.game)
+
+        // Fresh JWT (`exp = 4102444800`)
+        let hdr = Data("{\"alg\":\"none\"}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let pay = Data("{\"sub\":\"76561198000000001\",\"exp\":4102444800}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let validAccessToken = "\(hdr).\(pay).sig"
+
+        let secrets = InMemorySecretStore(initial: [
+            KeychainAccount.steamAccessToken: validAccessToken,
+            KeychainAccount.steamRefreshToken: "refresh_tok",
+        ])
+
+        let http = MockSteamHTTPClient { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("IPlayerService/GetGameAchievements/v1") {
+                let json = """
+                {
+                  "response": {
+                    "achievements": [
+                      { "internal_name": "AchClearTartarus", "localized_name": "Escaped Tartarus", "localized_desc": "Clear Tartarus", "icon": "icon1.jpg", "internal_key": 256 },
+                      { "internal_name": "AchClearAsphodel", "localized_name": "Escaped Asphodel", "localized_desc": "Clear Asphodel", "icon": "icon2.jpg", "internal_key": 257 }
+                    ]
+                  }
+                }
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
+            }
+            if urlStr.contains("IPlayerService/GetUserAchievements/v1") {
+                let json = """
+                {
+                  "response": {
+                    "achievements": [
+                      { "internal_key": 256, "unlocked": true, "unlock_time": 1700000000 },
+                      { "internal_key": 257, "unlocked": false, "unlock_time": 0 }
+                    ]
+                  }
+                }
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
+            }
+            // Legacy ISteamUserStats MUST NOT be called when IPlayerService succeeds!
+            return ArtworkHTTPResponse(statusCode: 403, headers: [:], data: Data())
+        }
+
+        let svc = AchievementsService(httpClient: http, secretStore: secrets, repository: repo)
+        let upserted = try await svc.syncSteamAchievements(for: storedGame, steamID64: "76561198000000001")
+        #expect(upserted == 2)
+
+        let records = try await repo.fetchAchievements(forGameID: storedGame.id, steamAccountID: "76561198000000001", raAccountID: nil)
+        #expect(records.count == 2)
+        let tartarus = try #require(records.first { $0.externalID == "AchClearTartarus" })
+        let asphodel = try #require(records.first { $0.externalID == "AchClearAsphodel" })
+        #expect(tartarus.isUnlocked)
+        #expect(tartarus.unlockedAt == Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(!asphodel.isUnlocked)
+        _ = game
+    }
+
+    @Test("Portable drive custom runtimes root resolves emulators, cores, inspection summary, and RetroArch libretro_directory")
+    func testPortableDriveRuntimesAndCoresPlugAndPlay() async throws {
+        let fm = FileManager.default
+        let appSupport = try makeTempDir("local-support")
+        let portableDrive = try makeTempDir("portable-ssd")
+        defer {
+            try? fm.removeItem(at: appSupport)
+            try? fm.removeItem(at: portableDrive)
+        }
+
+        let portablePaths = LarGamesPaths(applicationSupportRoot: appSupport, customRuntimesRoot: portableDrive)
+        #expect(portablePaths.isUsingCustomRuntimesRoot)
+        #expect(portablePaths.isCustomRuntimesRootAvailable)
+        #expect(portablePaths.runtimesDirectory == portableDrive.appendingPathComponent("Runtimes", isDirectory: true))
+        #expect(portablePaths.retroArchCoresDirectory == portableDrive.appendingPathComponent("Cores", isDirectory: true))
+
+        // Install a mock managed RetroArch app + GBA core on the portable drive
+        let raPkg = portableDrive.appendingPathComponent("pkg-src/RetroArch.app/Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: raPkg, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: raPkg.appendingPathComponent("RetroArch"))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: raPkg.appendingPathComponent("RetroArch").path)
+        let archive = portableDrive.appendingPathComponent("ra.tar.gz")
+        try createTarGz(from: portableDrive.appendingPathComponent("pkg-src"), to: archive)
+        let sha = try RuntimeManager.sha256Hex(ofFileAt: archive)
+
+        let rtMgr = RuntimeManager(paths: portablePaths, applicationsDirectory: appSupport.appendingPathComponent("EmptyApps"))
+        _ = try await rtMgr.installVerifiedArchive(archiveURL: archive, expectedSHA256: sha, runtimeID: "retroarch", version: "1.22.2")
+        try fm.createDirectory(at: portablePaths.retroArchCoresDirectory, withIntermediateDirectories: true)
+        try Data("core".utf8).write(to: portablePaths.retroArchCoresDirectory.appendingPathComponent("mgba_libretro.dylib"))
+
+        // Plug into a "second Mac" (brand-new ApplicationSupport + RuntimeManager pointed at the portable drive)
+        let secondMacSupport = try makeTempDir("second-mac")
+        defer { try? fm.removeItem(at: secondMacSupport) }
+        let secondMacPaths = LarGamesPaths(applicationSupportRoot: secondMacSupport, customRuntimesRoot: portableDrive)
+
+        let inspection = RuntimeManager.inspectPortableFolder(at: portableDrive)
+        #expect(inspection.foundRuntimes.contains("RetroArch 1.22.2"))
+        #expect(inspection.coreCount == 1)
+
+        // 1. Tampered/unsigned portable RetroArch MUST be rejected by real codesign verification before launch!
+        let strictRtMgr = RuntimeManager(paths: secondMacPaths, applicationsDirectory: secondMacSupport.appendingPathComponent("EmptyApps"))
+        let romURL = portableDrive.appendingPathComponent("Pokemon.gba")
+        try Data("rom".utf8).write(to: romURL)
+        let game = GameRecord(canonicalKey: "rom:gba:test", title: "Pokemon", source: .rom, platformSystem: .gameBoyAdvance)
+        let inst = GameInstallation(gameID: game.id, buildVariant: .rom, installOwner: .user, installPath: romURL.path)
+        let strictRunner = RetroArchRunner(runtimeManager: strictRtMgr, paths: secondMacPaths, userConfigDirectory: secondMacSupport.appendingPathComponent("EmptyRA"))
+        do {
+            _ = try await strictRunner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, profile: nil, override: nil, credentialHandoff: nil)
+            Issue.record("Expected unsigned/tampered portable RetroArch to be rejected by verifyManagedEmulatorIntegrity")
+        } catch let RunnerError.runtimeUnavailable(reason) {
+            #expect(reason.contains("signature") || reason.contains("verification"))
+        }
+
+        // 2. Properly signed managed RetroArch on the second Mac MUST succeed, resolve portable core, & isolate config!
+        struct PassingCodeSignVerifier: CodeSignVerifying {
+            func verifyBinary(atPath path: String, expectedTeamID: String?, requiredEntitlements: [String]) async -> CodeSignCheckResult {
+                CodeSignCheckResult(isValid: true, teamID: expectedTeamID, entitlements: Set(requiredEntitlements), detail: "Verified")
+            }
+        }
+        let verifiedMock = PassingCodeSignVerifier()
+        let secondMacRtMgr = RuntimeManager(paths: secondMacPaths, codeSignVerifier: verifiedMock, applicationsDirectory: secondMacSupport.appendingPathComponent("EmptyApps"))
+        let resolvedRA = await secondMacRtMgr.resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")
+        #expect(resolvedRA.isReady)
+        let resolvedCore = await secondMacRtMgr.resolveRetroArchCorePath(coreName: "mgba_libretro.dylib")
+        #expect(resolvedCore?.path == portablePaths.retroArchCoresDirectory.appendingPathComponent("mgba_libretro.dylib").path)
+
+        let runner = RetroArchRunner(runtimeManager: secondMacRtMgr, paths: secondMacPaths, userConfigDirectory: secondMacSupport.appendingPathComponent("EmptyRA"))
+        let plan = try await runner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, profile: nil, override: nil, credentialHandoff: nil)
+        if case let .spawnProcess(_, args, _, _) = plan.action {
+            #expect(args.contains(portablePaths.retroArchCoresDirectory.appendingPathComponent("mgba_libretro.dylib").path))
+            if let cfgIdx = args.firstIndex(of: "--config"), cfgIdx + 1 < args.count {
+                let cfgText = try String(contentsOfFile: args[cfgIdx + 1], encoding: .utf8)
+                #expect(cfgText.contains("libretro_directory = \"\(portablePaths.retroArchCoresDirectory.path)\""))
+                #expect(cfgText.contains("menu_show_online_updater = \"false\""))
+            } else {
+                Issue.record("Expected --config in RetroArch args")
+            }
+        } else {
+            Issue.record("Expected .spawnProcess")
+        }
+
+        // 3. Symlink escape inside portable Cores/ MUST be rejected by canonical containment!
+        let outsideDylib = secondMacSupport.appendingPathComponent("evil.dylib")
+        try Data("evil".utf8).write(to: outsideDylib)
+        let escapedCore = portablePaths.retroArchCoresDirectory.appendingPathComponent("snes9x_libretro.dylib")
+        try fm.createSymbolicLink(at: escapedCore, withDestinationURL: outsideDylib)
+        #expect(await secondMacRtMgr.resolveRetroArchCorePath(coreName: "snes9x_libretro.dylib") == nil)
+
+        // 4. Disconnected portable drive MUST report clear missing guidance and fail fast on install without downloading!
+        let missingDrive = secondMacSupport.appendingPathComponent("UnpluggedDrive/LarGames", isDirectory: true)
+        let unpluggedPaths = LarGamesPaths(applicationSupportRoot: secondMacSupport, customRuntimesRoot: missingDrive)
+        #expect(unpluggedPaths.isUsingCustomRuntimesRoot)
+        #expect(!unpluggedPaths.isCustomRuntimesRootAvailable)
+        let unpluggedRtMgr = RuntimeManager(paths: unpluggedPaths, applicationsDirectory: secondMacSupport.appendingPathComponent("EmptyApps"))
+        let unpluggedStatus = await unpluggedRtMgr.resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")
+        if case let .missing(guidance) = unpluggedStatus {
+            #expect(guidance.lowercased().contains("disconnected") || guidance.lowercased().contains("reconnect"))
+        } else {
+            Issue.record("Expected .missing with disconnect guidance when portable drive is absent")
+        }
+
+        // 5. Redirected parent directories (`Runtimes`, `Runtimes/<id>`, `Cores` symlinked outside portable root)
+        // MUST be rejected across discovery, rollback, and uninstall — NEVER deleting external files!
+        let externalVaultDir = try makeTempDir("external-victim")
+        defer { try? fm.removeItem(at: externalVaultDir) }
+        let victimFile = externalVaultDir.appendingPathComponent("do-not-delete.txt")
+        try Data("precious".utf8).write(to: victimFile)
+
+        let tamperedPortable = try makeTempDir("tampered-portable")
+        defer { try? fm.removeItem(at: tamperedPortable) }
+        let tamperedPaths = LarGamesPaths(applicationSupportRoot: secondMacSupport, customRuntimesRoot: tamperedPortable)
+        let tamperedMgr = RuntimeManager(paths: tamperedPaths, codeSignVerifier: verifiedMock, applicationsDirectory: secondMacSupport.appendingPathComponent("EmptyApps"))
+
+        // 5a. Symlinked `Cores/` pointing outside portable root -> core lookup MUST reject!
+        let extCore = externalVaultDir.appendingPathComponent("mgba_libretro.dylib")
+        try Data("core".utf8).write(to: extCore)
+        try fm.createSymbolicLink(at: tamperedPaths.retroArchCoresDirectory, withDestinationURL: externalVaultDir)
+        #expect(await tamperedMgr.resolveRetroArchCorePath(coreName: "mgba_libretro.dylib") == nil)
+
+        // 5b. Symlinked `Runtimes/` pointing outside portable root -> discovery & uninstall MUST reject and preserve external files!
+        let extRAApp = externalVaultDir.appendingPathComponent("retroarch/1.0/RetroArch.app/Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: extRAApp, withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: extRAApp.appendingPathComponent("RetroArch"))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: extRAApp.appendingPathComponent("RetroArch").path)
+        try fm.createSymbolicLink(atPath: externalVaultDir.appendingPathComponent("retroarch/current").path, withDestinationPath: "1.0")
+        try fm.createSymbolicLink(at: tamperedPaths.runtimesDirectory, withDestinationURL: externalVaultDir)
+
+        #expect(!(await tamperedMgr.resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")).isReady)
+        do {
+            try await tamperedMgr.uninstallManagedRuntime(runtimeID: "retroarch")
+            Issue.record("Expected uninstallManagedRuntime to refuse symlinked Runtimes parent")
+        } catch RuntimeManagerError.unsafeArchiveEntry {
+            // Expected
+        }
+        #expect(fm.fileExists(atPath: victimFile.path))
+        #expect(fm.fileExists(atPath: extRAApp.appendingPathComponent("RetroArch").path))
+
+        // 5c. Real `Runtimes/` containing a symlinked `Runtimes/dolphin` -> uninstall MUST refuse and preserve external target!
+        try fm.removeItem(at: tamperedPaths.runtimesDirectory)
+        try fm.createDirectory(at: tamperedPaths.runtimesDirectory, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            at: tamperedPaths.runtimesDirectory.appendingPathComponent("dolphin"),
+            withDestinationURL: externalVaultDir
+        )
+        do {
+            try await tamperedMgr.uninstallManagedRuntime(runtimeID: "dolphin")
+            Issue.record("Expected uninstallManagedRuntime to refuse symlinked Runtimes/dolphin")
+        } catch RuntimeManagerError.unsafeArchiveEntry {
+            // Expected
+        }
+        #expect(fm.fileExists(atPath: victimFile.path))
+
+        // 5d. Symlinked `Runtimes/.staging` pointing outside portable root -> install MUST reject & leave external storage untouched!
+        let beforeExternalEntries = Set((try? fm.contentsOfDirectory(atPath: externalVaultDir.path)) ?? [])
+        try fm.createSymbolicLink(
+            at: tamperedPaths.runtimesDirectory.appendingPathComponent(".staging"),
+            withDestinationURL: externalVaultDir
+        )
+        do {
+            _ = try await tamperedMgr.installVerifiedArchive(archiveURL: archive, expectedSHA256: sha, runtimeID: "retroarch", version: "1.22.2")
+            Issue.record("Expected installVerifiedArchive to refuse symlinked Runtimes/.staging")
+        } catch RuntimeManagerError.unsafeArchiveEntry {
+            // Expected
+        }
+        let afterExternalEntries = Set((try? fm.contentsOfDirectory(atPath: externalVaultDir.path)) ?? [])
+        #expect(afterExternalEntries == beforeExternalEntries)
+        #expect(fm.fileExists(atPath: victimFile.path))
+    }
+
+    @Test("KeychainStore migrates legacy per-account items and never overwrites unreadable or corrupted vaults")
+    func testKeychainStoreLegacyMigrationAndUnreadableVaultProtection() throws {
+        final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var dataProtection: Bool
+            var items: [String: String] = [:]
+            var lockedAccounts: Set<String> = []
+            var writeCount: Int = 0
+            var deleteCount: Int = 0
+
+            init(dataProtection: Bool = true) { self.dataProtection = dataProtection }
+
+            func isDataProtectionAvailable(service: String, probeAccount: String) -> Bool {
+                dataProtection
+            }
+
+            func readRawItem(service: String, account: String, useDataProtection: Bool) throws -> String? {
+                try lock.withLock {
+                    if lockedAccounts.contains(account) {
+                        throw KeychainStoreError.unreadableVault(errSecInteractionNotAllowed)
+                    }
+                    return items[account]
+                }
+            }
+
+            func writeRawItem(_ data: Data, service: String, account: String, useDataProtection: Bool) throws {
+                try lock.withLock {
+                    if lockedAccounts.contains(account) {
+                        throw KeychainStoreError.unreadableVault(errSecInteractionNotAllowed)
+                    }
+                    guard let s = String(data: data, encoding: .utf8) else {
+                        throw KeychainStoreError.invalidUTF8Data
+                    }
+                    items[account] = s
+                    writeCount += 1
+                }
+            }
+
+            func deleteRawItem(service: String, account: String, useDataProtection: Bool) throws {
+                lock.withLock {
+                    items.removeValue(forKey: account)
+                    deleteCount += 1
+                }
+            }
+        }
+
+        // Case 1: Transparent legacy migration into `vault.v1` + cleanup of old per-account items
+        do {
+            let backend = FakeKeychainBackend(dataProtection: true)
+            backend.items[KeychainAccount.steamID64] = "76561198000000042"
+            backend.items[KeychainAccount.retroAchievementsToken] = "ra_tok_123"
+            let store = KeychainStore(service: "works.lar.games.test", backend: backend)
+
+            #expect(try store.secret(forAccount: KeychainAccount.steamID64) == "76561198000000042")
+            #expect(try store.secret(forAccount: KeychainAccount.retroAchievementsToken) == "ra_tok_123")
+            #expect(backend.items[KeychainStore.vaultAccount] != nil)
+            #expect(backend.items[KeychainAccount.steamID64] == nil)
+            #expect(backend.items[KeychainAccount.retroAchievementsToken] == nil)
+        }
+
+        // Case 2: Unreadable `vault.v1` (`errSecInteractionNotAllowed`) MUST throw and NEVER overwrite stored secrets!
+        do {
+            let backend = FakeKeychainBackend(dataProtection: false)
+            backend.items[KeychainStore.vaultAccount] = "{\"\(KeychainAccount.steamID64)\":\"76561198000000099\"}"
+            backend.lockedAccounts.insert(KeychainStore.vaultAccount)
+            let store = KeychainStore(service: "works.lar.games.test", backend: backend)
+
+            do {
+                _ = try store.secret(forAccount: KeychainAccount.steamID64)
+                Issue.record("Expected unreadableVault error on locked vault.v1")
+            } catch KeychainStoreError.unreadableVault {
+                // Expected
+            }
+            do {
+                try store.setSecret("new_val", forAccount: KeychainAccount.screenScraperUsername)
+                Issue.record("Expected setSecret to refuse overwriting a locked vault.v1")
+            } catch KeychainStoreError.unreadableVault {
+                // Expected
+            }
+            #expect(backend.writeCount == 0)
+            #expect(backend.deleteCount == 0)
+            // Unlocking restores intact original vault!
+            backend.lockedAccounts.remove(KeychainStore.vaultAccount)
+            #expect(try store.secret(forAccount: KeychainAccount.steamID64) == "76561198000000099")
+        }
+
+        // Case 3: Corrupted `vault.v1` JSON MUST throw and NEVER silently wipe!
+        do {
+            let backend = FakeKeychainBackend(dataProtection: true)
+            backend.items[KeychainStore.vaultAccount] = "{not-valid-json"
+            let store = KeychainStore(service: "works.lar.games.test", backend: backend)
+
+            do {
+                _ = try store.secret(forAccount: KeychainAccount.steamID64)
+                Issue.record("Expected corruptedVaultData error")
+            } catch KeychainStoreError.corruptedVaultData {
+                // Expected
+            }
+            do {
+                try store.setSecret("x", forAccount: KeychainAccount.steamID64)
+                Issue.record("Expected setSecret to refuse overwriting corrupted vault.v1")
+            } catch KeychainStoreError.corruptedVaultData {
+                // Expected
+            }
+            #expect(backend.writeCount == 0)
+            #expect(backend.items[KeychainStore.vaultAccount] == "{not-valid-json")
+        }
+    }
+
+    @Test("Steam QR achievements propagate schema errors, survive duplicate keys, fall back to GetTopAchievements, and never hit legacy 403")
+    func testSteamQRAchievementFailurePropagationDuplicateKeysAndFallback() async throws {
+        let root = try makeTempDir("steam-ach-edge")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let db = try SQLiteDatabase(path: root.appendingPathComponent("test.sqlite").path)
+        let repo = LibraryRepository(database: db, deviceID: "test-dev")
+
+        try await repo.upsertOwnedSteamGames([SteamOwnedGame(appID: 1145360, title: "Hades", playtimeSeconds: 3600, lastPlayedAt: nil)], accountID: "76561198000000001")
+        let libGame = try #require(try await repo.fetchLibraryGames().first)
+
+        let hdr = Data("{\"alg\":\"none\"}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let pay = Data("{\"sub\":\"76561198000000001\",\"exp\":4102444800}".utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+        let validJWT = "\(hdr).\(pay).sig"
+
+        let store = InMemorySecretStore()
+        try store.setSecret(validJWT, forAccount: KeychainAccount.steamAccessToken)
+        try store.setSecret("refresh_tok", forAccount: KeychainAccount.steamRefreshToken)
+
+        struct MockHTTP: ArtworkHTTPClient {
+            let handler: @Sendable (URLRequest) async throws -> ArtworkHTTPResponse
+            func send(_ request: URLRequest, maxBytes: Int) async throws -> ArtworkHTTPResponse {
+                try await handler(request)
+            }
+        }
+        final class AtomicBoolFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            var value: Bool { lock.withLock { flag } }
+            func set() { lock.withLock { flag = true } }
+        }
+
+        // Case 1: Schema transport/5xx failure MUST surface an error (never succeed silently with 0!)
+        do {
+            let legacyCalled = AtomicBoolFlag()
+            let http = MockHTTP { req in
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("ISteamUserStats/GetPlayerAchievements") {
+                    legacyCalled.set()
+                    return ArtworkHTTPResponse(statusCode: 403, headers: [:], data: Data())
+                }
+                if url.contains("GetGameAchievements") {
+                    return ArtworkHTTPResponse(statusCode: 503, headers: [:], data: Data())
+                }
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{}}".utf8))
+            }
+            let svc = AchievementsService(httpClient: http, secretStore: store, repository: repo)
+            let outcome = await svc.syncSingleGameDetailed(libGame, steamID64: "76561198000000001")
+            #expect(outcome.errorMessage != nil)
+            #expect(!outcome.sessionExpired)
+            #expect(!legacyCalled.value)
+        }
+
+        // Case 2: Duplicate `internal_key` in schema + `GetUserAchievements` returning eResult 15 -> falls back to `GetTopAchievementsForGames` without crashing and never calls legacy endpoint!
+        do {
+            let legacyCalled = AtomicBoolFlag()
+            let http = MockHTTP { req in
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("ISteamUserStats/GetPlayerAchievements") {
+                    legacyCalled.set()
+                    return ArtworkHTTPResponse(statusCode: 403, headers: [:], data: Data())
+                }
+                if url.contains("GetGameAchievements") {
+                    let json = """
+                    {"response":{"achievements":[
+                        {"internal_name":"ACH_1","localized_name":"Escaped Tartarus","localized_desc":"Clear Tartarus","internal_key":256},
+                        {"internal_name":"ACH_1_DUP","localized_name":"Duplicate Key","localized_desc":"Dup","internal_key":256}
+                    ]}}
+                    """
+                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+                }
+                if url.contains("GetUserAchievements") {
+                    return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "15"], data: Data("{\"response\":{}}".utf8))
+                }
+                if url.contains("GetTopAchievementsForGames") {
+                    let json = """
+                    {"response":{"games":[{"appid":1145360,"total_achievements":1,"achievements":[
+                        {"statid":256,"bit":0,"name":"Escaped Tartarus","desc":"Clear Tartarus","player_percent_unlocked":"70.0"}
+                    ]}]}}
+                    """
+                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+                }
+                return ArtworkHTTPResponse(statusCode: 404, headers: [:], data: Data())
+            }
+            let svc = AchievementsService(httpClient: http, secretStore: store, repository: repo)
+            let outcome = await svc.syncSingleGameDetailed(libGame, steamID64: "76561198000000001")
+            #expect(outcome.errorMessage == nil)
+            #expect(!outcome.sessionExpired)
+            #expect(!legacyCalled.value)
+            let rows = try await repo.fetchAchievements(forGameID: libGame.id, steamAccountID: "76561198000000001", raAccountID: nil)
+            #expect(rows.count == 2)
+            #expect(rows.filter(\.isUnlocked).count == 1)
+            #expect(rows.first(where: { $0.externalID == "ACH_1" })?.isUnlocked == true)
+        }
+
+        // Case 3: Revoked token returning HTTP 401 on `GetGameAchievements` MUST set `sessionExpired = true`!
+        do {
+            let http = MockHTTP { req in
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("GetGameAchievements") {
+                    return ArtworkHTTPResponse(statusCode: 401, headers: ["x-eresult": "27"], data: Data())
+                }
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{}}".utf8))
+            }
+            let svc = AchievementsService(httpClient: http, secretStore: store, repository: repo)
+            let outcome = await svc.syncSingleGameDetailed(libGame, steamID64: "76561198000000001")
+            #expect(outcome.sessionExpired)
+            #expect(outcome.errorMessage != nil)
+        }
+
+        // Case 4: Secondary fallback (`GetTopAchievementsForGames`) returning empty `games: []` OR unmatchable titles
+        // MUST surface an error instead of committing a false 0-unlock success!
+        for badTopJSON in [
+            "{\"response\":{\"games\":[]}}",
+            "{\"response\":{\"games\":[{\"appid\":1145360,\"total_achievements\":1,\"achievements\":[{\"statid\":999,\"bit\":0,\"name\":\"Nonexistent Achievement\"}]}]}}"
+        ] {
+            let http = MockHTTP { req in
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("GetGameAchievements") {
+                    let json = "{\"response\":{\"achievements\":[{\"internal_name\":\"ACH_1\",\"localized_name\":\"Escaped Tartarus\",\"localized_desc\":\"Clear Tartarus\",\"internal_key\":256}]}}"
+                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+                }
+                if url.contains("GetUserAchievements") {
+                    return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "15"], data: Data("{\"response\":{}}".utf8))
+                }
+                if url.contains("GetTopAchievementsForGames") {
+                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(badTopJSON.utf8))
+                }
+                return ArtworkHTTPResponse(statusCode: 404, headers: [:], data: Data())
+            }
+            let svc = AchievementsService(httpClient: http, secretStore: store, repository: repo)
+            let outcome = await svc.syncSingleGameDetailed(libGame, steamID64: "76561198000000001")
+            #expect(outcome.errorMessage != nil)
+            #expect(!outcome.sessionExpired)
+        }
+    }
+
     // MARK: - Helper
 
     private func createTarGz(from directory: URL, to archiveURL: URL) throws {
