@@ -208,6 +208,7 @@ public enum RetroArchConfigIsolator: Sendable {
         "core_options_path",
         "video_fullscreen",
         "video_windowed_fullscreen",
+        "video_window_show_decorations",
         "video_window_auto_width_max",
         "video_window_auto_height_max",
         "video_window_save_positions",
@@ -286,6 +287,7 @@ public enum RetroArchConfigIsolator: Sendable {
             headerLines.append(contentsOf: [
                 "video_fullscreen = \"false\"",
                 "video_windowed_fullscreen = \"false\"",
+                "video_window_show_decorations = \"true\"",
                 "video_window_custom_size_enable = \"false\"",
                 "video_window_save_positions = \"false\"",
             ])
@@ -294,6 +296,7 @@ public enum RetroArchConfigIsolator: Sendable {
             headerLines.append(contentsOf: [
                 "video_fullscreen = \"false\"",
                 "video_windowed_fullscreen = \"false\"",
+                "video_window_show_decorations = \"false\"",
                 "video_window_save_positions = \"true\"",
                 "video_window_custom_size_enable = \"true\"",
                 "video_window_auto_width_max = \"\(frame.width)\"",
@@ -307,6 +310,8 @@ public enum RetroArchConfigIsolator: Sendable {
             headerLines.append(contentsOf: [
                 "video_fullscreen = \"true\"",
                 "video_windowed_fullscreen = \"true\"",
+                "video_window_show_decorations = \"false\"",
+                "video_window_custom_size_enable = \"false\"",
                 "video_window_save_positions = \"false\"",
             ])
         }
@@ -1138,18 +1143,21 @@ public struct PPSSPPRunner: GameRunner, Sendable {
     public let supportedSystems: Set<PlatformSystem> = [.psp]
 
     private let runtimeManager: RuntimeManager
+    private let paths: LarGamesPaths
     private let profileStore: CompatibilityProfileStore
     private let ppssppSaveRoot: URL
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
 
     public init(
         runtimeManager: RuntimeManager,
+        paths: LarGamesPaths = .defaultLocal(),
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         ppssppSaveRoot: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/ppsspp/PSP/SAVEDATA", isDirectory: true),
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.runtimeManager = runtimeManager
+        self.paths = paths
         self.profileStore = profileStore
         self.ppssppSaveRoot = ppssppSaveRoot
         self.screenMetricsProvider = screenMetricsProvider
@@ -1199,17 +1207,56 @@ public struct PPSSPPRunner: GameRunner, Sendable {
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
+
+        // Write an ephemeral per-session `--appendconfig=<path>` file (single-argument `=` syntax
+        // required by PPSSPP 1.19.x and supported by 2.0.x) so PPSSPP honors exact macOS window
+        // geometry for Desktop Window, Fullscreen + Menu Bar, and Couch Fullscreen. Note that
+        // PPSSPP 2.x may save window dimensions to its own `ppsspp.ini` on exit.
+        let fm = FileManager.default
+        let sessionDir = paths.ephemeralRunDirectory.appendingPathComponent(sessionID, isDirectory: true)
+        let appendConfigURL = sessionDir.appendingPathComponent("ppsspp-display.ini", isDirectory: false)
+        let iniContent: String
         var arguments: [String] = []
         switch displayPolicy {
         case .couchFullscreen:
             arguments.append("--fullscreen")
+            iniContent = """
+            [Graphics]
+            FullScreen = True
+            """
         case .desktopWindow:
             arguments.append("--windowed")
+            iniContent = """
+            [Graphics]
+            FullScreen = False
+            WindowWidth = 1280
+            WindowHeight = 720
+            """
         case .fullscreenWithMenuBar:
             let frame = await screenMetricsProvider().belowMenuBarFrame
-            arguments.append(contentsOf: ["--windowed", "--xres", "\(frame.width)", "--yres", "\(frame.height)"])
+            arguments.append("--windowed")
+            iniContent = """
+            [Graphics]
+            FullScreen = False
+            WindowX = \(frame.x)
+            WindowY = \(frame.y)
+            WindowWidth = \(frame.width)
+            WindowHeight = \(frame.height)
+            """
         }
-        arguments.append(romURL.path)
+
+        do {
+            try fm.createDirectory(at: paths.ephemeralRunDirectory, withIntermediateDirectories: true)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: paths.ephemeralRunDirectory.path)
+            try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sessionDir.path)
+            try Data((iniContent + "\n").utf8).write(to: appendConfigURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: appendConfigURL.path)
+        } catch {
+            throw RunnerError.configPreparationFailed("Could not prepare PPSSPP display config: \(error.localizedDescription)")
+        }
+
+        arguments.append(contentsOf: ["--appendconfig=\(appendConfigURL.path)", romURL.path])
         arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
@@ -1232,6 +1279,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
             displayPolicySupport: resolvedDisplay.support,
             displayPolicyNote: resolvedDisplay.note,
             pinnedRuntimePath: source == .managed ? appPath : nil,
+            ephemeralSessionDirectory: sessionDir,
             protectedSaveRoots: saveSpecs.map(\.path),
             trackedExecutablePath: romURL.path
         )
@@ -1336,8 +1384,16 @@ public struct DolphinRunner: GameRunner, Sendable {
         var arguments = [
             "-b",
             "-C", "Dolphin.Display.Fullscreen=\(fullscreenFlag)",
+            "-C", "Dolphin.Display.RenderToMain=False",
+            "-C", "Dolphin.Display.RenderWindowAutoSize=False",
         ]
-        if displayPolicy == .fullscreenWithMenuBar {
+        switch displayPolicy {
+        case .desktopWindow:
+            arguments.append(contentsOf: [
+                "-C", "Dolphin.Display.RenderWindowWidth=1280",
+                "-C", "Dolphin.Display.RenderWindowHeight=720",
+            ])
+        case .fullscreenWithMenuBar:
             let frame = await screenMetricsProvider().belowMenuBarFrame
             arguments.append(contentsOf: [
                 "-C", "Dolphin.Display.RenderWindowXPos=\(frame.x)",
@@ -1345,6 +1401,8 @@ public struct DolphinRunner: GameRunner, Sendable {
                 "-C", "Dolphin.Display.RenderWindowWidth=\(frame.width)",
                 "-C", "Dolphin.Display.RenderWindowHeight=\(frame.height)",
             ])
+        case .couchFullscreen:
+            break
         }
         arguments.append(contentsOf: ["-e", romURL.path])
         arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
@@ -1410,8 +1468,10 @@ public struct SwitchRunner: GameRunner, Sendable {
         self.profileStore = profileStore
     }
 
+    public static let detectedSwitchAppNames: [String] = ["MacGlantine", "Ryujinx", "Eden", "Sudachi"]
+
     public func runtimeStatus() async -> RuntimeStatus {
-        await runtimeManager.resolveEmulatorApp(names: ["Ryujinx", "Eden", "Sudachi"], managedID: "switch-metal")
+        await runtimeManager.resolveEmulatorApp(names: Self.detectedSwitchAppNames, managedID: "switch-metal")
     }
 
     public func displayPolicySupport(for policy: DisplayPolicy) -> DisplayPolicySupport {
@@ -1419,7 +1479,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     }
 
     public func install(request: InstallRequest, progress: @escaping @Sendable (InstallProgress) -> Void) async throws -> InstallOutcome {
-        throw RunnerError.installationNotSupported("Lar Games never downloads Switch emulators, keys, or firmware.")
+        throw RunnerError.installationNotSupported("Lar Games never downloads Switch emulators, keys, or firmware. We recommend MacGlantine for Switch 1 & 2 on Apple silicon.")
     }
 
     public func prepareLaunch(
@@ -1432,7 +1492,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, _, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install a local Switch emulator (Ryujinx, Eden, or Sudachi) in /Applications to launch Switch titles.")
+            throw RunnerError.runtimeUnavailable("Install a local Switch emulator such as MacGlantine (Switch 1 & 2), Ryujinx, Eden, or Sudachi in /Applications to launch Switch titles.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1440,7 +1500,8 @@ public struct SwitchRunner: GameRunner, Sendable {
         }
 
         let appURL = URL(fileURLWithPath: appPath)
-        let binaryURL = Self.resolveAppExecutable(in: appURL)
+        let isMacGlantine = appURL.deletingPathExtension().lastPathComponent.lowercased().contains("glantine")
+        let binaryURL = Self.resolveAppExecutable(in: appURL, preferGlantineCLI: isMacGlantine)
         guard let binaryURL else {
             throw RunnerError.runtimeUnavailable("Executable missing inside \(appPath).")
         }
@@ -1453,10 +1514,17 @@ public struct SwitchRunner: GameRunner, Sendable {
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
         var arguments: [String] = []
-        if displayPolicy == .couchFullscreen {
-            arguments.append("--fullscreen")
+        if isMacGlantine && binaryURL.lastPathComponent == "glantine-cli" {
+            if displayPolicy == .couchFullscreen {
+                arguments.append("--fullscreen")
+            }
+            arguments.append(contentsOf: ["-g", romURL.path])
+        } else {
+            if displayPolicy == .couchFullscreen {
+                arguments.append("--fullscreen")
+            }
+            arguments.append(romURL.path)
         }
-        arguments.append(romURL.path)
         arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
@@ -1492,8 +1560,14 @@ public struct SwitchRunner: GameRunner, Sendable {
         return specs
     }
 
-    private static func resolveAppExecutable(in appURL: URL) -> URL? {
+    private static func resolveAppExecutable(in appURL: URL, preferGlantineCLI: Bool = false) -> URL? {
         let fm = FileManager.default
+        if preferGlantineCLI {
+            let cliURL = appURL.appendingPathComponent("Contents/MacOS/glantine-cli")
+            if fm.isExecutableFile(atPath: cliURL.path) {
+                return cliURL
+            }
+        }
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         if let data = try? Data(contentsOf: plistURL),
            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
@@ -1529,7 +1603,7 @@ public struct RunnerRegistry: Sendable {
             NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities, profileStore: profileStore),
             WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore),
             RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
-            PPSSPPRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
+            PPSSPPRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
             DolphinRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
             SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore),
         ]

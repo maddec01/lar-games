@@ -51,10 +51,8 @@ public struct ResolvedDisplayPolicy: Sendable, Equatable {
 public enum DisplayPolicyEngine: Sendable {
     public static func support(for policy: DisplayPolicy, runnerID: RunnerID) -> DisplayPolicySupport {
         switch (runnerID, policy) {
-        case (.retroArch, .desktopWindow), (.retroArch, .couchFullscreen):
+        case (.retroArch, .desktopWindow), (.retroArch, .fullscreenWithMenuBar), (.retroArch, .couchFullscreen):
             return .supported
-        case (.retroArch, .fullscreenWithMenuBar):
-            return .approximate
 
         case (.dolphin, .desktopWindow), (.dolphin, .couchFullscreen):
             return .supported
@@ -66,14 +64,10 @@ public enum DisplayPolicyEngine: Sendable {
         case (.ppsspp, .fullscreenWithMenuBar):
             return .approximate
 
-        case (.windowsProton, .desktopWindow):
-            return .approximate
-        case (.windowsProton, .fullscreenWithMenuBar), (.windowsProton, .couchFullscreen):
+        case (.windowsProton, .desktopWindow), (.windowsProton, .fullscreenWithMenuBar), (.windowsProton, .couchFullscreen):
             return .approximate
 
-        case (.nativeMacOS, .desktopWindow):
-            return .approximate
-        case (.nativeMacOS, .fullscreenWithMenuBar), (.nativeMacOS, .couchFullscreen):
+        case (.nativeMacOS, .desktopWindow), (.nativeMacOS, .fullscreenWithMenuBar), (.nativeMacOS, .couchFullscreen):
             return .approximate
 
         case (.switchMetal, .desktopWindow):
@@ -93,13 +87,13 @@ public enum DisplayPolicyEngine: Sendable {
         switch (runnerID, requested) {
         case (.retroArch, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Approximate: opens maximized in a desktop window below the macOS menu bar (RetroArch native fullscreen enters a separate macOS Space)."
+            note = nil
         case (.dolphin, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Approximate: opens in a sized desktop window below the macOS menu bar (Qt fullscreen enters a separate macOS Space)."
+            note = "Approximate: opens a sized desktop window filling the screen below the macOS menu bar so Control Center and menus stay reachable."
         case (.ppsspp, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Approximate: launches windowed sized below the macOS menu bar via --windowed --xres/--yres so the menu bar stays reachable."
+            note = "Approximate: opens a sized desktop window below the macOS menu bar via per-session config so the menu bar stays reachable."
         case (.windowsProton, _):
             effective = requested
             note = "Approximate: Windows games manage their own windowing and fullscreen mode inside the ARM64 runtime; configure borderless windowed or fullscreen in-game."
@@ -108,10 +102,10 @@ public enum DisplayPolicyEngine: Sendable {
             note = "Approximate: native macOS games control their own windowing and fullscreen mode; toggle in-game if needed."
         case (.switchMetal, .desktopWindow):
             effective = .desktopWindow
-            note = "Approximate: launches without --fullscreen; emulator remembers its own windowed/fullscreen preference."
+            note = "Approximate: launches without --fullscreen; MacGlantine / Switch emulator uses its windowed mode."
         case (.switchMetal, .fullscreenWithMenuBar):
             effective = .desktopWindow
-            note = "Approximate: Switch emulators expose windowed or edge-to-edge fullscreen; launching without --fullscreen so the menu bar stays reachable."
+            note = "Approximate: Switch emulators expose windowed or edge-to-edge fullscreen; launching windowed so the macOS menu bar stays reachable."
         default:
             effective = requested
             note = nil
