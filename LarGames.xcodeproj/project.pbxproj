@@ -1,0 +1,292 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B10000010000000000000001 /* LarGamesApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000010000000000000001 /* LarGamesApp.swift */; };
+		B10000020000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* AppDelegate.swift */; };
+		B10000030000000000000001 /* LarMarkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000030000000000000001 /* LarMarkView.swift */; };
+		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
+		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
+		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B20000010000000000000001 /* LarGamesApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarGamesApp.swift; sourceTree = "<group>"; };
+		B20000020000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+		B20000030000000000000001 /* LarMarkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarMarkView.swift; sourceTree = "<group>"; };
+		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
+		B20000200000000000000001 /* Lar Games.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Lar Games.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		B50000010000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000110000000000000001 /* LarGamesCore in Frameworks */,
+				B10000120000000000000001 /* Sparkle in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		B70000010000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				B70000020000000000000001 /* LarGames */,
+				B70000040000000000000001 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		B70000020000000000000001 /* LarGames */ = {
+			isa = PBXGroup;
+			children = (
+				B20000010000000000000001 /* LarGamesApp.swift */,
+				B20000020000000000000001 /* AppDelegate.swift */,
+				B70000030000000000000001 /* Brand */,
+				B20000100000000000000001 /* Assets.xcassets */,
+				B20000110000000000000001 /* Info.plist */,
+				B20000120000000000000001 /* LarGames.entitlements */,
+			);
+			path = LarGames;
+			sourceTree = "<group>";
+		};
+		B70000030000000000000001 /* Brand */ = {
+			isa = PBXGroup;
+			children = (
+				B20000030000000000000001 /* LarMarkView.swift */,
+			);
+			path = Brand;
+			sourceTree = "<group>";
+		};
+		B70000040000000000000001 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B20000200000000000000001 /* Lar Games.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		B60000010000000000000001 /* Lar Games */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C10000020000000000000001 /* Build configuration list for PBXNativeTarget "Lar Games" */;
+			buildPhases = (
+				B50000100000000000000001 /* Sources */,
+				B50000010000000000000001 /* Frameworks */,
+				B50000200000000000000001 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "Lar Games";
+			packageProductDependencies = (
+				B90000010000000000000001 /* LarGamesCore */,
+				B90000020000000000000001 /* Sparkle */,
+			);
+			productName = "Lar Games";
+			productReference = B20000200000000000000001 /* Lar Games.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		B80000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = C10000010000000000000001 /* Build configuration list for PBXProject "LarGames" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = B70000010000000000000001;
+			packageReferences = (
+				B91000010000000000000001 /* XCLocalSwiftPackageReference "Packages/LarGamesCore" */,
+				B91000020000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
+			productRefGroup = B70000040000000000000001 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				B60000010000000000000001 /* Lar Games */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B50000200000000000000001 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000100000000000000001 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		B50000100000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B10000010000000000000001 /* LarGamesApp.swift in Sources */,
+				B10000020000000000000001 /* AppDelegate.swift in Sources */,
+				B10000030000000000000001 /* LarMarkView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		C20000010000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = macosx;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		C20000020000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ARCHS = arm64;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = YES;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				ONLY_ACTIVE_ARCH = NO;
+				SDKROOT = macosx;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-Osize";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		C20000030000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = LarGames/LarGames.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = LarGames/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = works.lar.games;
+				PRODUCT_NAME = "Lar Games";
+			};
+			name = Debug;
+		};
+		C20000040000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = LarGames/LarGames.entitlements;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				COMBINE_HIDPI_IMAGES = YES;
+				INFOPLIST_FILE = LarGames/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = works.lar.games;
+				PRODUCT_NAME = "Lar Games";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		C10000010000000000000001 /* Build configuration list for PBXProject "LarGames" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C20000010000000000000001 /* Debug */,
+				C20000020000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C10000020000000000000001 /* Build configuration list for PBXNativeTarget "Lar Games" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C20000030000000000000001 /* Debug */,
+				C20000040000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		B91000010000000000000001 /* XCLocalSwiftPackageReference "Packages/LarGamesCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/LarGamesCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		B91000020000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		B90000010000000000000001 /* LarGamesCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B91000010000000000000001 /* XCLocalSwiftPackageReference "Packages/LarGamesCore" */;
+			productName = LarGamesCore;
+		};
+		B90000020000000000000001 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B91000020000000000000001 /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = B80000010000000000000001 /* Project object */;
+}

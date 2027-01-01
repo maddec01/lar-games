@@ -1,0 +1,25 @@
+name: Compatibility profile submission
+description: Submit or update a per-game compatibility profile (Metal/DXMT/mtld3d tuning, launch flags, or emulator defaults)
+labels: ["compatibility"]
+body:
+  - type: input
+    id: game
+    attributes:
+      label: Game title & Steam AppID (or platform/ROM)
+      placeholder: "e.g. Fallout: New Vegas (Steam AppID 22380)"
+    validations:
+      required: true
+  - type: textarea
+    id: profile
+    attributes:
+      label: Suggested profile settings (allowlisted env vars & launch args)
+      description: Only allowlisted environment keys from docs/ARCHITECTURE.md are accepted.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Verification details
+      description: macOS version, runtime/emulator version, and observed result.
+    validations:
+      required: true

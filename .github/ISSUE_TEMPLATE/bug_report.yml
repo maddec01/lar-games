@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a crash, launch failure, save issue, or UI bug in Lar Games
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: macOS & Apple silicon model
+      placeholder: "e.g. macOS 27.3.1, MacBook Pro M4 Max"
+    validations:
+      required: true
+  - type: dropdown
+    id: runner
+    attributes:
+      label: Runner / subsystem
+      options:
+        - Native macOS
+        - Windows Proton / FEX + Metal
+        - RetroArch / libretro
+        - PPSSPP
+        - Dolphin
+        - Switch (detected)
+        - Save Vault
+        - Achievements
+        - UI / Controller / Updater
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true

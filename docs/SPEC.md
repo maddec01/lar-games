@@ -1,0 +1,43 @@
+# Lar Games — Product Specification
+
+All your games, native on Mac.
+
+## Product Goals
+- One native Apple silicon macOS app for native macOS Steam games, Windows Steam games, standalone macOS apps, and console/handheld emulators.
+- Zero-setup defaults: automatically detects local signed runtimes and emulators, and downloads pinned SHA-256–verified runtimes/cores on demand when missing (Switch emulators are detection-only).
+- Never modifies macOS Steam's `config.vdf` or reverse-engineers its binary AppInfo cache.
+- Unified playtime tracking (excluding Mac sleep, with pre-dispatch launch intent and live-process reattachment across app restarts), unified achievements (Steam Web API + RetroAchievements including Hardcore mode), and Unified Save Vault (Ludusavi filesystem manifests + emulator saves) — all local-first and architected for future Lar Account / Lar Server sync.
+- Consistent Display Policy across every runner with interactive visual previews in Settings and transparent fallback badges when a runner approximates a mode.
+- Full gamepad support (DualSense, Xbox, Nintendo) for Couch Fullscreen mode.
+
+## Display Policies
+1. **Desktop Window** — Standard resizable macOS window with title bar and macOS window controls.
+2. **Fullscreen + Menu Bar** — Borderless/sized window filling the display frame below the macOS menu bar so Control Center, clock, and menus remain reachable. Runners are labeled **Approximate** until live verification confirms the menu bar stays visible and interactive.
+3. **Couch Fullscreen** — Edge-to-edge fullscreen with controller-first navigation and zero desktop chrome.
+
+Settings displays interactive visual mockups illustrating each policy on a Mac display. Individual games may override the global policy inside the Per-Game Overrides sheet, and each game's detail view transparently displays if a runner falls back to an approximate mode.
+
+## Compatibility Profiles & Per-Game Overrides
+- Default experience is clutter-free: bundled JSON compatibility profiles automatically supply per-game Metal/DXMT/`MTLD3D_CONFIG` tuning, launch flags, and emulator core mappings using a strict exact-key environment allowlist (runner-owned isolation variables are always applied last and cannot be overridden).
+- Power users can open **Per-Game Overrides** from any game's detail view to override:
+  - Build variant (Native macOS vs. Windows build)
+  - Runner selection
+  - Display policy
+  - Custom launch arguments and allowlisted environment variables
+  - Custom save paths (and local-only Wine prefix / executable path overrides)
+
+## Security, Privacy & Safe Save Restore
+- Credentials live in macOS Keychain (`works.lar.games`). RetroAchievements passwords are exchanged once for `cheevos_token` and discarded. When launching RetroArch with RetroAchievements, `cheevos_username` and `cheevos_token` (never raw password) are placed in an isolated per-session `0700` directory (`RunTmp/<sessionId>/retroarch.cfg`, `0600`) with `config_save_on_exit = "false"` and `rgui_config_directory` redirected inside the session directory — recursively deleted on exit and swept on startup, leaving the user's real `retroarch.cfg` and config directories untouched even on manual Save Current Configuration or Save New Configuration.
+- Runtime downloads are verified against SHA-256 hashes from the Developer ID–signed app bundle's catalog (or Ed25519-signed remote updates in the future), checked against archive path traversal, and verified with `codesign` on required binaries.
+- Save Vault restores acquire both per-game and shared-container locks, skip unavailable snapshot roots, verify every target root is mounted with a non-nil `volumeUUID` bound via open directory descriptors during apply/rollback and verify every blob passes SHA-256 locally, store a strictly local `preRestore` safety backup and exact write-set journal with a durable `fsync` commit point (`applying` -> `promotingPreRestore`) so startup recovery never rolls back a committed restore, and promote `preRestore` (including `createdPaths` for clean shared-root undo) into the vault before marking `committed` and deleting staging.
+- SQLite stays strictly local; only immutable Save Vault blobs and snapshot manifests may be placed in iCloud Drive or a custom sync folder.
+
+## Lightness Budget
+Measure and record in PRs:
+- Native SwiftUI + AppKit (zero webviews/Electron).
+- Zero Lar-owned polling loops and negligible quiescent CPU (~0%) while idle (including any Lar-owned helpers), with wakeups limited to configurable Sparkle 2 automatic update checks (enabled by default in signed builds, toggleable in Settings) and launch/user-triggered dependency checks.
+- Minimal dependencies: Sparkle 2 for app updates; Apple system frameworks for everything else.
+
+## Distribution & Updates
+- Apple silicon (`arm64`), non-sandboxed Developer ID + Hardened Runtime, minimum macOS 15.0 (Windows ARM64 FEX runtime requires macOS 27+).
+- Sparkle 2 automatic updates verifying EdDSA archive signatures against embedded `SUPublicEDKey` over HTTPS GitHub Releases. Manual `Release` workflow (`nightly` from CI-green `main`, `stable` rebuilding latest nightly) matching `lar-awake`.
