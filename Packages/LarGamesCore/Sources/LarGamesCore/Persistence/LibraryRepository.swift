@@ -1,0 +1,1481 @@
+import Foundation
+
+public enum LibraryRepositoryError: Error, LocalizedError, Sendable, Equatable {
+    case installationNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .installationNotFound(id):
+            return "The selected installation (\(id)) is no longer present. Reopen Game Options to refresh."
+        }
+    }
+}
+
+/// Input unit produced by discovery scanners to reconcile into SQLite in a single transaction.
+public struct DiscoveredGameItem: Sendable, Equatable {
+    public let canonicalKey: String
+    public let title: String
+    public let source: GameSource
+    public let platformSystem: PlatformSystem
+    public let steamAppID: Int?
+    public let buildVariant: BuildVariant
+    public let installOwner: InstallOwner
+    public let installPath: String
+    public let executablePath: String?
+    public let installedBuildID: String?
+    public let updateRequired: Bool
+    public let romHash: String?
+    public let localArtworkHints: [ArtworkSlot: String]
+    public let artworkDimensions: [ArtworkSlot: (width: Int, height: Int)]
+    public let artworkFingerprints: [ArtworkSlot: String]
+    public let isBuildResolved: Bool
+    public let libraryFolderID: String?
+
+    public init(
+        canonicalKey: String,
+        title: String,
+        source: GameSource,
+        platformSystem: PlatformSystem,
+        steamAppID: Int? = nil,
+        buildVariant: BuildVariant,
+        installOwner: InstallOwner,
+        installPath: String,
+        executablePath: String? = nil,
+        installedBuildID: String? = nil,
+        updateRequired: Bool = false,
+        romHash: String? = nil,
+        localArtworkHints: [ArtworkSlot: String] = [:],
+        artworkDimensions: [ArtworkSlot: (width: Int, height: Int)] = [:],
+        artworkFingerprints: [ArtworkSlot: String] = [:],
+        isBuildResolved: Bool = true,
+        libraryFolderID: String? = nil
+    ) {
+        self.canonicalKey = canonicalKey
+        self.title = title
+        self.source = source
+        self.platformSystem = platformSystem
+        self.steamAppID = steamAppID
+        self.buildVariant = buildVariant
+        self.installOwner = installOwner
+        self.installPath = URL(fileURLWithPath: installPath).standardizedFileURL.path
+        self.executablePath = executablePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        self.installedBuildID = installedBuildID
+        self.updateRequired = updateRequired
+        self.romHash = romHash
+        self.localArtworkHints = localArtworkHints
+        self.artworkDimensions = artworkDimensions
+        self.artworkFingerprints = artworkFingerprints
+        self.isBuildResolved = isBuildResolved
+        self.libraryFolderID = libraryFolderID
+    }
+
+    public static func == (lhs: DiscoveredGameItem, rhs: DiscoveredGameItem) -> Bool {
+        lhs.canonicalKey == rhs.canonicalKey
+            && lhs.title == rhs.title
+            && lhs.source == rhs.source
+            && lhs.platformSystem == rhs.platformSystem
+            && lhs.steamAppID == rhs.steamAppID
+            && lhs.buildVariant == rhs.buildVariant
+            && lhs.installOwner == rhs.installOwner
+            && lhs.installPath == rhs.installPath
+            && lhs.executablePath == rhs.executablePath
+            && lhs.installedBuildID == rhs.installedBuildID
+            && lhs.updateRequired == rhs.updateRequired
+            && lhs.romHash == rhs.romHash
+            && lhs.localArtworkHints == rhs.localArtworkHints
+            && lhs.isBuildResolved == rhs.isBuildResolved
+            && lhs.libraryFolderID == rhs.libraryFolderID
+    }
+}
+
+/// Identifies a root directory that was confirmed mounted and successfully enumerated during a scan.
+/// Only installations under a successfully scanned scope (and NOT under `excludedSubtrees` or matching
+/// `excludedSteamAppIDs`) are eligible for removal pruning.
+public struct ScannedRootScope: Sendable, Equatable, Hashable {
+    public let source: GameSource
+    public let installOwner: InstallOwner
+    public let rootPath: String
+    public let libraryFolderID: String?
+    public let excludedSubtrees: Set<String>
+    public let excludedSteamAppIDs: Set<Int>
+
+    public init(
+        source: GameSource,
+        installOwner: InstallOwner,
+        rootPath: String,
+        libraryFolderID: String? = nil,
+        excludedSubtrees: Set<String> = [],
+        excludedSteamAppIDs: Set<Int> = []
+    ) {
+        self.source = source
+        self.installOwner = installOwner
+        self.rootPath = URL(fileURLWithPath: rootPath).standardizedFileURL.path
+        self.libraryFolderID = libraryFolderID
+        self.excludedSubtrees = Set(excludedSubtrees.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        self.excludedSteamAppIDs = excludedSteamAppIDs
+    }
+}
+
+/// High-level local-first repository over `SQLiteDatabase`.
+public actor LibraryRepository {
+    public let database: SQLiteDatabase
+    public let deviceID: String
+
+    public init(database: SQLiteDatabase, deviceID: String = LibraryRepository.defaultDeviceID()) {
+        self.database = database
+        self.deviceID = deviceID
+    }
+
+    public static func defaultDeviceID() -> String {
+        let key = "works.lar.games.deviceID"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let created = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(created, forKey: key)
+        return created
+    }
+
+    // MARK: - Discovery Reconciliation
+
+    /// Reconciles discovered games and installations in a single SQLite transaction.
+    /// - Drops items/scopes whose user-configured `libraryFolderID` was removed concurrently mid-scan.
+    /// - Preserves favorites, overrides, sessions, local custom paths, and user artwork overrides.
+    /// - Computes final `(title, platform_system, supported_builds_json)` ONCE after pruning and ONLY bumps
+    ///   synced `games` conflict metadata (`revision`, `updated_at`, `device_id`) when a synced field changed.
+    /// - Respects tombstoned games (`deleted_at IS NOT NULL`) without silently reviving them.
+    /// - Mount-safely prunes missing `game_installations` strictly under enumerated `scannedScopes`,
+    ///   excluding unreadable subtrees and transiently unparseable Steam manifests.
+    public func reconcileDiscoveredItems(
+        _ items: [DiscoveredGameItem],
+        scannedScopes: [ScannedRootScope] = [],
+        now: Date = Date()
+    ) async throws {
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+
+        // Precompute artwork fingerprints outside the SQLite write transaction when callers didn't pass them.
+        var precomputedFingerprints: [String: String?] = [:]
+        for item in items {
+            for (slot, sourcePath) in item.localArtworkHints {
+                if let provided = item.artworkFingerprints[slot] {
+                    precomputedFingerprints[sourcePath] = provided
+                } else if precomputedFingerprints[sourcePath] == nil {
+                    precomputedFingerprints[sourcePath] = ImageHeaderProbe.fileFingerprint(atPath: sourcePath)
+                }
+            }
+        }
+        let artworkFingerprintsByPath = precomputedFingerprints
+
+        try await database.inTransaction { tx in
+            // Re-verify active library folders inside the write lock so a folder removed mid-scan
+            // can never leave ghost installations behind.
+            let activeFolderIDs = Set(
+                try tx.query("SELECT id FROM library_folders;").compactMap { $0.string("id") }
+            )
+            let rawValidItems = items.filter { item in
+                guard let folderID = item.libraryFolderID else { return true }
+                return activeFolderIDs.contains(folderID)
+            }
+
+            // Deduplicate Steam-owned candidates AFTER validating active folders:
+            // - Keep coexisting resolved builds of different variants (e.g. macOS + Windows).
+            // - Drop unresolved candidates whenever any resolved candidate exists for the same AppID.
+            // - Deduplicate identical `(appID, buildVariant)` resolved candidates and duplicate unresolved candidates.
+            var resolvedSteamAppIDs: Set<Int> = []
+            for item in rawValidItems where item.source == .steam && item.installOwner == .steam && item.isBuildResolved {
+                if let appID = item.steamAppID {
+                    resolvedSteamAppIDs.insert(appID)
+                }
+            }
+            var seenResolvedVariant: Set<String> = []
+            var seenUnresolvedAppID: Set<Int> = []
+            var validItems: [DiscoveredGameItem] = []
+            for item in rawValidItems {
+                if item.source == .steam, item.installOwner == .steam, let appID = item.steamAppID {
+                    if item.isBuildResolved {
+                        let key = "\(appID):\(item.buildVariant.rawValue)"
+                        guard seenResolvedVariant.insert(key).inserted else { continue }
+                    } else {
+                        guard !resolvedSteamAppIDs.contains(appID),
+                              seenUnresolvedAppID.insert(appID).inserted
+                        else { continue }
+                    }
+                }
+                validItems.append(item)
+            }
+
+            // Keep every active scope's `excludedSteamAppIDs` intact: a resolved build in Library B
+            // MUST NEVER strip a transient manifest/unresolved exclusion protecting a coexisting build
+            // in Library A!
+            let validScopes: [ScannedRootScope] = scannedScopes.filter { scope in
+                guard let folderID = scope.libraryFolderID else { return true }
+                return activeFolderIDs.contains(folderID)
+            }
+
+            struct DiscoveredGameUpdate {
+                var title: String
+                var resolvedBuilds: Set<BuildVariant>
+                var fallbackSystem: PlatformSystem
+            }
+
+            var seenInstallationIDs: Set<String> = []
+            var touchedGameIDs: Set<String> = []
+            var pendingUpdates: [String: DiscoveredGameUpdate] = [:]
+
+            for item in validItems {
+                let isProvisionalROM = item.canonicalKey.hasPrefix("rom-provisional:")
+                let existingRow = try Self.resolveExistingGameRow(for: item, isProvisionalROM: isProvisionalROM, tx: tx)
+
+                let gameID: String
+                if let existing = existingRow, let existingID = existing.string("id") {
+                    gameID = existingID
+                    touchedGameIDs.insert(gameID)
+
+                    var update = pendingUpdates[gameID] ?? DiscoveredGameUpdate(
+                        title: item.title,
+                        resolvedBuilds: [],
+                        fallbackSystem: item.platformSystem
+                    )
+                    update.title = item.title
+                    if item.isBuildResolved {
+                        update.resolvedBuilds.insert(item.buildVariant)
+                    }
+                    pendingUpdates[gameID] = update
+                } else {
+                    gameID = UUID().uuidString.lowercased()
+                    touchedGameIDs.insert(gameID)
+                    let syncID = SyncIDGenerator.uuidV5(for: item.canonicalKey)
+                    let builds: [BuildVariant] = item.isBuildResolved ? [item.buildVariant] : []
+                    try tx.execute(
+                        """
+                        INSERT INTO games (
+                            id, sync_id, canonical_key, title, source, platform_system,
+                            steam_app_id, supported_builds_json, is_favorite, preferred_build,
+                            steam_playtime_seconds, updated_at, deleted_at, revision, device_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'auto', NULL, ?, NULL, 1, ?);
+                        """,
+                        parameters: [
+                            .text(gameID),
+                            .text(syncID),
+                            .text(item.canonicalKey),
+                            .text(item.title),
+                            .text(item.source.rawValue),
+                            .text(item.platformSystem.rawValue),
+                            item.steamAppID.map { .integer(Int64($0)) } ?? .null,
+                            .text(Self.encodeJSON(builds)),
+                            .real(ts),
+                            .text(devID),
+                        ]
+                    )
+                }
+
+                // Upsert installation preserving local-only wine_prefix_path & custom_executable_path.
+                // When build detection is unresolved (e.g. Steam mid-update or transiently unreadable folder)
+                // and an existing installation already lives at this path/owner, keep the known installation
+                // intact instead of overwriting or guessing a different variant.
+                let installationID = try Self.upsertInstallation(
+                    gameID: gameID,
+                    item: item,
+                    provisionalKey: isProvisionalROM ? item.canonicalKey : nil,
+                    verifiedAt: ts,
+                    tx: tx
+                )
+                seenInstallationIDs.insert(installationID)
+
+                // Record durable ROM alias so promoted ROMs remain linked even if installations are
+                // later pruned (e.g., folder removed and re-added).
+                if isProvisionalROM {
+                    try tx.execute(
+                        """
+                        INSERT INTO rom_aliases (provisional_key, game_id, install_path)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(provisional_key) DO UPDATE SET
+                            game_id = excluded.game_id,
+                            install_path = excluded.install_path;
+                        """,
+                        parameters: [.text(item.canonicalKey), .text(gameID), .text(item.installPath)]
+                    )
+                }
+
+                // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
+                // until cached in PR 3), never overwriting user overrides, refreshing dimensions and
+                // `updated_at` whenever artwork content changes (even with identical dimensions or older mtime),
+                // and leaving `updated_at` completely flat when unchanged.
+                for (slot, sourcePath) in item.localArtworkHints {
+                    let dims = item.artworkDimensions[slot]
+                    let fingerprint = item.artworkFingerprints[slot] ?? (artworkFingerprintsByPath[sourcePath] ?? nil)
+                    let existingArt = try tx.query(
+                        "SELECT id, source_url, width, height, is_user_override, updated_at, source_fingerprint FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        parameters: [.text(gameID), .text(slot.rawValue)]
+                    ).first
+                    if let existingArt {
+                        if existingArt.bool("is_user_override") { continue }
+                        let sameSource = existingArt.string("source_url") == sourcePath
+                        let existingW = existingArt.int("width")
+                        let existingH = existingArt.int("height")
+                        let existingUpdatedAt = existingArt.double("updated_at") ?? 0
+                        let existingFingerprint = existingArt.string("source_fingerprint")
+                        let newW = dims?.width
+                        let newH = dims?.height
+                        let dimsChanged = (newW != existingW) || (newH != existingH)
+                        let contentChanged = fingerprint != existingFingerprint
+                        if sameSource && !dimsChanged && !contentChanged { continue }
+                        if let artID = existingArt.string("id") {
+                            let nextUpdatedAt = max(ts, existingUpdatedAt + 0.001)
+                            try tx.execute(
+                                """
+                                UPDATE game_artwork
+                                SET provider_id = 'local',
+                                    source_url = ?,
+                                    width = ?,
+                                    height = ?,
+                                    source_fingerprint = ?,
+                                    updated_at = ?
+                                WHERE id = ?;
+                                """,
+                                parameters: [
+                                    .text(sourcePath),
+                                    newW.map { .integer(Int64($0)) } ?? .null,
+                                    newH.map { .integer(Int64($0)) } ?? .null,
+                                    fingerprint.map(SQLiteValue.text) ?? .null,
+                                    .real(nextUpdatedAt),
+                                    .text(artID),
+                                ]
+                            )
+                        }
+                    } else {
+                        try tx.execute(
+                            """
+                            INSERT INTO game_artwork (
+                                id, game_id, slot, provider_id, source_url, local_cache_path,
+                                is_user_override, width, height, source_fingerprint, updated_at
+                            ) VALUES (?, ?, ?, 'local', ?, NULL, 0, ?, ?, ?, ?);
+                            """,
+                            parameters: [
+                                .text(UUID().uuidString.lowercased()),
+                                .text(gameID),
+                                .text(slot.rawValue),
+                                .text(sourcePath),
+                                dims.map { .integer(Int64($0.width)) } ?? .null,
+                                dims.map { .integer(Int64($0.height)) } ?? .null,
+                                fingerprint.map(SQLiteValue.text) ?? .null,
+                                .real(ts),
+                            ]
+                        )
+                    }
+                }
+            }
+
+            // Mount-safe pruning: retire unseen installations strictly under enumerated scopes,
+            // respecting unreadable subtrees and transiently unparseable Steam manifests.
+            if !validScopes.isEmpty {
+                let prunedGameIDs = try Self.pruneUnseenInstallations(
+                    scannedScopes: validScopes,
+                    seenInstallationIDs: seenInstallationIDs,
+                    tx: tx
+                )
+                touchedGameIDs.formUnion(prunedGameIDs)
+            }
+
+            // Compute final synced fields ONCE per touched game after pruning, bumping revision ONLY if changed.
+            for gameID in touchedGameIDs {
+                guard let row = try tx.query(
+                    "SELECT title, source, platform_system, supported_builds_json, deleted_at FROM games WHERE id = ?;",
+                    parameters: [.text(gameID)]
+                ).first,
+                    row.double("deleted_at") == nil
+                else { continue }
+
+                let currentTitle = row.string("title") ?? ""
+                let currentSystem = row.string("platform_system") ?? ""
+                let currentBuilds = Self.decodeBuilds(row.string("supported_builds_json"))
+                let source = row.string("source").flatMap(GameSource.init(rawValue:)) ?? .steam
+
+                let desiredTitle = pendingUpdates[gameID]?.title ?? currentTitle
+                var desiredBuilds = currentBuilds
+                if let resolved = pendingUpdates[gameID]?.resolvedBuilds {
+                    for variant in [BuildVariant.macOS, .windows, .rom] where resolved.contains(variant) && !desiredBuilds.contains(variant) {
+                        desiredBuilds.append(variant)
+                    }
+                }
+
+                let desiredSystem: String
+                if source == .steam {
+                    let installRows = try tx.query(
+                        "SELECT DISTINCT build_variant FROM game_installations WHERE game_id = ?;",
+                        parameters: [.text(gameID)]
+                    )
+                    let activeVariants = installRows.compactMap { $0.string("build_variant").flatMap(BuildVariant.init(rawValue:)) }
+                    if !activeVariants.isEmpty {
+                        desiredSystem = activeVariants.contains(.macOS) ? PlatformSystem.macOS.rawValue : PlatformSystem.windows.rawValue
+                    } else {
+                        desiredSystem = currentSystem
+                    }
+                } else {
+                    desiredSystem = pendingUpdates[gameID]?.fallbackSystem.rawValue ?? currentSystem
+                }
+
+                let oldBuildsJSON = Self.encodeJSON(currentBuilds)
+                let newBuildsJSON = Self.encodeJSON(desiredBuilds)
+
+                if currentTitle != desiredTitle || currentSystem != desiredSystem || oldBuildsJSON != newBuildsJSON {
+                    try tx.execute(
+                        """
+                        UPDATE games
+                        SET title = ?, platform_system = ?, supported_builds_json = ?,
+                            updated_at = ?, revision = revision + 1, device_id = ?
+                        WHERE id = ?;
+                        """,
+                        parameters: [
+                            .text(desiredTitle),
+                            .text(desiredSystem),
+                            .text(newBuildsJSON),
+                            .real(ts),
+                            .text(devID),
+                            .text(gameID),
+                        ]
+                    )
+                }
+            }
+        }
+    }
+
+    /// Promotes a provisional ROM game (`rom-provisional:...`) to its content-hashed key (`rom:<system>:<hash>`),
+    /// preserving durable `rom_aliases` and merging installations, favorites, sessions, overrides, achievements,
+    /// snapshots, and user artwork cleanly if the hashed title already exists.
+    public func promoteProvisionalROM(gameID: String, system: PlatformSystem, contentHash: String, now: Date = Date()) async throws -> String {
+        let targetKey = "rom:\(system.rawValue):\(contentHash)"
+        let targetSyncID = SyncIDGenerator.uuidV5(for: targetKey)
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+
+        return try await database.inTransaction { tx in
+            // Ensure current game's provisional key + install paths are preserved in `rom_aliases`.
+            if let srcGameRow = try tx.query("SELECT canonical_key FROM games WHERE id = ?;", parameters: [.text(gameID)]).first,
+               let srcKey = srcGameRow.string("canonical_key"),
+               srcKey.hasPrefix("rom-provisional:") {
+                let instPath = try tx.query(
+                    "SELECT install_path FROM game_installations WHERE game_id = ? LIMIT 1;",
+                    parameters: [.text(gameID)]
+                ).first?.string("install_path") ?? ""
+                try tx.execute(
+                    """
+                    INSERT INTO rom_aliases (provisional_key, game_id, install_path)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(provisional_key) DO UPDATE SET
+                        game_id = excluded.game_id,
+                        install_path = CASE WHEN excluded.install_path != '' THEN excluded.install_path ELSE rom_aliases.install_path END;
+                    """,
+                    parameters: [.text(srcKey), .text(gameID), .text(instPath)]
+                )
+            }
+
+            let existingTarget = try tx.query(
+                "SELECT id, is_favorite FROM games WHERE canonical_key = ?;",
+                parameters: [.text(targetKey)]
+            )
+
+            if let targetRow = existingTarget.first, let targetID = targetRow.string("id"), targetID != gameID {
+                let sourceRows = try tx.query(
+                    "SELECT is_favorite FROM games WHERE id = ?;",
+                    parameters: [.text(gameID)]
+                )
+                let targetFav = targetRow.bool("is_favorite")
+                let sourceFav = sourceRows.first?.bool("is_favorite") ?? false
+                if sourceFav && !targetFav {
+                    try tx.execute(
+                        """
+                        UPDATE games
+                        SET is_favorite = 1, updated_at = ?, revision = revision + 1, device_id = ?
+                        WHERE id = ?;
+                        """,
+                        parameters: [.real(ts), .text(devID), .text(targetID)]
+                    )
+                }
+
+                // Re-point durable ROM aliases from source game to target game BEFORE deleting source.
+                try tx.execute(
+                    "UPDATE rom_aliases SET game_id = ? WHERE game_id = ?;",
+                    parameters: [.text(targetID), .text(gameID)]
+                )
+
+                // Merge installations: preserve distinct ROM install paths; if a duplicate path already exists on
+                // target, re-point any play_sessions referencing the discarded installation before deleting it.
+                let sourceInstalls = try tx.query(
+                    "SELECT id, build_variant, install_owner, install_path FROM game_installations WHERE game_id = ?;",
+                    parameters: [.text(gameID)]
+                )
+                for srcInst in sourceInstalls {
+                    guard let srcInstID = srcInst.string("id"),
+                          let variant = srcInst.string("build_variant"),
+                          let owner = srcInst.string("install_owner"),
+                          let installPath = srcInst.string("install_path")
+                    else { continue }
+
+                    let existingTargetInst: [SQLiteRow]
+                    if variant == BuildVariant.rom.rawValue {
+                        existingTargetInst = try tx.query(
+                            """
+                            SELECT id FROM game_installations
+                            WHERE game_id = ? AND build_variant = 'rom' AND install_owner = ? AND install_path = ?;
+                            """,
+                            parameters: [.text(targetID), .text(owner), .text(installPath)]
+                        )
+                    } else {
+                        existingTargetInst = try tx.query(
+                            """
+                            SELECT id FROM game_installations
+                            WHERE game_id = ? AND build_variant = ? AND install_owner = ?;
+                            """,
+                            parameters: [.text(targetID), .text(variant), .text(owner)]
+                        )
+                    }
+
+                    if let survivingInstID = existingTargetInst.first?.string("id") {
+                        try tx.execute(
+                            "UPDATE play_sessions SET installation_id = ? WHERE installation_id = ?;",
+                            parameters: [.text(survivingInstID), .text(srcInstID)]
+                        )
+                        try tx.execute(
+                            "UPDATE game_installations SET rom_hash = COALESCE(rom_hash, ?) WHERE id = ?;",
+                            parameters: [.text(contentHash), .text(survivingInstID)]
+                        )
+                        try tx.execute("DELETE FROM game_installations WHERE id = ?;", parameters: [.text(srcInstID)])
+                    } else {
+                        try tx.execute(
+                            "UPDATE game_installations SET game_id = ?, rom_hash = ? WHERE id = ?;",
+                            parameters: [.text(targetID), .text(contentHash), .text(srcInstID)]
+                        )
+                    }
+                }
+
+                // Move play sessions, achievements, snapshots
+                try tx.execute("UPDATE play_sessions SET game_id = ? WHERE game_id = ?;", parameters: [.text(targetID), .text(gameID)])
+                try tx.execute("UPDATE OR IGNORE achievements SET game_id = ? WHERE game_id = ?;", parameters: [.text(targetID), .text(gameID)])
+                try tx.execute("UPDATE save_snapshots SET game_id = ? WHERE game_id = ?;", parameters: [.text(targetID), .text(gameID)])
+
+                // Merge artwork: source user overrides always win over non-override target slots; missing slots copy over.
+                let sourceArtwork = try tx.query(
+                    "SELECT id, slot, is_user_override FROM game_artwork WHERE game_id = ?;",
+                    parameters: [.text(gameID)]
+                )
+                for srcArt in sourceArtwork {
+                    guard let srcArtID = srcArt.string("id"), let slot = srcArt.string("slot") else { continue }
+                    let srcIsOverride = srcArt.bool("is_user_override")
+                    let targetArt = try tx.query(
+                        "SELECT id, is_user_override FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        parameters: [.text(targetID), .text(slot)]
+                    ).first
+
+                    if let targetArt, let targetArtID = targetArt.string("id") {
+                        let targetIsOverride = targetArt.bool("is_user_override")
+                        if srcIsOverride && !targetIsOverride {
+                            try tx.execute("DELETE FROM game_artwork WHERE id = ?;", parameters: [.text(targetArtID)])
+                            try tx.execute("UPDATE game_artwork SET game_id = ? WHERE id = ?;", parameters: [.text(targetID), .text(srcArtID)])
+                        }
+                    } else {
+                        try tx.execute("UPDATE game_artwork SET game_id = ? WHERE id = ?;", parameters: [.text(targetID), .text(srcArtID)])
+                    }
+                }
+
+                // Merge game_overrides: source's live override wins if target has no override OR only a tombstoned one.
+                let sourceOverride = try tx.query(
+                    "SELECT id, deleted_at FROM game_overrides WHERE game_id = ?;",
+                    parameters: [.text(gameID)]
+                ).first
+                if let sourceOverride, let srcOvID = sourceOverride.string("id"), sourceOverride.double("deleted_at") == nil {
+                    let targetOverride = try tx.query(
+                        "SELECT id, deleted_at FROM game_overrides WHERE game_id = ?;",
+                        parameters: [.text(targetID)]
+                    ).first
+                    if let targetOverride, let targetOvID = targetOverride.string("id") {
+                        if targetOverride.double("deleted_at") != nil {
+                            try tx.execute("DELETE FROM game_overrides WHERE id = ?;", parameters: [.text(targetOvID)])
+                            try tx.execute("UPDATE game_overrides SET game_id = ? WHERE id = ?;", parameters: [.text(targetID), .text(srcOvID)])
+                        }
+                    } else {
+                        try tx.execute("UPDATE game_overrides SET game_id = ? WHERE id = ?;", parameters: [.text(targetID), .text(srcOvID)])
+                    }
+                }
+
+                try tx.execute("DELETE FROM games WHERE id = ?;", parameters: [.text(gameID)])
+                return targetID
+            } else {
+                try tx.execute(
+                    """
+                    UPDATE games
+                    SET canonical_key = ?, sync_id = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                    WHERE id = ?;
+                    """,
+                    parameters: [.text(targetKey), .text(targetSyncID), .real(ts), .text(devID), .text(gameID)]
+                )
+                try tx.execute(
+                    "UPDATE game_installations SET rom_hash = ? WHERE game_id = ?;",
+                    parameters: [.text(contentHash), .text(gameID)]
+                )
+                return gameID
+            }
+        }
+    }
+
+    // MARK: - Queries
+
+    /// Reads games, installations, overrides, artwork, and derived playtime inside a single read snapshot transaction.
+    public func fetchLibraryGames() async throws -> [LibraryGame] {
+        try await database.inReadTransaction { tx in
+            let gameRows = try tx.query(
+                """
+                SELECT g.*,
+                       COALESCE(ps.total_seconds, 0) AS derived_playtime_seconds,
+                       ps.last_played_at AS derived_last_played_at
+                FROM games g
+                LEFT JOIN (
+                    SELECT game_id,
+                           SUM(duration_seconds) AS total_seconds,
+                           MAX(COALESCE(ended_at, started_at)) AS last_played_at
+                    FROM play_sessions
+                    WHERE deleted_at IS NULL
+                    GROUP BY game_id
+                ) ps ON ps.game_id = g.id
+                WHERE g.deleted_at IS NULL
+                ORDER BY g.title COLLATE NOCASE ASC;
+                """
+            )
+
+            let installRows = try tx.query("SELECT * FROM game_installations;")
+            let overrideRows = try tx.query("SELECT * FROM game_overrides WHERE deleted_at IS NULL;")
+            let artworkRows = try tx.query("SELECT * FROM game_artwork;")
+
+            var installsByGame: [String: [GameInstallation]] = [:]
+            for row in installRows {
+                guard let inst = Self.parseInstallation(row) else { continue }
+                installsByGame[inst.gameID, default: []].append(inst)
+            }
+
+            var overridesByGame: [String: GameOverride] = [:]
+            for row in overrideRows {
+                guard let ov = Self.parseOverride(row) else { continue }
+                overridesByGame[ov.gameID] = ov
+            }
+
+            var artworkByGame: [String: [ArtworkSlot: GameArtworkRecord]] = [:]
+            for row in artworkRows {
+                guard let art = Self.parseArtwork(row) else { continue }
+                artworkByGame[art.gameID, default: [:]][art.slot] = art
+            }
+
+            return gameRows.compactMap { row -> LibraryGame? in
+                guard let game = Self.parseGame(row) else { return nil }
+                let playtime = row.int("derived_playtime_seconds") ?? 0
+                let lastPlayed = row.double("derived_last_played_at").map { Date(timeIntervalSince1970: $0) }
+                return LibraryGame(
+                    game: game,
+                    installations: installsByGame[game.id] ?? [],
+                    override: overridesByGame[game.id],
+                    artwork: artworkByGame[game.id] ?? [:],
+                    totalPlaytimeSeconds: playtime,
+                    lastPlayedAt: lastPlayed
+                )
+            }
+        }
+    }
+
+    // MARK: - Mutations
+
+    public func setFavorite(gameID: String, isFavorite: Bool, now: Date = Date()) async throws {
+        try await database.execute(
+            """
+            UPDATE games
+            SET is_favorite = ?, updated_at = ?, revision = revision + 1, device_id = ?
+            WHERE id = ?;
+            """,
+            parameters: [
+                .integer(isFavorite ? 1 : 0),
+                .real(now.timeIntervalSince1970),
+                .text(deviceID),
+                .text(gameID),
+            ]
+        )
+    }
+
+    public func hideGame(gameID: String, now: Date = Date()) async throws {
+        let ts = now.timeIntervalSince1970
+        try await database.execute(
+            """
+            UPDATE games
+            SET deleted_at = ?, updated_at = ?, revision = revision + 1, device_id = ?
+            WHERE id = ? AND deleted_at IS NULL;
+            """,
+            parameters: [.real(ts), .real(ts), .text(deviceID), .text(gameID)]
+        )
+    }
+
+    public func restoreTombstonedGame(gameID: String, now: Date = Date()) async throws {
+        try await database.execute(
+            """
+            UPDATE games
+            SET deleted_at = NULL, updated_at = ?, revision = revision + 1, device_id = ?
+            WHERE id = ? AND deleted_at IS NOT NULL;
+            """,
+            parameters: [
+                .real(now.timeIntervalSince1970),
+                .text(deviceID),
+                .text(gameID),
+            ]
+        )
+    }
+
+    public func saveOverride(_ override: GameOverride, now: Date = Date()) async throws {
+        try await saveOverrideAndLocalPaths(
+            override,
+            installationID: nil,
+            customExecutablePath: nil,
+            winePrefixPath: nil,
+            now: now
+        )
+    }
+
+    /// Atomically persists per-game synced overrides and optional machine-local installation paths
+    /// in a single SQLite transaction. Validates that `installationID` exists and belongs to `override.gameID`
+    /// so stale installation edits roll back cleanly rather than silently succeeding.
+    public func saveOverrideAndLocalPaths(
+        _ override: GameOverride,
+        installationID: String?,
+        customExecutablePath: String?,
+        winePrefixPath: String?,
+        now: Date = Date()
+    ) async throws {
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            if let installationID {
+                let exists = try tx.query(
+                    "SELECT id FROM game_installations WHERE id = ? AND game_id = ?;",
+                    parameters: [.text(installationID), .text(override.gameID)]
+                )
+                guard !exists.isEmpty else {
+                    throw LibraryRepositoryError.installationNotFound(installationID)
+                }
+            }
+
+            try tx.execute(
+                """
+                INSERT INTO game_overrides (
+                    id, sync_id, game_id, preferred_build, runner_id, display_policy,
+                    launch_args_json, env_vars_json, custom_save_paths_json,
+                    updated_at, deleted_at, revision, device_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, ?)
+                ON CONFLICT(game_id) DO UPDATE SET
+                    preferred_build = excluded.preferred_build,
+                    runner_id = excluded.runner_id,
+                    display_policy = excluded.display_policy,
+                    launch_args_json = excluded.launch_args_json,
+                    env_vars_json = excluded.env_vars_json,
+                    custom_save_paths_json = excluded.custom_save_paths_json,
+                    updated_at = excluded.updated_at,
+                    deleted_at = NULL,
+                    revision = game_overrides.revision + 1,
+                    device_id = excluded.device_id;
+                """,
+                parameters: [
+                    .text(override.id),
+                    .text(override.syncID),
+                    .text(override.gameID),
+                    override.preferredBuild.map { .text($0.rawValue) } ?? .null,
+                    override.runnerID.map { .text($0.rawValue) } ?? .null,
+                    override.displayPolicy.map { .text($0.rawValue) } ?? .null,
+                    .text(Self.encodeJSON(override.launchArgs)),
+                    .text(Self.encodeJSON(override.envVars)),
+                    .text(Self.encodeJSON(override.customSavePaths)),
+                    .real(ts),
+                    .text(devID),
+                ]
+            )
+
+            if let installationID {
+                try tx.execute(
+                    """
+                    UPDATE game_installations
+                    SET custom_executable_path = ?, wine_prefix_path = ?
+                    WHERE id = ? AND game_id = ?;
+                    """,
+                    parameters: [
+                        customExecutablePath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
+                        winePrefixPath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
+                        .text(installationID),
+                        .text(override.gameID),
+                    ]
+                )
+            }
+        }
+    }
+
+    public func clearOverride(gameID: String, now: Date = Date()) async throws {
+        try await clearOverrideAndLocalPaths(gameID: gameID, installationID: nil, now: now)
+    }
+
+    /// Atomically tombstones a game's override and clears local installation path overrides in one transaction.
+    public func clearOverrideAndLocalPaths(
+        gameID: String,
+        installationID: String?,
+        now: Date = Date()
+    ) async throws {
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            if let installationID {
+                let exists = try tx.query(
+                    "SELECT id FROM game_installations WHERE id = ? AND game_id = ?;",
+                    parameters: [.text(installationID), .text(gameID)]
+                )
+                guard !exists.isEmpty else {
+                    throw LibraryRepositoryError.installationNotFound(installationID)
+                }
+            }
+
+            try tx.execute(
+                """
+                UPDATE game_overrides
+                SET deleted_at = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                WHERE game_id = ?;
+                """,
+                parameters: [
+                    .real(ts),
+                    .real(ts),
+                    .text(devID),
+                    .text(gameID),
+                ]
+            )
+
+            if let installationID {
+                try tx.execute(
+                    """
+                    UPDATE game_installations
+                    SET custom_executable_path = NULL, wine_prefix_path = NULL
+                    WHERE id = ? AND game_id = ?;
+                    """,
+                    parameters: [.text(installationID), .text(gameID)]
+                )
+            } else {
+                try tx.execute(
+                    """
+                    UPDATE game_installations
+                    SET custom_executable_path = NULL, wine_prefix_path = NULL
+                    WHERE game_id = ?;
+                    """,
+                    parameters: [.text(gameID)]
+                )
+            }
+        }
+    }
+
+    public func updateLocalInstallationPaths(
+        installationID: String,
+        customExecutablePath: String?,
+        winePrefixPath: String?
+    ) async throws {
+        try await database.execute(
+            """
+            UPDATE game_installations
+            SET custom_executable_path = ?, wine_prefix_path = ?
+            WHERE id = ?;
+            """,
+            parameters: [
+                customExecutablePath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
+                winePrefixPath.flatMap { $0.isEmpty ? nil : SQLiteValue.text($0) } ?? .null,
+                .text(installationID),
+            ]
+        )
+    }
+
+    public func upsertArtwork(_ record: GameArtworkRecord) async throws {
+        try await database.execute(
+            """
+            INSERT INTO game_artwork (
+                id, game_id, slot, provider_id, source_url, local_cache_path,
+                is_user_override, width, height, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(game_id, slot) DO UPDATE SET
+                provider_id = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.provider_id ELSE game_artwork.provider_id END,
+                source_url = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.source_url ELSE game_artwork.source_url END,
+                local_cache_path = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.local_cache_path ELSE game_artwork.local_cache_path END,
+                is_user_override = CASE WHEN excluded.is_user_override = 1 THEN 1 ELSE game_artwork.is_user_override END,
+                width = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.width ELSE game_artwork.width END,
+                height = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.height ELSE game_artwork.height END,
+                updated_at = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.updated_at ELSE game_artwork.updated_at END;
+            """,
+            parameters: [
+                .text(record.id),
+                .text(record.gameID),
+                .text(record.slot.rawValue),
+                .text(record.providerID),
+                record.sourceURL.map(SQLiteValue.text) ?? .null,
+                record.localCachePath.map(SQLiteValue.text) ?? .null,
+                .integer(record.isUserOverride ? 1 : 0),
+                record.width.map { .integer(Int64($0)) } ?? .null,
+                record.height.map { .integer(Int64($0)) } ?? .null,
+                .real(record.updatedAt.timeIntervalSince1970),
+            ]
+        )
+    }
+
+    public func insertPlaySession(_ session: PlaySessionRecord) async throws {
+        try await database.execute(
+            """
+            INSERT INTO play_sessions (
+                id, sync_id, game_id, installation_id, runner_id, device_id,
+                started_at, ended_at, sleep_excluded_seconds, duration_seconds,
+                exit_code, status, launch_strategy, tracked_pid, tracked_pid_start_time,
+                tracked_bundle_id, tracked_executable_path, tracked_wine_prefix,
+                pinned_runtime_path, protected_save_roots_json, updated_at, deleted_at, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?);
+            """,
+            parameters: [
+                .text(session.id),
+                .text(session.syncID),
+                .text(session.gameID),
+                session.installationID.map(SQLiteValue.text) ?? .null,
+                .text(session.runnerID.rawValue),
+                .text(session.deviceID),
+                .real(session.startedAt.timeIntervalSince1970),
+                session.endedAt.map { .real($0.timeIntervalSince1970) } ?? .null,
+                .integer(Int64(session.sleepExcludedSeconds)),
+                .integer(Int64(session.durationSeconds)),
+                session.exitCode.map { .integer(Int64($0)) } ?? .null,
+                .text(session.status.rawValue),
+                .text(session.launchStrategy.rawValue),
+                session.trackedPID.map { .integer(Int64($0)) } ?? .null,
+                session.trackedPIDStartTime.map(SQLiteValue.real) ?? .null,
+                session.trackedBundleID.map(SQLiteValue.text) ?? .null,
+                session.trackedExecutablePath.map(SQLiteValue.text) ?? .null,
+                session.trackedWinePrefix.map(SQLiteValue.text) ?? .null,
+                session.pinnedRuntimePath.map(SQLiteValue.text) ?? .null,
+                .text(Self.encodeJSON(session.protectedSaveRoots)),
+                .real(session.updatedAt.timeIntervalSince1970),
+                .integer(Int64(session.revision)),
+            ]
+        )
+    }
+
+    // MARK: - Library Folders
+
+    public func fetchLibraryFolders() async throws -> [LibraryFolder] {
+        let rows = try await database.query("SELECT * FROM library_folders ORDER BY created_at ASC;")
+        return rows.compactMap { row in
+            guard
+                let id = row.string("id"),
+                let path = row.string("path"),
+                let kindRaw = row.string("kind"),
+                let kind = LibraryFolderKind(rawValue: kindRaw),
+                let createdAt = row.double("created_at")
+            else { return nil }
+            let hint = row.string("system_hint").flatMap(PlatformSystem.init(rawValue:))
+            return LibraryFolder(
+                id: id,
+                path: path,
+                kind: kind,
+                systemHint: hint,
+                createdAt: Date(timeIntervalSince1970: createdAt)
+            )
+        }
+    }
+
+    public func addLibraryFolder(_ folder: LibraryFolder) async throws {
+        try await database.execute(
+            """
+            INSERT INTO library_folders (id, path, kind, system_hint, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                kind = excluded.kind,
+                system_hint = excluded.system_hint;
+            """,
+            parameters: [
+                .text(folder.id),
+                .text(folder.path),
+                .text(folder.kind.rawValue),
+                folder.systemHint.map { .text($0.rawValue) } ?? .null,
+                .real(folder.createdAt.timeIntervalSince1970),
+            ]
+        )
+    }
+
+    /// Removes a library folder and retires `game_installations` under that folder while preserving `games`
+    /// history, durable `rom_aliases`, and any installations still covered by remaining configured or
+    /// auto-detected library roots (`protectedRoots`).
+    public func removeLibraryFolder(
+        id: String,
+        protectedRoots: [String] = [],
+        now: Date = Date()
+    ) async throws {
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            let rows = try tx.query("SELECT path, kind FROM library_folders WHERE id = ?;", parameters: [.text(id)])
+            try tx.execute("DELETE FROM library_folders WHERE id = ?;", parameters: [.text(id)])
+
+            guard let row = rows.first,
+                  let path = row.string("path"),
+                  let kindRaw = row.string("kind"),
+                  let kind = LibraryFolderKind(rawValue: kindRaw)
+            else { return }
+
+            func expandedRoots(for folderPath: String, kind: LibraryFolderKind) -> [String] {
+                if kind == .steam {
+                    return SteamLibraryScanner.normalizedSteamCommonPaths(for: folderPath)
+                }
+                let rootURL = URL(fileURLWithPath: folderPath, isDirectory: true)
+                let standardizedRoot = rootURL.standardizedFileURL.path
+                let resolvedRoot = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
+                var list = [standardizedRoot]
+                if resolvedRoot != standardizedRoot {
+                    list.append(resolvedRoot)
+                }
+                return list
+            }
+
+            let removedRoots = expandedRoots(for: path, kind: kind)
+
+            // Collect all remaining configured folders of the same kind + caller-supplied auto-detected roots
+            // so removing an overlapping folder NEVER deletes valid installations still covered elsewhere!
+            let remainingRows = try tx.query(
+                "SELECT path FROM library_folders WHERE kind = ?;",
+                parameters: [.text(kind.rawValue)]
+            )
+            var coveredRoots: Set<String> = []
+            for p in protectedRoots {
+                for expanded in expandedRoots(for: p, kind: kind) {
+                    coveredRoots.insert(expanded)
+                }
+            }
+            for rem in remainingRows {
+                guard let remPath = rem.string("path") else { continue }
+                for r in expandedRoots(for: remPath, kind: kind) {
+                    coveredRoots.insert(r)
+                }
+            }
+
+            let scopeSource: GameSource
+            let scopeOwner: InstallOwner
+            switch kind {
+            case .steam:
+                scopeSource = .steam
+                scopeOwner = .steam
+            case .roms:
+                scopeSource = .rom
+                scopeOwner = .user
+            case .standaloneApps:
+                scopeSource = .standalone
+                scopeOwner = .user
+            }
+
+            let scopes = removedRoots.map {
+                ScannedRootScope(
+                    source: scopeSource,
+                    installOwner: scopeOwner,
+                    rootPath: $0,
+                    excludedSubtrees: coveredRoots
+                )
+            }
+            let prunedGameIDs = try Self.pruneUnseenInstallations(scannedScopes: scopes, seenInstallationIDs: [], tx: tx)
+            for gameID in prunedGameIDs {
+                try Self.syncSteamPlatformIfRemaining(gameID: gameID, timestamp: ts, deviceID: devID, tx: tx)
+            }
+        }
+    }
+
+    // MARK: - Internal Reconciliation Helpers
+
+    private static func resolveExistingGameRow(
+        for item: DiscoveredGameItem,
+        isProvisionalROM: Bool,
+        tx: TransactionConnection
+    ) throws -> SQLiteRow? {
+        let byKey = try tx.query(
+            "SELECT id, title, platform_system, supported_builds_json, deleted_at FROM games WHERE canonical_key = ?;",
+            parameters: [.text(item.canonicalKey)]
+        )
+        if let row = byKey.first {
+            return row
+        }
+
+        // For promoted ROMs whose `canonical_key` changed to `rom:<system>:<hash>`, check durable
+        // `rom_aliases` first (survives folder removal/pruning!) and then active `game_installations`.
+        if isProvisionalROM {
+            let byAlias = try tx.query(
+                """
+                SELECT g.id, g.title, g.platform_system, g.supported_builds_json, g.deleted_at
+                FROM rom_aliases ra
+                JOIN games g ON g.id = ra.game_id
+                WHERE ra.provisional_key = ? OR ra.install_path = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(item.canonicalKey), .text(item.installPath)]
+            )
+            if let row = byAlias.first {
+                return row
+            }
+
+            let byInstall = try tx.query(
+                """
+                SELECT g.id, g.title, g.platform_system, g.supported_builds_json, g.deleted_at
+                FROM game_installations gi
+                JOIN games g ON g.id = gi.game_id
+                WHERE gi.build_variant = 'rom'
+                  AND (gi.install_path = ? OR gi.provisional_key = ?)
+                LIMIT 1;
+                """,
+                parameters: [.text(item.installPath), .text(item.canonicalKey)]
+            )
+            if let row = byInstall.first {
+                return row
+            }
+        }
+        return nil
+    }
+
+    private static func upsertInstallation(
+        gameID: String,
+        item: DiscoveredGameItem,
+        provisionalKey: String?,
+        verifiedAt: Double,
+        tx: TransactionConnection
+    ) throws -> String {
+        // When build classification is unresolved (e.g. Steam mid-update, incomplete second library, or
+        // transiently unreadable dir):
+        // - If an existing installation lives at the SAME path, update only its build/update flags.
+        // - If an existing installation lives at a DIFFERENT path, preserve it completely untouched
+        //   (do NOT copy another library's installed_build_id or update_required onto it!).
+        if !item.isBuildResolved, item.buildVariant != .rom {
+            if let preservedAtPath = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND install_owner = ? AND install_path = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.installOwner.rawValue), .text(item.installPath)]
+            ).first, let preservedID = preservedAtPath.string("id") {
+                try tx.execute(
+                    """
+                    UPDATE game_installations
+                    SET installed_build_id = COALESCE(?, installed_build_id),
+                        update_required = ?,
+                        last_verified_at = ?
+                    WHERE id = ?;
+                    """,
+                    parameters: [
+                        item.installedBuildID.map(SQLiteValue.text) ?? .null,
+                        .integer(item.updateRequired ? 1 : 0),
+                        .real(verifiedAt),
+                        .text(preservedID),
+                    ]
+                )
+                return preservedID
+            }
+
+            if let preservedOtherPath = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND install_owner = ?
+                ORDER BY last_verified_at DESC
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.installOwner.rawValue)]
+            ).first, let preservedID = preservedOtherPath.string("id") {
+                return preservedID
+            }
+        }
+
+        let existing: SQLiteRow?
+        if item.buildVariant == .rom {
+            existing = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND build_variant = 'rom' AND install_owner = ? AND install_path = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.installOwner.rawValue), .text(item.installPath)]
+            ).first
+        } else {
+            existing = try tx.query(
+                """
+                SELECT id FROM game_installations
+                WHERE game_id = ? AND build_variant = ? AND install_owner = ?
+                LIMIT 1;
+                """,
+                parameters: [.text(gameID), .text(item.buildVariant.rawValue), .text(item.installOwner.rawValue)]
+            ).first
+        }
+
+        if let existing, let existingID = existing.string("id") {
+            try tx.execute(
+                """
+                UPDATE game_installations
+                SET install_path = ?,
+                    executable_path = ?,
+                    installed_build_id = ?,
+                    update_required = ?,
+                    rom_hash = COALESCE(?, rom_hash),
+                    provisional_key = COALESCE(?, provisional_key),
+                    last_verified_at = ?
+                WHERE id = ?;
+                """,
+                parameters: [
+                    .text(item.installPath),
+                    item.executablePath.map(SQLiteValue.text) ?? .null,
+                    item.installedBuildID.map(SQLiteValue.text) ?? .null,
+                    .integer(item.updateRequired ? 1 : 0),
+                    item.romHash.map(SQLiteValue.text) ?? .null,
+                    provisionalKey.map(SQLiteValue.text) ?? .null,
+                    .real(verifiedAt),
+                    .text(existingID),
+                ]
+            )
+            return existingID
+        } else {
+            let newID = UUID().uuidString.lowercased()
+            try tx.execute(
+                """
+                INSERT INTO game_installations (
+                    id, game_id, build_variant, install_owner, install_path,
+                    executable_path, installed_build_id, update_required,
+                    wine_prefix_path, custom_executable_path, rom_hash, provisional_key, last_verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?);
+                """,
+                parameters: [
+                    .text(newID),
+                    .text(gameID),
+                    .text(item.buildVariant.rawValue),
+                    .text(item.installOwner.rawValue),
+                    .text(item.installPath),
+                    item.executablePath.map(SQLiteValue.text) ?? .null,
+                    item.installedBuildID.map(SQLiteValue.text) ?? .null,
+                    .integer(item.updateRequired ? 1 : 0),
+                    item.romHash.map(SQLiteValue.text) ?? .null,
+                    provisionalKey.map(SQLiteValue.text) ?? .null,
+                    .real(verifiedAt),
+                ]
+            )
+            return newID
+        }
+    }
+
+    private static func pruneUnseenInstallations(
+        scannedScopes: [ScannedRootScope],
+        seenInstallationIDs: Set<String>,
+        tx: TransactionConnection
+    ) throws -> Set<String> {
+        let rows = try tx.query(
+            """
+            SELECT gi.id, gi.game_id, gi.install_owner, gi.install_path, g.source, g.steam_app_id
+            FROM game_installations gi
+            JOIN games g ON g.id = gi.game_id;
+            """
+        )
+
+        var prunedGameIDs: Set<String> = []
+        for row in rows {
+            guard let instID = row.string("id"),
+                  !seenInstallationIDs.contains(instID),
+                  let gameID = row.string("game_id"),
+                  let ownerRaw = row.string("install_owner"),
+                  let owner = InstallOwner(rawValue: ownerRaw),
+                  let sourceRaw = row.string("source"),
+                  let source = GameSource(rawValue: sourceRaw),
+                  let installPath = row.string("install_path")
+            else { continue }
+
+            let steamAppID = row.int("steam_app_id")
+            let normalizedInstall = URL(fileURLWithPath: installPath).standardizedFileURL.path
+
+            let inScannedScope = scannedScopes.contains { scope in
+                guard scope.source == source && scope.installOwner == owner else { return false }
+                let root = scope.rootPath
+                guard normalizedInstall == root || normalizedInstall.hasPrefix(root + "/") else {
+                    return false
+                }
+                // Never prune installations inside a subtree that failed directory enumeration.
+                for excluded in scope.excludedSubtrees {
+                    if normalizedInstall == excluded || normalizedInstall.hasPrefix(excluded + "/") {
+                        return false
+                    }
+                }
+                // Never prune a Steam installation whose manifest file existed but failed to read/parse.
+                if let steamAppID, scope.excludedSteamAppIDs.contains(steamAppID) {
+                    return false
+                }
+                return true
+            }
+
+            if inScannedScope {
+                try tx.execute("DELETE FROM game_installations WHERE id = ?;", parameters: [.text(instID)])
+                prunedGameIDs.insert(gameID)
+            }
+        }
+        return prunedGameIDs
+    }
+
+    private static func syncSteamPlatformIfRemaining(
+        gameID: String,
+        timestamp: Double,
+        deviceID: String,
+        tx: TransactionConnection
+    ) throws {
+        guard let gameRow = try tx.query(
+            "SELECT source, platform_system, deleted_at FROM games WHERE id = ?;",
+            parameters: [.text(gameID)]
+        ).first,
+            gameRow.double("deleted_at") == nil,
+            gameRow.string("source") == GameSource.steam.rawValue
+        else { return }
+
+        let installRows = try tx.query(
+            "SELECT DISTINCT build_variant FROM game_installations WHERE game_id = ?;",
+            parameters: [.text(gameID)]
+        )
+        let activeVariants = installRows.compactMap { $0.string("build_variant").flatMap(BuildVariant.init(rawValue:)) }
+        guard !activeVariants.isEmpty else { return }
+
+        let desiredSystem: PlatformSystem = activeVariants.contains(.macOS) ? .macOS : .windows
+        if gameRow.string("platform_system") != desiredSystem.rawValue {
+            try tx.execute(
+                """
+                UPDATE games
+                SET platform_system = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                WHERE id = ?;
+                """,
+                parameters: [.text(desiredSystem.rawValue), .real(timestamp), .text(deviceID), .text(gameID)]
+            )
+        }
+    }
+
+    // MARK: - Row Parsing
+
+    private static func parseGame(_ row: SQLiteRow) -> GameRecord? {
+        guard
+            let id = row.string("id"),
+            let syncID = row.string("sync_id"),
+            let canonicalKey = row.string("canonical_key"),
+            let title = row.string("title"),
+            let sourceRaw = row.string("source"),
+            let source = GameSource(rawValue: sourceRaw),
+            let systemRaw = row.string("platform_system"),
+            let system = PlatformSystem(rawValue: systemRaw),
+            let updatedAt = row.double("updated_at"),
+            let deviceID = row.string("device_id")
+        else { return nil }
+
+        return GameRecord(
+            id: id,
+            syncID: syncID,
+            canonicalKey: canonicalKey,
+            title: title,
+            source: source,
+            platformSystem: system,
+            steamAppID: row.int("steam_app_id"),
+            supportedBuilds: decodeBuilds(row.string("supported_builds_json")),
+            isFavorite: row.bool("is_favorite"),
+            preferredBuild: row.string("preferred_build").flatMap(PreferredBuild.init(rawValue:)) ?? .auto,
+            steamPlaytimeSeconds: row.int("steam_playtime_seconds"),
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
+            revision: row.int("revision") ?? 1,
+            deviceID: deviceID
+        )
+    }
+
+    private static func parseInstallation(_ row: SQLiteRow) -> GameInstallation? {
+        guard
+            let id = row.string("id"),
+            let gameID = row.string("game_id"),
+            let variantRaw = row.string("build_variant"),
+            let variant = BuildVariant(rawValue: variantRaw),
+            let ownerRaw = row.string("install_owner"),
+            let owner = InstallOwner(rawValue: ownerRaw),
+            let installPath = row.string("install_path")
+        else { return nil }
+
+        return GameInstallation(
+            id: id,
+            gameID: gameID,
+            buildVariant: variant,
+            installOwner: owner,
+            installPath: installPath,
+            executablePath: row.string("executable_path"),
+            installedBuildID: row.string("installed_build_id"),
+            updateRequired: row.bool("update_required"),
+            winePrefixPath: row.string("wine_prefix_path"),
+            customExecutablePath: row.string("custom_executable_path"),
+            romHash: row.string("rom_hash"),
+            provisionalKey: row.string("provisional_key"),
+            lastVerifiedAt: row.double("last_verified_at").map { Date(timeIntervalSince1970: $0) }
+        )
+    }
+
+    private static func parseOverride(_ row: SQLiteRow) -> GameOverride? {
+        guard
+            let id = row.string("id"),
+            let syncID = row.string("sync_id"),
+            let gameID = row.string("game_id"),
+            let updatedAt = row.double("updated_at"),
+            let deviceID = row.string("device_id")
+        else { return nil }
+
+        return GameOverride(
+            id: id,
+            syncID: syncID,
+            gameID: gameID,
+            preferredBuild: row.string("preferred_build").flatMap(PreferredBuild.init(rawValue:)),
+            runnerID: row.string("runner_id").flatMap(RunnerID.init(rawValue:)),
+            displayPolicy: row.string("display_policy").flatMap(DisplayPolicy.init(rawValue:)),
+            launchArgs: decodeJSON([String].self, from: row.string("launch_args_json")) ?? [],
+            envVars: decodeJSON([String: String].self, from: row.string("env_vars_json")) ?? [:],
+            customSavePaths: decodeJSON([String].self, from: row.string("custom_save_paths_json")) ?? [],
+            updatedAt: Date(timeIntervalSince1970: updatedAt),
+            deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
+            revision: row.int("revision") ?? 1,
+            deviceID: deviceID
+        )
+    }
+
+    private static func parseArtwork(_ row: SQLiteRow) -> GameArtworkRecord? {
+        guard
+            let id = row.string("id"),
+            let gameID = row.string("game_id"),
+            let slotRaw = row.string("slot"),
+            let slot = ArtworkSlot(rawValue: slotRaw),
+            let providerID = row.string("provider_id"),
+            let updatedAt = row.double("updated_at")
+        else { return nil }
+
+        return GameArtworkRecord(
+            id: id,
+            gameID: gameID,
+            slot: slot,
+            providerID: providerID,
+            sourceURL: row.string("source_url"),
+            localCachePath: row.string("local_cache_path"),
+            isUserOverride: row.bool("is_user_override"),
+            width: row.int("width"),
+            height: row.int("height"),
+            updatedAt: Date(timeIntervalSince1970: updatedAt)
+        )
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) -> String {
+        guard let data = try? JSONEncoder().encode(value),
+              let string = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return string
+    }
+
+    private static func decodeJSON<T: Decodable>(_ type: T.Type, from raw: String?) -> T? {
+        guard let raw, let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
+    }
+
+    private static func decodeBuilds(_ raw: String?) -> [BuildVariant] {
+        decodeJSON([BuildVariant].self, from: raw) ?? []
+    }
+}

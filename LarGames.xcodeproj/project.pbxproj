@@ -10,6 +10,17 @@
 		B10000010000000000000001 /* LarGamesApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000010000000000000001 /* LarGamesApp.swift */; };
 		B10000020000000000000001 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000020000000000000001 /* AppDelegate.swift */; };
 		B10000030000000000000001 /* LarMarkView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000030000000000000001 /* LarMarkView.swift */; };
+		B10000040000000000000001 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000040000000000000001 /* AppState.swift */; };
+		B10000050000000000000001 /* GamepadNavigator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000050000000000000001 /* GamepadNavigator.swift */; };
+		B10000060000000000000001 /* MainWindowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000060000000000000001 /* MainWindowView.swift */; };
+		B10000070000000000000001 /* LibraryGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000070000000000000001 /* LibraryGridView.swift */; };
+		B10000080000000000000001 /* GameDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000080000000000000001 /* GameDetailView.swift */; };
+		B10000090000000000000001 /* GameOverridesSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000090000000000000001 /* GameOverridesSheet.swift */; };
+		B100000A0000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000A0000000000000001 /* SettingsView.swift */; };
+		B100000B0000000000000001 /* DisplayPolicyPreviewCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000B0000000000000001 /* DisplayPolicyPreviewCard.swift */; };
+		B100000C0000000000000001 /* PlatformGlyphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000C0000000000000001 /* PlatformGlyphView.swift */; };
+		B100000D0000000000000001 /* LarSingleLineText.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000D0000000000000001 /* LarSingleLineText.swift */; };
+		B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000E0000000000000001 /* AdaptiveShelfLayout.swift */; };
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
@@ -19,6 +30,17 @@
 		B20000010000000000000001 /* LarGamesApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarGamesApp.swift; sourceTree = "<group>"; };
 		B20000020000000000000001 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		B20000030000000000000001 /* LarMarkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarMarkView.swift; sourceTree = "<group>"; };
+		B20000040000000000000001 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		B20000050000000000000001 /* GamepadNavigator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GamepadNavigator.swift; sourceTree = "<group>"; };
+		B20000060000000000000001 /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
+		B20000070000000000000001 /* LibraryGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryGridView.swift; sourceTree = "<group>"; };
+		B20000080000000000000001 /* GameDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameDetailView.swift; sourceTree = "<group>"; };
+		B20000090000000000000001 /* GameOverridesSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameOverridesSheet.swift; sourceTree = "<group>"; };
+		B200000A0000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		B200000B0000000000000001 /* DisplayPolicyPreviewCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayPolicyPreviewCard.swift; sourceTree = "<group>"; };
+		B200000C0000000000000001 /* PlatformGlyphView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlatformGlyphView.swift; sourceTree = "<group>"; };
+		B200000D0000000000000001 /* LarSingleLineText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarSingleLineText.swift; sourceTree = "<group>"; };
+		B200000E0000000000000001 /* AdaptiveShelfLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveShelfLayout.swift; sourceTree = "<group>"; };
 		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
@@ -52,6 +74,9 @@
 				B20000010000000000000001 /* LarGamesApp.swift */,
 				B20000020000000000000001 /* AppDelegate.swift */,
 				B70000030000000000000001 /* Brand */,
+				B70000050000000000000001 /* State */,
+				B70000060000000000000001 /* Controller */,
+				B70000070000000000000001 /* Views */,
 				B20000100000000000000001 /* Assets.xcassets */,
 				B20000110000000000000001 /* Info.plist */,
 				B20000120000000000000001 /* LarGames.entitlements */,
@@ -63,8 +88,40 @@
 			isa = PBXGroup;
 			children = (
 				B20000030000000000000001 /* LarMarkView.swift */,
+				B200000C0000000000000001 /* PlatformGlyphView.swift */,
 			);
 			path = Brand;
+			sourceTree = "<group>";
+		};
+		B70000050000000000000001 /* State */ = {
+			isa = PBXGroup;
+			children = (
+				B20000040000000000000001 /* AppState.swift */,
+			);
+			path = State;
+			sourceTree = "<group>";
+		};
+		B70000060000000000000001 /* Controller */ = {
+			isa = PBXGroup;
+			children = (
+				B20000050000000000000001 /* GamepadNavigator.swift */,
+			);
+			path = Controller;
+			sourceTree = "<group>";
+		};
+		B70000070000000000000001 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				B20000060000000000000001 /* MainWindowView.swift */,
+				B20000070000000000000001 /* LibraryGridView.swift */,
+				B20000080000000000000001 /* GameDetailView.swift */,
+				B20000090000000000000001 /* GameOverridesSheet.swift */,
+				B200000A0000000000000001 /* SettingsView.swift */,
+				B200000B0000000000000001 /* DisplayPolicyPreviewCard.swift */,
+				B200000D0000000000000001 /* LarSingleLineText.swift */,
+				B200000E0000000000000001 /* AdaptiveShelfLayout.swift */,
+			);
+			path = Views;
 			sourceTree = "<group>";
 		};
 		B70000040000000000000001 /* Products */ = {
@@ -150,6 +207,17 @@
 				B10000010000000000000001 /* LarGamesApp.swift in Sources */,
 				B10000020000000000000001 /* AppDelegate.swift in Sources */,
 				B10000030000000000000001 /* LarMarkView.swift in Sources */,
+				B10000040000000000000001 /* AppState.swift in Sources */,
+				B10000050000000000000001 /* GamepadNavigator.swift in Sources */,
+				B10000060000000000000001 /* MainWindowView.swift in Sources */,
+				B10000070000000000000001 /* LibraryGridView.swift in Sources */,
+				B10000080000000000000001 /* GameDetailView.swift in Sources */,
+				B10000090000000000000001 /* GameOverridesSheet.swift in Sources */,
+				B100000A0000000000000001 /* SettingsView.swift in Sources */,
+				B100000B0000000000000001 /* DisplayPolicyPreviewCard.swift in Sources */,
+				B100000C0000000000000001 /* PlatformGlyphView.swift in Sources */,
+				B100000D0000000000000001 /* LarSingleLineText.swift in Sources */,
+				B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

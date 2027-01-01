@@ -45,7 +45,7 @@ lar-games/
 │       │   ├── Telemetry/           # Event-driven zero-polling session monitor (pre-dispatch intent, wineserver -w, NSWorkspace, DispatchSource, sleep exclusion, restart reattach)
 │       │   ├── Achievements/        # Steam Web API, RetroAchievements + ROM hasher, unified feed
 │       │   ├── SaveVault/           # Logical-root Ludusavi + emulator resolver, journaled multi-root restore with promoted preRestore & volume-verified recovery
-│       │   ├── Artwork/             # Async disk/memory artwork cache & .icns extractor
+│       │   ├── Artwork/             # Multi-slot artwork providers (local, Steam CDN, Libretro, RA, optional SteamGridDB/ScreenScraper/IGDB), CGImageSource downsampling cache, Lar console glyphs
 │       │   └── Resources/
 │       │       ├── CompatibilityProfiles.json
 │       │       ├── RuntimeCatalog.json
@@ -95,13 +95,26 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `title TEXT NOT NULL`, `source TEXT NOT NULL`, `platform_system TEXT NOT NULL`
    - `steam_app_id INTEGER` (nullable)
    - `supported_builds_json TEXT` (cached first-party platform availability, e.g. `["macos","windows"]`)
-   - `artwork_url TEXT`, `is_favorite INTEGER NOT NULL DEFAULT 0`
+   - `is_favorite INTEGER NOT NULL DEFAULT 0`
    - `preferred_build TEXT` (`macos` | `windows` | `auto`)
    - `steam_playtime_seconds INTEGER` (optional read-only baseline imported from Steam)
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`, `device_id TEXT NOT NULL`
-   - *Note:* Total Lar playtime and `last_played_at` are **derived via SQL aggregation from `play_sessions`** rather than stored as mutable counters, preventing cross-device conflicts.
+   - *Note:* Total Lar playtime and `last_played_at` are **derived via SQL aggregation from `play_sessions`** rather than stored as mutable counters, preventing cross-device conflicts. Multi-slot artwork (`cover`, `hero`, `logo`, `icon`) lives in the dedicated `game_artwork` table.
 
-2. **`game_installations` (machine-local ONLY — never synced)**
+2. **`game_artwork` (multi-slot artwork metadata; cached files stay strictly local)**
+   - `id TEXT PRIMARY KEY`
+   - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
+   - `slot TEXT NOT NULL` (`cover` | `hero` | `logo` | `icon`)
+   - `provider_id TEXT NOT NULL` (`local` | `steam_cdn` | `libretro` | `retroachievements` | `steamgriddb` | `screenscraper` | `igdb` | `user_custom`)
+   - `source_url TEXT` (remote URL or local source reference)
+   - `local_cache_path TEXT` (machine-local relative path inside `ArtworkCache/`, never synced)
+   - `is_user_override INTEGER NOT NULL DEFAULT 0` (automated scrapes never overwrite user-selected art)
+   - `width INTEGER`, `height INTEGER`
+   - `source_fingerprint TEXT` (SHA-256 content digest for local artwork so in-place image replacements refresh mounted views regardless of mtime or dimensions)
+   - `updated_at REAL NOT NULL`
+   - `UNIQUE(game_id, slot)`
+
+3. **`game_installations` (machine-local ONLY — never synced)**
    - `id TEXT PRIMARY KEY`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `build_variant TEXT NOT NULL` (`macos` | `windows` | `rom`)
@@ -113,10 +126,11 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `wine_prefix_path TEXT` (local isolated prefix path or custom local override)
    - `custom_executable_path TEXT`
    - `rom_hash TEXT`
+   - `provisional_key TEXT` (records the folder-scoped provisional ROM key so promoted ROMs match cleanly on rescan)
    - `last_verified_at REAL`
-   - `UNIQUE(game_id, build_variant, install_owner)` — allows macOS & Windows builds, and Steam-managed & Lar-managed copies, to coexist cleanly. Default selection precedence when both owners exist for a build: prefer `steam` over `lar` for macOS builds, and `lar` over `steam` for Windows builds unless overridden.
+   - Partial unique indexes: `UNIQUE(game_id, build_variant, install_owner) WHERE build_variant != 'rom'` (so macOS & Windows builds and Steam-managed & Lar-managed copies coexist cleanly with default precedence `steam` over `lar` for macOS and `lar` over `steam` for Windows) and `UNIQUE(game_id, build_variant, install_owner, install_path) WHERE build_variant = 'rom'` (so multi-copy ROM merges preserve every path and `play_sessions.installation_id` link).
 
-3. **`game_overrides` (synced portable overrides)**
+4. **`game_overrides` (synced portable overrides)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT UNIQUE NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `preferred_build TEXT`, `runner_id TEXT`, `display_policy TEXT`
@@ -124,7 +138,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `custom_save_paths_json TEXT` (logical/portable save path specs)
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`, `device_id TEXT NOT NULL`
 
-4. **`play_sessions` (append-only, synced; local tracking fields excluded from sync)**
+5. **`play_sessions` (append-only, synced; local tracking fields excluded from sync)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `installation_id TEXT REFERENCES game_installations(id) ON DELETE SET NULL` *(local-only, excluded from sync)*
@@ -132,10 +146,10 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `started_at REAL NOT NULL`, `ended_at REAL`, `sleep_excluded_seconds INTEGER NOT NULL DEFAULT 0`
    - `duration_seconds INTEGER NOT NULL DEFAULT 0`
    - `exit_code INTEGER`, `status TEXT NOT NULL` (`launching` | `running` | `completed` | `interrupted`)
-   - Local live-tracking fields *(excluded from sync, persisted BEFORE process dispatch for crash/restart reattach)*: `launch_strategy TEXT NOT NULL` (`childProcess` | `appBundle` | `steamHandoff` | `winePrefix`), `tracked_pid INTEGER`, `tracked_pid_start_time REAL`, `tracked_bundle_id TEXT`, `tracked_executable_path TEXT`, `tracked_wine_prefix TEXT`, `pinned_runtime_path TEXT`, `protected_save_roots_json TEXT`
+   - Local live-tracking fields *(excluded from sync, persisted BEFORE process dispatch for crash/restart reattach)*: `launch_strategy TEXT NOT NULL` (`child_process` | `app_bundle` | `steam_handoff` | `wine_prefix`), `tracked_pid INTEGER`, `tracked_pid_start_time REAL`, `tracked_bundle_id TEXT`, `tracked_executable_path TEXT`, `tracked_wine_prefix TEXT`, `pinned_runtime_path TEXT`, `protected_save_roots_json TEXT`
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`
 
-5. **`achievements` (synced, account-scoped, separate softcore/hardcore timestamps)**
+6. **`achievements` (synced, account-scoped, separate softcore/hardcore timestamps)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `provider TEXT NOT NULL` (`steam` | `retroachievements`)
@@ -147,7 +161,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`, `device_id TEXT NOT NULL`
    - `UNIQUE(game_id, provider, account_id, external_id)`
 
-6. **`save_snapshots` (synced metadata)**
+7. **`save_snapshots` (synced metadata)**
    - `id TEXT PRIMARY KEY`, `sync_id TEXT UNIQUE NOT NULL`
    - `game_id TEXT NOT NULL REFERENCES games(id) ON DELETE CASCADE`
    - `device_id TEXT NOT NULL`, `created_at REAL NOT NULL`
@@ -157,8 +171,9 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
    - `manifest_json TEXT NOT NULL` (includes per-root `status`: `captured` | `unavailable` | `empty`), `note TEXT`
    - `updated_at REAL NOT NULL`, `deleted_at REAL`, `revision INTEGER NOT NULL DEFAULT 1`
 
-7. **`library_folders` & `sync_state` (machine-local)**
-   - `library_folders(id, path UNIQUE, kind, system_hint, created_at)`
+8. **`library_folders`, `rom_aliases` & `sync_state` (machine-local)**
+   - `library_folders(id, path UNIQUE, kind, system_hint, created_at)` (deterministic UUIDv5 `id` from `kind + path`)
+   - `rom_aliases(provisional_key PRIMARY KEY, game_id REFERENCES games(id) ON DELETE CASCADE, install_path)` (preserves promoted ROM associations across folder removal and re-add)
    - `sync_state(provider_id PRIMARY KEY, last_cursor, last_synced_at)`
 
 ---
@@ -256,14 +271,14 @@ Global display modes:
 2. **Fullscreen + Menu Bar (`fullscreenWithMenuBar`)**: Borderless/sized window filling the display frame below the macOS menu bar (`screen.frame` minus top menu bar height, distinct from `visibleFrame` which also excludes the Dock).
 3. **Couch Fullscreen (`couchFullscreen`)**: Edge-to-edge fullscreen built for gamepads and TVs.
 
-Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approximate` until live verification in PR 3 confirms the macOS menu bar stays visible and interactive):
+Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approximate` until live verification in PR 4 confirms the macOS menu bar stays visible and interactive):
 
 | Runner | Desktop Window | Fullscreen + Menu Bar | Couch Fullscreen |
 | --- | --- | --- | --- |
 | **RetroArch** | Supported (`video_fullscreen="false"`) | Approximate (windowed-maximized below menu bar via `video_fullscreen="false"` + explicit `video_windowed_position_*`/`video_window_custom_size_*`, because upstream macOS `ui_cocoa.m` enters a native fullscreen Space whenever `video_fullscreen="true"`) | Supported (`video_fullscreen="true"`) |
 | **Dolphin** | Supported (`Fullscreen=False`) | Approximate (sized windowed frame below menu bar, because Qt's `showFullScreen()` enters a macOS Space even with `BorderlessFullscreen=True`) | Supported (`Fullscreen=True`) |
 | **PPSSPP** | Supported (windowed) | Approximate (windowed fallback; PPSSPP CLI only exposes windowed vs `--fullscreen`) | Supported (`--fullscreen`) |
-| **Windows Proton/FEX** | Supported (windowed / Wine desktop) | Approximate until live-verified in PR 3 (Wine virtual desktop / borderless sized below menu bar) | Supported (fullscreen) |
+| **Windows Proton/FEX** | Supported (windowed / Wine desktop) | Approximate until live-verified in PR 4 (Wine virtual desktop / borderless sized below menu bar) | Supported (fullscreen) |
 | **Native macOS** | Supported (app default) | Approximate (best-effort CLI/config + optional Accessibility `AXUIElement` positioning below menu bar when permission is granted; graceful fallback when ungranted) | Approximate (best-effort CLI/config or app fullscreen) |
 | **Switch (detected)** | Supported (windowed) | Approximate (windowed fallback) | Supported (`--fullscreen`) |
 
@@ -349,7 +364,17 @@ Additional invariants:
 
 ---
 
-### 8. Native UI, Controller Support, Sparkle 2 & Release Pipeline
+### 8. Game & Console Artwork System (`Artwork/`, dedicated PR 3)
+- **Multi-Slot Artwork:** Every game supports four independent artwork slots persisted in `game_artwork`: `cover` (grid poster/box), `hero` (detail & Couch Mode backdrop), `logo` (transparent title overlay), and `icon` (compact list rows / macOS app icon).
+- **Grid Aspect Ratio Setting:** Users choose between **Adaptive Shelf** (default — equal-row-height shelf preserving each cover's natural box proportions) and **Uniform 2:3 Posters** (consistent 2:3 poster frames with fitted blurred backdrops for mismatched art).
+- **Configurable Provider Pipeline (Settings → Artwork):** Users enable/disable providers, reorder fallback priority, and configure optional credentials stored strictly in macOS Keychain (`works.lar.games`, never SQLite/plaintext):
+  - *Zero-login defaults (enabled out of the box):* Local sources (Steam `appcache/librarycache` + custom `userdata/*/config/grid`, ROM sidecars, RetroArch/ES-DE media folders, embedded ROM art such as PSP `ICON0.PNG`/`PIC1.PNG` and GC/Wii banners, macOS `.icns`), Valve Steam CDN (`library_600x900_2x`, `library_hero`, `logo`, `header`), Libretro Thumbnails (`thumbnails.libretro.com`), and RetroAchievements media when RA is connected.
+  - *Optional account / API-key providers:* SteamGridDB (API key), ScreenScraper (account login), IGDB via Twitch (Client ID + Secret / OAuth token).
+- **Per-Game Change Artwork Picker:** Browse candidates across enabled providers, re-scrape a game, or drag-and-drop / select a local custom image override per slot (`is_user_override = 1`).
+- **Public-Repo-Safe Console Visuals & Procedural Fallbacks:** Ships clean Lar-styled minimalist monochrome/tinted vector console glyphs (original geometric hardware silhouettes — zero trademarked Nintendo/Sony/Sega/Valve logos committed in the repo), supports an optional local custom console icons/banners folder, and renders crisp procedural fallback cover cards (title + console glyph + Lar palette) when art is missing or offline.
+- **Lightness & Caching:** Strictly local bounded disk cache (`~/Library/Application Support/Lar Games/ArtworkCache/`, never in iCloud Drive) + `NSCache` memory cache; downsamples on decode via `CGImageSourceCreateThumbnailAtIndex` to display pixel size; zero idle polling (fetches on demand or user-triggered scrape).
+
+### 9. Native UI, Controller Support, Sparkle 2 & Release Pipeline
 
 - **UI:** Pure native SwiftUI + AppKit (`NavigationSplitView` sidebar, lazy artwork grid, Game Detail, unobtrusive Per-Game Overrides sheet, Settings with interactive Display Policy Visual Previews, Achievements Feed, Save Vault timeline, Runtimes & Updates, Couch Fullscreen).
 - **Controller Navigation:** Apple `GameController` (`GCController`) supporting DualSense, Xbox, and Nintendo controllers across the grid, detail view, and Couch Fullscreen.
@@ -361,7 +386,8 @@ Additional invariants:
 ## PR-Gated Milestone Plan (with Early Feasibility Gates)
 
 1. **PR 1 (`feat/foundation`)**: Finalized architecture & spec docs, CI/CD & release pipeline (`ci.yml`, `conventional-commits.yml`, `release.yml`, release scripts + unit tests), open-source governance (`CONTRIBUTING.md`, `AGENTS.md`, `THIRD_PARTY_NOTICES.md`, issue/PR templates), `LarGames.xcodeproj` + `Packages/LarGamesCore` scaffold, Sparkle 2 integration, Lar brand icon & mark assets, and verified unsigned arm64 release build.
-2. **PR 2 (`feat/library-and-ui`)**: Corrected SQLite schema (`games`, `game_installations`, `game_overrides`, `play_sessions`, `achievements`, `save_snapshots`, `library_folders`, `sync_state`) + migrations, read-only VDF/ACF Steam + Standalone + ROM scanners, artwork cache, native SwiftUI + AppKit library UI (sidebar, grid, game detail, per-game overrides sheet, interactive Display Policy visual previews in Settings, `GCController` navigation).
-3. **PR 3 (`feat/execution-engine`)**: `KeychainStore`, `GameRunner` implementations (Native macOS, Windows ARM64 Proton/FEX/Metal with intact Protium runtime reuse & full prefix symlink isolation, RetroArch with isolated `0600` `--config`, PPSSPP, Dolphin, detection-only Switch), Steam Web API owned-games + `appdetails` platform availability + managed `DepotDownloader` (`InstallOutcome`, child-only `0700` `HOME`, ranked exe/picker resolution), `DisplayPolicyEngine` with honest capability matrix, strict exact-key allowlisted `CompatibilityProfiles.json`, `RuntimeManager` (bundled catalog, SHA-256 + binary `codesign` verify, zip-slip guard, rollback, update checker), zero-polling `ProcessSessionMonitor` (pre-dispatch intent, restart reattachment, `wineserver` startup handoff), UI wiring (Launch/Stop, Couch Fullscreen, Runtimes & Updates) — **gated on live verification of owned-game platform resolution & install-to-launch path (macOS & Windows), native Steam launch, Windows/FEX launch in an isolated temp prefix verifying Steamworks/execution + unchanged `config.vdf` SHA-256, local emulator launches (including display policy checks), and crash-before-PID-persistence recovery**.
-4. **PR 4 (`feat/achievements-and-saves`)**: Steam Web API Achievements + RetroAchievements (cartridge/PSP hasher, separate softcore/hardcore timestamps, one-time password-to-token exchange + isolated per-session `--config` directory stripping & prepending managed keys), Unified Achievements Feed UI, Safe Journaled Unified Save Vault (logical roots, per-root availability status, Ludusavi filesystem paths + explicit registry-unsupported reporting, shared-container cross-game locks, held-FD + non-nil `volumeUUID` checks, write settling, iCloud completeness check, path confinement, exact write-set rollback, durable `fsync` flush order + phase-safe recovery, promoted user-visible `preRestore` inverse-write-set undo including empty shared-root `createdPaths`), Save Vault UI — **gated on populated conflicting-config RetroArch RA login (verifying normal exit, Save Current Configuration, AND Save New Configuration leave user `retroarch.cfg` and `rgui_config_directory` free of `cheevos_token`), recoverable multi-root restore, undoing a successful restore (including empty shared-root `createdPaths`), "vault goes offline before promotion -> play -> relaunch keeps new saves", and "kill during `promotingPreRestore` keeps the restore"**.
-5. **PR 5 (`feat/live-verification-and-polish`)**: Broader compatibility profiles, full live smoke test across local Steam/ROM libraries & emulators, idle memory/CPU profiling recorded in PR, `README.md` / `SPEC.md` final sync, and UI polish.
+2. **PR 2 (`feat/library-and-ui`)**: Corrected SQLite schema (`games`, `game_artwork`, `game_installations`, `game_overrides`, `play_sessions`, `achievements`, `save_snapshots`, `library_folders`, `sync_state`) + migrations, read-only VDF/ACF Steam + Standalone + ROM scanners, multi-slot artwork & console glyph hooks, native SwiftUI + AppKit library UI (sidebar, grid with Adaptive Shelf vs Uniform 2:3 Posters layout toggle, game detail, per-game overrides sheet, interactive Display Policy visual previews in Settings, `GCController` navigation).
+3. **PR 3 (`feat/artwork`)**: Dedicated Game & Console Artwork system — multi-slot (`cover`/`hero`/`logo`/`icon`) provider pipeline (local Steam cache/ROM sidecars/embedded art/`.icns`, Steam CDN, Libretro Thumbnails, RA media, optional Keychain-authenticated SteamGridDB / ScreenScraper / IGDB), Settings → Artwork provider priority & sign-in UI, per-game Change Artwork candidate browser & local drag-and-drop override picker, Lar-styled public-repo-safe vector console glyphs + optional local custom console art folder, procedural fallback cards, and strictly local bounded `CGImageSource`-downsampled `ArtworkCache` + `NSCache`.
+4. **PR 4 (`feat/execution-engine`)**: `KeychainStore` (if not already introduced in PR 3), `GameRunner` implementations (Native macOS, Windows ARM64 Proton/FEX/Metal with intact Protium runtime reuse & full prefix symlink isolation, RetroArch with isolated `0600` `--config`, PPSSPP, Dolphin, detection-only Switch), Steam Web API owned-games + `appdetails` platform availability + managed `DepotDownloader` (`InstallOutcome`, child-only `0700` `HOME`, ranked exe/picker resolution), `DisplayPolicyEngine` with honest capability matrix, strict exact-key allowlisted `CompatibilityProfiles.json`, `RuntimeManager` (bundled catalog, SHA-256 + binary `codesign` verify, zip-slip guard, rollback, update checker), zero-polling `ProcessSessionMonitor` (pre-dispatch intent, restart reattachment, `wineserver` startup handoff), UI wiring (Launch/Stop, Couch Fullscreen, Runtimes & Updates) — **gated on live verification of owned-game platform resolution & install-to-launch path (macOS & Windows), native Steam launch, Windows/FEX launch in an isolated temp prefix verifying Steamworks/execution + unchanged `config.vdf` SHA-256, local emulator launches (including display policy checks), and crash-before-PID-persistence recovery**.
+5. **PR 5 (`feat/achievements-and-saves`)**: Steam Web API Achievements + RetroAchievements (cartridge/PSP hasher, separate softcore/hardcore timestamps, one-time password-to-token exchange + isolated per-session `--config` directory stripping & prepending managed keys), Unified Achievements Feed UI, Safe Journaled Unified Save Vault (logical roots, per-root availability status, Ludusavi filesystem paths + explicit registry-unsupported reporting, shared-container cross-game locks, held-FD + non-nil `volumeUUID` checks, write settling, iCloud completeness check, path confinement, exact write-set rollback, durable `F_FULLFSYNC` flush order + phase-safe recovery, promoted user-visible `preRestore` inverse-write-set undo including empty shared-root `createdPaths`), Save Vault UI — **gated on populated conflicting-config RetroArch RA login (verifying normal exit, Save Current Configuration, AND Save New Configuration leave user `retroarch.cfg` and `rgui_config_directory` free of `cheevos_token`), recoverable multi-root restore, undoing a successful restore (including empty shared-root `createdPaths`), "vault goes offline before promotion -> play -> relaunch keeps new saves", and "kill during `promotingPreRestore` keeps the restore"**.
+6. **PR 6 (`feat/live-verification-and-polish`)**: Broader compatibility profiles, full live smoke test across local Steam/ROM libraries & emulators, idle memory/CPU profiling recorded in PR, `README.md` / `SPEC.md` final sync, and UI polish.
