@@ -14,13 +14,13 @@ struct SQLiteMigrationAndRepositoryTests {
         return (db, dir)
     }
 
-    @Test("Schema migration creates version 3 with WAL, foreign keys, empty blob binding, and upgrades v1 databases cleanly")
+    @Test("Schema migration creates version 4 with WAL, foreign keys, empty blob binding, and upgrades v1 databases cleanly")
     func migrationsAndV1Upgrade() async throws {
         let (db, dir) = try makeTempDB()
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let version = try await db.currentSchemaVersion()
-        #expect(version == 3)
+        #expect(version == 4)
 
         let journalRows = try await db.query("PRAGMA journal_mode;")
         #expect(journalRows.first?.string("journal_mode")?.lowercased() == "wal")
@@ -101,7 +101,7 @@ struct SQLiteMigrationAndRepositoryTests {
         sqlite3_close(rawDB)
 
         let upgraded = try SQLiteDatabase(path: v1URL.path)
-        #expect(try await upgraded.currentSchemaVersion() == 3)
+        #expect(try await upgraded.currentSchemaVersion() == 4)
         let repo = LibraryRepository(database: upgraded)
         let games = try await repo.fetchLibraryGames()
         #expect(games.count == 1)

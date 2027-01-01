@@ -58,15 +58,18 @@ public struct AchievementSyncSummary: Sendable, Equatable {
 public actor AchievementsService {
     private let httpClient: any ArtworkHTTPClient
     private let secretStore: any SecretStore
+    private let steamCredentialCoordinator: SteamCredentialCoordinator
     private let repository: LibraryRepository
 
     public init(
         httpClient: any ArtworkHTTPClient = URLSessionArtworkHTTPClient(),
         secretStore: any SecretStore = KeychainStore(),
+        credentialCoordinator: SteamCredentialCoordinator? = nil,
         repository: LibraryRepository
     ) {
         self.httpClient = httpClient
         self.secretStore = secretStore
+        self.steamCredentialCoordinator = credentialCoordinator ?? SteamCredentialCoordinator(secretStore: secretStore)
         self.repository = repository
     }
 
@@ -181,7 +184,92 @@ public actor AchievementsService {
         )
     }
 
-    // MARK: - Steam Web API Achievements Sync
+    // MARK: - Steam Web API Achievements Sync (Supports QR access_token OR Web API Key)
+
+    public enum SteamCredentialResolution: Sendable, Equatable {
+        case available(SteamAuthCredential)
+        case sessionExpired
+        case temporarilyUnavailable(String)
+        case notSignedIn
+    }
+
+    /// Resolves the active Steam credential from Keychain with explicit expiry vs. offline reporting:
+    /// prefers QR-authenticated `access_token`, automatically refreshing via `refresh_token` when expired
+    /// OR when only `refresh_token` is present in Keychain, falling back to optional `steamWebAPIKey`.
+    /// Never writes refreshed tokens back if the user signed out or switched accounts while refreshing.
+    public func resolveSteamCredentialResult(steamID64: String) async -> SteamCredentialResolution {
+        let initial = steamCredentialCoordinator.snapshotCredentials()
+        if let accessToken = initial.accessToken,
+           !SteamWebAPIClient.isJWTExpired(accessToken) {
+            return .available(.accessToken(accessToken))
+        }
+
+        var hadExpiredQRSession = false
+        var transientFailure: String?
+        if let refreshToken = initial.refreshToken {
+            let effectiveID = steamID64.isEmpty
+                ? (SteamWebAPIClient.parseSteamID64FromJWT(refreshToken) ?? "")
+                : steamID64
+            if !effectiveID.isEmpty {
+                let client = SteamWebAPIClient(httpClient: httpClient)
+                do {
+                    let refreshed = try await client.refreshAccessToken(steamID64: effectiveID, refreshToken: refreshToken)
+                    // Atomically verify generation & stored refresh token under the coordinator's lock
+                    // BEFORE writing refreshed tokens back (eliminates sign-out / account-switch races!).
+                    let committed = steamCredentialCoordinator.commitRefreshedTokens(
+                        accessToken: refreshed.accessToken,
+                        rotatedRefreshToken: refreshed.rotatedRefreshToken,
+                        expectedRefreshToken: refreshToken,
+                        expectedGeneration: initial.generation
+                    )
+                    guard committed else {
+                        // A concurrent sign-out or credential switch happened while refreshing; re-read cleanly.
+                        let latest = steamCredentialCoordinator.snapshotCredentials()
+                        if let apiKey = latest.webAPIKey {
+                            return .available(.webAPIKey(apiKey))
+                        }
+                        if let latestAccess = latest.accessToken, !SteamWebAPIClient.isJWTExpired(latestAccess) {
+                            return .available(.accessToken(latestAccess))
+                        }
+                        return .notSignedIn
+                    }
+                    return .available(.accessToken(refreshed.accessToken))
+                } catch SteamAuthError.expired {
+                    hadExpiredQRSession = true
+                } catch let SteamAuthError.rejected(msg) {
+                    if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
+                        hadExpiredQRSession = true
+                    } else {
+                        transientFailure = msg
+                    }
+                } catch {
+                    transientFailure = "Could not reach Steam right now to refresh your session."
+                }
+            } else {
+                hadExpiredQRSession = true
+            }
+        } else if initial.accessToken != nil {
+            hadExpiredQRSession = true
+        }
+
+        let latest = steamCredentialCoordinator.snapshotCredentials()
+        if let apiKey = latest.webAPIKey {
+            return .available(.webAPIKey(apiKey))
+        }
+        if let transientFailure {
+            return .temporarilyUnavailable(transientFailure)
+        }
+        return hadExpiredQRSession ? .sessionExpired : .notSignedIn
+    }
+
+    /// Resolves the active Steam credential from Keychain: prefers QR-authenticated `access_token`
+    /// (automatically refreshing via `refresh_token` if expired or missing), falling back to optional `steamWebAPIKey`.
+    public func resolveSteamCredential(steamID64: String) async -> SteamAuthCredential? {
+        if case let .available(cred) = await resolveSteamCredentialResult(steamID64: steamID64) {
+            return cred
+        }
+        return nil
+    }
 
     public func syncSteamAchievements(
         for game: GameRecord,
@@ -190,57 +278,118 @@ public actor AchievementsService {
     ) async throws -> Int {
         guard let appID = game.steamAppID else { return 0 }
         let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty,
-              let apiKey = try secretStore.secret(forAccount: KeychainAccount.steamWebAPIKey),
-              !apiKey.isEmpty else {
-            throw AchievementsError.missingCredentials("Configure your Steam Web API Key and SteamID64 in Settings to sync Steam achievements.")
+        guard !trimmedID.isEmpty else {
+            throw AchievementsError.missingCredentials("Sign in to Steam (QR code or Web API key) to sync Steam achievements.")
+        }
+        let credential: SteamAuthCredential
+        switch await resolveSteamCredentialResult(steamID64: trimmedID) {
+        case let .available(cred):
+            credential = cred
+        case .sessionExpired:
+            throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+        case let .temporarilyUnavailable(reason):
+            throw AchievementsError.networkFailure(reason)
+        case .notSignedIn:
+            throw AchievementsError.missingCredentials("Sign in to Steam (QR code or Web API key) to sync Steam achievements.")
         }
 
-        // 1. Fetch game achievement schema (display names, descriptions, icons)
-        var schemaComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/")!
-        schemaComps.queryItems = [
-            URLQueryItem(name: "key", value: apiKey),
-            URLQueryItem(name: "appid", value: "\(appID)"),
-            URLQueryItem(name: "l", value: "english"),
-        ]
-        var schemaReq = URLRequest(url: schemaComps.url!)
-        schemaReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let schemaResp = try await sendSanitized(schemaReq, maxBytes: 4 * 1024 * 1024, context: "Steam schema endpoint")
-        guard (200...299).contains(schemaResp.statusCode) else {
-            throw AchievementsError.networkFailure("Steam schema endpoint returned HTTP \(schemaResp.statusCode).")
+        let authParam = credential.queryParameter
+
+        // 1. Fetch game achievement schema (display names, descriptions, icons).
+        // When using `access_token`, try `IPlayerService/GetGameAchievements/v1/` first (works seamlessly
+        // with QR access tokens!) and fall back to `ISteamUserStats/GetSchemaForGame/v2/`.
+        struct SchemaDef {
+            let apiName: String
+            let displayName: String
+            let description: String?
+            let iconURL: String?
         }
 
-        struct SteamSchemaRoot: Decodable {
-            struct GameNode: Decodable {
-                struct AvailableStats: Decodable {
-                    struct AchDef: Decodable {
-                        let name: String
-                        let displayName: String?
-                        let description: String?
-                        let icon: String?
+        var schemaDefs: [SchemaDef] = []
+
+        if case .accessToken = credential {
+            var altComps = URLComponents(string: "https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/")!
+            altComps.queryItems = [
+                URLQueryItem(name: "access_token", value: authParam.value),
+                URLQueryItem(name: "appid", value: "\(appID)"),
+                URLQueryItem(name: "language", value: "english"),
+            ]
+            var altReq = URLRequest(url: altComps.url!)
+            altReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            if let altResp = try? await sendSanitized(altReq, maxBytes: 4 * 1024 * 1024, context: "Steam game achievements schema"),
+               (200...299).contains(altResp.statusCode),
+               let root = try? JSONSerialization.jsonObject(with: altResp.data) as? [String: Any],
+               let respObj = root["response"] as? [String: Any],
+               let achs = respObj["achievements"] as? [[String: Any]], !achs.isEmpty {
+                schemaDefs = achs.compactMap { item in
+                    guard let name = item["internal_name"] as? String, !name.isEmpty else { return nil }
+                    let display = (item["localized_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
+                    let desc = item["localized_desc"] as? String
+                    let iconHash = item["icon"] as? String
+                    let iconURL = iconHash.flatMap { h -> String? in
+                        guard !h.isEmpty else { return nil }
+                        if h.hasPrefix("https://") { return h }
+                        return "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/\(appID)/\(h)"
                     }
-                    let achievements: [AchDef]?
+                    return SchemaDef(apiName: name, displayName: display, description: desc, iconURL: iconURL)
                 }
-                let availableGameStats: AvailableStats?
             }
-            let game: GameNode?
         }
 
-        let schemaDecoded: SteamSchemaRoot
-        do {
-            schemaDecoded = try JSONDecoder().decode(SteamSchemaRoot.self, from: schemaResp.data)
-        } catch {
-            throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+        if schemaDefs.isEmpty {
+            var schemaComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/")!
+            schemaComps.queryItems = [
+                URLQueryItem(name: authParam.name, value: authParam.value),
+                URLQueryItem(name: "appid", value: "\(appID)"),
+                URLQueryItem(name: "l", value: "english"),
+            ]
+            var schemaReq = URLRequest(url: schemaComps.url!)
+            schemaReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            let schemaResp = try await sendSanitized(schemaReq, maxBytes: 4 * 1024 * 1024, context: "Steam schema endpoint")
+            guard (200...299).contains(schemaResp.statusCode) else {
+                throw AchievementsError.networkFailure("Steam schema endpoint returned HTTP \(schemaResp.statusCode).")
+            }
+
+            struct SteamSchemaRoot: Decodable {
+                struct GameNode: Decodable {
+                    struct AvailableStats: Decodable {
+                        struct AchDef: Decodable {
+                            let name: String
+                            let displayName: String?
+                            let description: String?
+                            let icon: String?
+                        }
+                        let achievements: [AchDef]?
+                    }
+                    let availableGameStats: AvailableStats?
+                }
+                let game: GameNode?
+            }
+
+            let schemaDecoded: SteamSchemaRoot
+            do {
+                schemaDecoded = try JSONDecoder().decode(SteamSchemaRoot.self, from: schemaResp.data)
+            } catch {
+                throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+            }
+            schemaDefs = (schemaDecoded.game?.availableGameStats?.achievements ?? []).map { def in
+                SchemaDef(
+                    apiName: def.name,
+                    displayName: def.displayName?.isEmpty == false ? def.displayName! : def.name,
+                    description: def.description,
+                    iconURL: def.icon
+                )
+            }
         }
-        let schemaDefs = schemaDecoded.game?.availableGameStats?.achievements ?? []
+
         if schemaDefs.isEmpty {
             return 0
         }
 
-        // 2. Fetch player's unlock timestamps
+        // 2. Fetch player's unlock timestamps (supports BOTH `access_token` and `key`!).
         var playerComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/")!
         playerComps.queryItems = [
-            URLQueryItem(name: "key", value: apiKey),
+            URLQueryItem(name: authParam.name, value: authParam.value),
             URLQueryItem(name: "steamid", value: trimmedID),
             URLQueryItem(name: "appid", value: "\(appID)"),
             URLQueryItem(name: "l", value: "english"),
@@ -293,12 +442,12 @@ public actor AchievementsService {
                 gameID: game.id,
                 provider: .steam,
                 accountID: trimmedID,
-                externalID: def.name,
-                title: def.displayName?.isEmpty == false ? def.displayName! : def.name,
+                externalID: def.apiName,
+                title: def.displayName,
                 description: def.description,
-                iconURL: def.icon,
+                iconURL: def.iconURL,
                 points: 0,
-                unlockedAt: unlockByAPIName[def.name],
+                unlockedAt: unlockByAPIName[def.apiName],
                 hardcoreUnlockedAt: nil,
                 updatedAt: now
             )
@@ -308,7 +457,7 @@ public actor AchievementsService {
         return records.count
     }
 
-    // MARK: - RetroAchievements ROM Identification & Progress Sync
+    // MARK: - RetroAchievements ROM Identification & Progress Sync (Works with cheevos_token alone OR Web API Key!)
 
     public func syncRetroAchievements(
         for libraryGame: LibraryGame,
@@ -321,10 +470,15 @@ public actor AchievementsService {
         }
 
         guard let username = try secretStore.secret(forAccount: KeychainAccount.retroAchievementsUsername),
-              !username.isEmpty,
-              let webAPIKey = try secretStore.secret(forAccount: KeychainAccount.retroAchievementsWebAPIKey),
-              !webAPIKey.isEmpty else {
-            throw AchievementsError.missingCredentials("Sign in to RetroAchievements and add your Web API key to sync retro achievements.")
+              !username.isEmpty else {
+            throw AchievementsError.missingCredentials("Sign in to RetroAchievements to sync retro achievements.")
+        }
+        let webAPIKey = try? secretStore.secret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
+        let cheevosToken = try? secretStore.secret(forAccount: KeychainAccount.retroAchievementsToken)
+        let hasWebAPIKey = (webAPIKey?.isEmpty == false)
+        let hasToken = (cheevosToken?.isEmpty == false)
+        guard hasWebAPIKey || hasToken else {
+            throw AchievementsError.missingCredentials("Sign in to RetroAchievements with your username and password to sync achievements.")
         }
 
         // 1. Compute or reuse ROM RA MD5 hash and promote provisional ROM canonical key cleanly!
@@ -379,50 +533,171 @@ public actor AchievementsService {
             return (0, promoted)
         }
 
-        // 3. Fetch game info & user progress (separate softcore `DateEarned` & hardcore `DateEarnedHardcore`)
-        var progComps = URLComponents(string: "https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php")!
-        progComps.queryItems = [
-            URLQueryItem(name: "u", value: username),
-            URLQueryItem(name: "y", value: webAPIKey),
-            URLQueryItem(name: "g", value: "\(raGameID)"),
-        ]
-        var progReq = URLRequest(url: progComps.url!)
-        progReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let progResp = try await sendSanitized(progReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements progress endpoint")
-        guard (200...299).contains(progResp.statusCode) else {
-            throw AchievementsError.networkFailure("RetroAchievements progress endpoint returned HTTP \(progResp.statusCode).")
+        let stableGameSyncID = SyncIDGenerator.uuidV5(for: canonicalKey)
+
+        // 3A. If Web API key is present, use `API_GetGameInfoAndUserProgress.php` for exact earn timestamps.
+        if let webAPIKey, !webAPIKey.isEmpty {
+            var progComps = URLComponents(string: "https://retroachievements.org/API/API_GetGameInfoAndUserProgress.php")!
+            progComps.queryItems = [
+                URLQueryItem(name: "u", value: username),
+                URLQueryItem(name: "y", value: webAPIKey),
+                URLQueryItem(name: "g", value: "\(raGameID)"),
+            ]
+            var progReq = URLRequest(url: progComps.url!)
+            progReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            let progResp = try await sendSanitized(progReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements progress endpoint")
+            guard (200...299).contains(progResp.statusCode) else {
+                throw AchievementsError.networkFailure("RetroAchievements progress endpoint returned HTTP \(progResp.statusCode).")
+            }
+
+            struct RAAchievementItem: Decodable {
+                let ID: Int
+                let Title: String
+                let Description: String?
+                let Points: Int?
+                let BadgeName: String?
+                let DateEarned: String?
+                let DateEarnedHardcore: String?
+            }
+            struct RAProgressRoot: Decodable {
+                let Achievements: [String: RAAchievementItem]?
+            }
+
+            let decoded: RAProgressRoot
+            do {
+                decoded = try JSONDecoder().decode(RAProgressRoot.self, from: progResp.data)
+            } catch {
+                throw AchievementsError.invalidResponse("RetroAchievements progress response could not be decoded.")
+            }
+            let items = decoded.Achievements?.values.sorted { $0.ID < $1.ID } ?? []
+            if items.isEmpty {
+                return (0, promoted)
+            }
+
+            let records: [AchievementRecord] = items.map { item in
+                let iconURL = item.BadgeName.flatMap { badge -> String? in
+                    guard !badge.isEmpty else { return nil }
+                    return "https://media.retroachievements.org/Badge/\(badge).png"
+                }
+                return AchievementRecord(
+                    gameSyncID: stableGameSyncID,
+                    gameID: targetGameID,
+                    provider: .retroAchievements,
+                    accountID: username,
+                    externalID: "\(raGameID):\(item.ID)",
+                    title: item.Title,
+                    description: item.Description,
+                    iconURL: iconURL,
+                    points: item.Points ?? 0,
+                    unlockedAt: Self.parseRADate(item.DateEarned),
+                    hardcoreUnlockedAt: Self.parseRADate(item.DateEarnedHardcore),
+                    updatedAt: now
+                )
+            }
+
+            try await repository.upsertAchievements(records, now: now)
+            return (records.count, promoted)
         }
 
-        struct RAAchievementItem: Decodable {
+        // 3B. Zero-API-key path using ONLY `cheevos_token` (`dorequest.php?r=patch` + `r=unlocks`)!
+        guard let token = cheevosToken, !token.isEmpty else { return (0, promoted) }
+
+        var patchComps = URLComponents(string: "https://retroachievements.org/dorequest.php")!
+        patchComps.queryItems = [
+            URLQueryItem(name: "r", value: "patch"),
+            URLQueryItem(name: "u", value: username),
+            URLQueryItem(name: "t", value: token),
+            URLQueryItem(name: "g", value: "\(raGameID)"),
+        ]
+        var patchReq = URLRequest(url: patchComps.url!)
+        patchReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        let patchResp = try await sendSanitized(patchReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements patch endpoint")
+        guard (200...299).contains(patchResp.statusCode) else {
+            throw AchievementsError.networkFailure("RetroAchievements patch endpoint returned HTTP \(patchResp.statusCode).")
+        }
+
+        struct RAPatchAch: Decodable {
             let ID: Int
             let Title: String
             let Description: String?
             let Points: Int?
             let BadgeName: String?
-            let DateEarned: String?
-            let DateEarnedHardcore: String?
+            let Flags: Int?
         }
-        struct RAProgressRoot: Decodable {
-            let Achievements: [String: RAAchievementItem]?
+        struct RAPatchData: Decodable {
+            let Achievements: [RAPatchAch]?
+        }
+        struct RAPatchRoot: Decodable {
+            let Success: Bool?
+            let Error: String?
+            let PatchData: RAPatchData?
         }
 
-        let decoded: RAProgressRoot
+        let patchDecoded: RAPatchRoot
         do {
-            decoded = try JSONDecoder().decode(RAProgressRoot.self, from: progResp.data)
+            patchDecoded = try JSONDecoder().decode(RAPatchRoot.self, from: patchResp.data)
         } catch {
-            throw AchievementsError.invalidResponse("RetroAchievements progress response could not be decoded.")
+            throw AchievementsError.invalidResponse("RetroAchievements patch response could not be decoded.")
         }
-        let items = decoded.Achievements?.values.sorted { $0.ID < $1.ID } ?? []
-        if items.isEmpty {
+        guard patchDecoded.Success != false else {
+            let reason = patchDecoded.Error ?? "RetroAchievements rejected your session token. Please sign in again."
+            throw AchievementsError.authenticationFailed(reason)
+        }
+        // Only official core achievements (`Flags == 3` or omitted), excluding RAWeb's synthetic
+        // `Achievement::CLIENT_WARNING_ID` (101000001 — "Warning: Unknown Emulator").
+        let clientWarningID = 101_000_001
+        let patchAchs = (patchDecoded.PatchData?.Achievements ?? []).filter {
+            ($0.Flags ?? 3) == 3 && $0.ID != clientWarningID
+        }
+        if patchAchs.isEmpty {
             return (0, promoted)
         }
 
-        let stableGameSyncID = SyncIDGenerator.uuidV5(for: canonicalKey)
-        let records: [AchievementRecord] = items.map { item in
+        func fetchUnlockIDs(hardcore: Bool) async throws -> Set<Int> {
+            var comps = URLComponents(string: "https://retroachievements.org/dorequest.php")!
+            comps.queryItems = [
+                URLQueryItem(name: "r", value: "unlocks"),
+                URLQueryItem(name: "u", value: username),
+                URLQueryItem(name: "t", value: token),
+                URLQueryItem(name: "g", value: "\(raGameID)"),
+                URLQueryItem(name: "h", value: hardcore ? "1" : "0"),
+            ]
+            var req = URLRequest(url: comps.url!)
+            req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            let resp = try await sendSanitized(req, maxBytes: 512 * 1024, context: "RetroAchievements unlocks")
+            guard (200...299).contains(resp.statusCode) else {
+                throw AchievementsError.networkFailure("RetroAchievements unlocks endpoint returned HTTP \(resp.statusCode).")
+            }
+            struct UnlocksRoot: Decodable {
+                let Success: Bool?
+                let Error: String?
+                let UserUnlocks: [Int]?
+            }
+            let decoded: UnlocksRoot
+            do {
+                decoded = try JSONDecoder().decode(UnlocksRoot.self, from: resp.data)
+            } catch {
+                throw AchievementsError.invalidResponse("RetroAchievements unlocks response could not be decoded.")
+            }
+            guard decoded.Success != false else {
+                let reason = decoded.Error ?? "RetroAchievements rejected your session token. Please sign in again."
+                throw AchievementsError.authenticationFailed(reason)
+            }
+            return Set((decoded.UserUnlocks ?? []).filter { $0 != clientWarningID })
+        }
+
+        let hardcoreIDs = try await fetchUnlockIDs(hardcore: true)
+        let softcoreIDs = try await fetchUnlockIDs(hardcore: false)
+        // Deterministic sentinel date so token-only resyncs don't jump timestamps to top on every sync.
+        let unlockedSentinel = Date(timeIntervalSince1970: 1)
+
+        let records: [AchievementRecord] = patchAchs.map { item in
             let iconURL = item.BadgeName.flatMap { badge -> String? in
                 guard !badge.isEmpty else { return nil }
                 return "https://media.retroachievements.org/Badge/\(badge).png"
             }
+            let isHC = hardcoreIDs.contains(item.ID)
+            let isSC = isHC || softcoreIDs.contains(item.ID)
             return AchievementRecord(
                 gameSyncID: stableGameSyncID,
                 gameID: targetGameID,
@@ -433,8 +708,8 @@ public actor AchievementsService {
                 description: item.Description,
                 iconURL: iconURL,
                 points: item.Points ?? 0,
-                unlockedAt: Self.parseRADate(item.DateEarned),
-                hardcoreUnlockedAt: Self.parseRADate(item.DateEarnedHardcore),
+                unlockedAt: isSC ? unlockedSentinel : nil,
+                hardcoreUnlockedAt: isHC ? unlockedSentinel : nil,
                 updatedAt: now
             )
         }
@@ -443,7 +718,53 @@ public actor AchievementsService {
         return (records.count, promoted)
     }
 
-    // MARK: - Unified Sync All
+    // MARK: - Single Game Sync & Unified Sync All
+
+    public struct SingleGameSyncOutcome: Sendable, Equatable {
+        public let upserted: Int
+        public let errorMessage: String?
+        public let sessionExpired: Bool
+
+        public init(upserted: Int, errorMessage: String? = nil, sessionExpired: Bool = false) {
+            self.upserted = upserted
+            self.errorMessage = errorMessage
+            self.sessionExpired = sessionExpired
+        }
+    }
+
+    public func syncSingleGameDetailed(
+        _ libraryGame: LibraryGame,
+        steamID64: String,
+        now: Date = Date()
+    ) async -> SingleGameSyncOutcome {
+        do {
+            if libraryGame.game.source == .steam && libraryGame.game.steamAppID != nil {
+                let count = try await syncSteamAchievements(for: libraryGame.game, steamID64: steamID64, now: now)
+                return SingleGameSyncOutcome(upserted: count)
+            }
+            if libraryGame.game.source == .rom && RetroAchievementsHasher.supports(system: libraryGame.game.platformSystem) {
+                let res = try await syncRetroAchievements(for: libraryGame, now: now)
+                return SingleGameSyncOutcome(upserted: res.upserted)
+            }
+            return SingleGameSyncOutcome(upserted: 0)
+        } catch let err as AchievementsError {
+            let expired: Bool = {
+                if case .authenticationFailed = err { return libraryGame.game.source == .steam }
+                return false
+            }()
+            return SingleGameSyncOutcome(upserted: 0, errorMessage: err.localizedDescription, sessionExpired: expired)
+        } catch {
+            return SingleGameSyncOutcome(upserted: 0, errorMessage: error.localizedDescription)
+        }
+    }
+
+    public func syncSingleGame(
+        _ libraryGame: LibraryGame,
+        steamID64: String,
+        now: Date = Date()
+    ) async -> Int {
+        await syncSingleGameDetailed(libraryGame, steamID64: steamID64, now: now).upserted
+    }
 
     public func syncAll(
         games: [LibraryGame],
@@ -456,10 +777,19 @@ public actor AchievementsService {
         var promotedCount = 0
         var warnings: [String] = []
 
-        let hasSteamCreds = !steamID64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
-        if hasSteamCreds {
-            for game in games where game.game.source == .steam && game.game.steamAppID != nil {
+        let trimmedSteamID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        let steamCredResolution: SteamCredentialResolution = trimmedSteamID.isEmpty
+            ? .notSignedIn
+            : await resolveSteamCredentialResult(steamID64: trimmedSteamID)
+        switch steamCredResolution {
+        case .available:
+            // Prioritize installed or played Steam titles so large libraries with hundreds of unplayed
+            // backlog games don't stall on sign-in (unplayed titles still sync on demand in Game Details).
+            let eligibleSteamGames = games.filter {
+                $0.game.source == .steam && $0.game.steamAppID != nil
+                    && ($0.isInstalled || $0.combinedPlaytimeSeconds > 0 || $0.game.isFavorite)
+            }
+            for game in eligibleSteamGames {
                 do {
                     let count = try await syncSteamAchievements(for: game.game, steamID64: steamID64, now: now)
                     if count > 0 {
@@ -471,11 +801,18 @@ public actor AchievementsService {
                 }
             }
             try? await repository.updateSyncState(providerID: "achievements.steam", syncedAt: now)
+        case .sessionExpired:
+            warnings.append("Steam QR session expired. Sign in again with Steam QR to resume syncing Steam achievements.")
+        case let .temporarilyUnavailable(reason):
+            warnings.append(reason)
+        case .notSignedIn:
+            break
         }
 
         let hasRAUser = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
-        let hasRAWebKey = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
-        if hasRAUser && hasRAWebKey {
+        let hasRATokenOrKey = secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsToken)
+            || secretStore.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
+        if hasRAUser && hasRATokenOrKey {
             for game in games where game.game.source == .rom && RetroAchievementsHasher.supports(system: game.game.platformSystem) {
                 do {
                     let res = try await syncRetroAchievements(for: game, now: now)
@@ -492,8 +829,6 @@ public actor AchievementsService {
                 }
             }
             try? await repository.updateSyncState(providerID: "achievements.retroachievements", syncedAt: now)
-        } else if hasRAUser && !hasRAWebKey {
-            warnings.append("Add your RetroAchievements Web API key under Configure… to sync RetroAchievements progress.")
         }
 
         return AchievementSyncSummary(
