@@ -206,7 +206,7 @@ jobs:
                     exit 1
                   fi
                   if [ -z "${SCREENSCRAPER_DEV_ID:-}" ] || [ -z "${SCREENSCRAPER_DEV_PASSWORD:-}" ]; then
-                    echo "::warning::SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are not configured in release secrets; ScreenScraper artwork sign-in will require user-supplied developer keys."
+                    echo "::warning::SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are not configured in release secrets; ScreenScraper sign-in will be unavailable in this build (Libretro Thumbnails and local artwork remain active)."
                   fi
 
             - name: Set git's default branch
