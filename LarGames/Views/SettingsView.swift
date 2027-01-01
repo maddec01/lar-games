@@ -428,91 +428,94 @@ struct SettingsView: View {
                 }
             } header: {
                 Text("RetroAchievements")
+            } footer: {
+                if !(appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil) {
+                    Text("Account tokens and keys are stored securely in your macOS Keychain.")
+                }
             }
 
-            Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 8) {
-                                Text("ScreenScraper")
-                                    .font(.headline)
-                                statusPill(
-                                    appState.screenScraperUsername != nil ? "Signed In" : "Optional",
-                                    tint: appState.screenScraperUsername != nil ? successTint : .secondary
+            if appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text("ScreenScraper")
+                                        .font(.headline)
+                                    statusPill(
+                                        appState.screenScraperUsername != nil ? "Signed In" : "Optional",
+                                        tint: appState.screenScraperUsername != nil ? successTint : .secondary
+                                    )
+                                }
+                                Text(
+                                    appState.screenScraperUsername.map { "Signed in as \($0) for retro box art and fanart." }
+                                    ?? "Sign in with your ScreenScraper account for retro box art and fanart."
                                 )
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            Text(
-                                appState.screenScraperUsername.map { "Signed in as \($0) for retro box art and fanart." }
-                                ?? (appState.hasBundledScreenScraperDevCreds
-                                    ? "Sign in with your ScreenScraper account for retro box art and fanart."
-                                    : "Optional retro artwork service.")
-                            )
+                            Spacer()
+                            if appState.screenScraperUsername != nil {
+                                Button("Sign Out", role: .destructive) {
+                                    _ = appState.deleteSecrets(forAccounts: [
+                                        KeychainAccount.screenScraperUsername,
+                                        KeychainAccount.screenScraperPassword,
+                                        KeychainAccount.screenScraperDevID,
+                                        KeychainAccount.screenScraperDevPassword,
+                                    ])
+                                    ssUsername = ""
+                                    ssPassword = ""
+                                    ssFeedback = "Signed out of ScreenScraper."
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+
+                        if appState.hasBundledScreenScraperDevCreds {
+                            HStack(spacing: 8) {
+                                TextField("", text: $ssUsername, prompt: Text("Username"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .autocorrectionDisabled(true)
+                                    .textContentType(.username)
+                                SecureField("", text: $ssPassword, prompt: Text("Password"))
+                                    .labelsHidden()
+                                    .textFieldStyle(.roundedBorder)
+                                    .textContentType(.password)
+                                Button(isSigningInSS ? "Signing In…" : "Sign In") {
+                                    Task {
+                                        isSigningInSS = true
+                                        let err = await appState.signInScreenScraper(
+                                            username: ssUsername,
+                                            password: ssPassword
+                                        )
+                                        isSigningInSS = false
+                                        if let err {
+                                            ssFeedback = err
+                                        } else {
+                                            ssPassword = ""
+                                            ssFeedback = "Signed in to ScreenScraper."
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LarTheme.brandFill)
+                                .controlSize(.small)
+                                .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
+                            }
+                        }
+
+                        if let ssFeedback {
+                            Text(ssFeedback)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        if appState.screenScraperUsername != nil {
-                            Button("Sign Out", role: .destructive) {
-                                _ = appState.deleteSecrets(forAccounts: [
-                                    KeychainAccount.screenScraperUsername,
-                                    KeychainAccount.screenScraperPassword,
-                                    KeychainAccount.screenScraperDevID,
-                                    KeychainAccount.screenScraperDevPassword,
-                                ])
-                                ssUsername = ""
-                                ssPassword = ""
-                                ssFeedback = "Signed out of ScreenScraper."
-                            }
-                            .controlSize(.small)
-                        }
                     }
-
-                    if appState.hasBundledScreenScraperDevCreds {
-                        HStack(spacing: 8) {
-                            TextField("", text: $ssUsername, prompt: Text("Username"))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                            SecureField("", text: $ssPassword, prompt: Text("Password"))
-                                .labelsHidden()
-                                .textFieldStyle(.roundedBorder)
-                            Button(isSigningInSS ? "Signing In…" : "Sign In") {
-                                Task {
-                                    isSigningInSS = true
-                                    let err = await appState.signInScreenScraper(
-                                        username: ssUsername,
-                                        password: ssPassword
-                                    )
-                                    isSigningInSS = false
-                                    if let err {
-                                        ssFeedback = err
-                                    } else {
-                                        ssPassword = ""
-                                        ssFeedback = "Signed in to ScreenScraper."
-                                    }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LarTheme.brandFill)
-                            .controlSize(.small)
-                            .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
-                        }
-                    } else {
-                        Text("ScreenScraper sign-in is available in official Lar Games releases. Libretro Thumbnails and local artwork work automatically.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if let ssFeedback {
-                        Text(ssFeedback)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                } header: {
+                    Text("ScreenScraper")
+                } footer: {
+                    Text("Account tokens and keys are stored securely in your macOS Keychain.")
                 }
-            } header: {
-                Text("ScreenScraper")
-            } footer: {
-                Text("Account tokens and keys are stored securely in your macOS Keychain.")
             }
         }
     }
@@ -721,7 +724,10 @@ struct SettingsView: View {
     // MARK: - Artwork Pane
 
     private var artworkPane: some View {
-        let configs = appState.artworkProviderConfigs
+        let showScreenScraper = appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil
+        let configs = appState.artworkProviderConfigs.filter {
+            $0.providerID != .screenScraper || showScreenScraper
+        }
         return Form {
             Section {
                 ForEach(Array(configs.enumerated()), id: \.element.id) { index, config in
@@ -730,7 +736,11 @@ struct SettingsView: View {
             } header: {
                 Text("Artwork Providers")
             } footer: {
-                Text("Checked in order from top to bottom. Sign in to Steam, RetroAchievements, or ScreenScraper in Accounts.")
+                Text(
+                    showScreenScraper
+                        ? "Checked in order from top to bottom. Sign in to Steam, RetroAchievements, or ScreenScraper in Accounts."
+                        : "Checked in order from top to bottom. Sign in to Steam or RetroAchievements in Accounts."
+                )
             }
 
             Section("Custom Console Icons") {
@@ -890,6 +900,7 @@ struct SettingsView: View {
                     } else if providerID == .igdb {
                         TextField("Twitch Client ID", text: $credentialFieldA)
                             .textFieldStyle(.roundedBorder)
+                            .autocorrectionDisabled(true)
                         SecureField("Twitch Client Secret", text: $credentialFieldB)
                             .textFieldStyle(.roundedBorder)
                     }

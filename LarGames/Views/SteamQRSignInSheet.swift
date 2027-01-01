@@ -265,6 +265,7 @@ struct SteamQRSignInSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("SteamID64 (e.g. 76561198012345678)", text: $manualSteamID)
                 .textFieldStyle(.roundedBorder)
+                .autocorrectionDisabled(true)
             SecureField("Steam Web API Key (steamcommunity.com/dev/apikey)", text: $manualAPIKey)
                 .textFieldStyle(.roundedBorder)
             HStack {

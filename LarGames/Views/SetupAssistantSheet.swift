@@ -327,8 +327,11 @@ struct SetupAssistantSheet: View {
                         HStack(spacing: 8) {
                             TextField("Username", text: $ssUsername)
                                 .textFieldStyle(.roundedBorder)
+                                .autocorrectionDisabled(true)
+                                .textContentType(.username)
                             SecureField("Password", text: $ssPassword)
                                 .textFieldStyle(.roundedBorder)
+                                .textContentType(.password)
                             Button(isSavingSS ? "Signing In…" : "Sign In") {
                                 Task {
                                     isSavingSS = true

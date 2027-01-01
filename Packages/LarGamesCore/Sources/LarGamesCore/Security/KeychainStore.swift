@@ -285,7 +285,27 @@ public struct SystemKeychainBackend: KeychainBackend, Sendable {
         return ctx
     }
 
+    private func hasDataProtectionEntitlement() -> Bool {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        if let groups = SecTaskCopyValueForEntitlement(task, "keychain-access-groups" as CFString, nil) as? [String],
+           !groups.isEmpty {
+            return true
+        }
+        if let appID = SecTaskCopyValueForEntitlement(task, "com.apple.application-identifier" as CFString, nil) as? String,
+           !appID.isEmpty {
+            return true
+        }
+        return false
+    }
+
     public func isDataProtectionAvailable(service: String, probeAccount: String) -> Bool {
+        // On macOS, a Developer ID app without a provisioning profile / `keychain-access-groups`
+        // gets `errSecItemNotFound` (-25300) from `SecItemCopyMatching` but `errSecMissingEntitlement`
+        // (-34018) on `SecItemAdd`. Check actual process entitlements first so unentitled builds use
+        // the standard Login Keychain cleanly without ever hitting -34018.
+        guard hasDataProtectionEntitlement() else {
+            return false
+        }
         var query = baseQuery(service: service, account: probeAccount, useDataProtection: true)
         query[kSecReturnAttributes] = false
         query[kSecReturnData] = false
@@ -416,12 +436,23 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
     /// Loads the single `vault.v1` JSON dictionary (caching in RAM so startup performs at most one
     /// Keychain read). If `vault.v1` does not exist yet, silently migrates any readable legacy per-account
     /// items inside the same Keychain tier (using non-interactive access on Login Keychain so `SecurityAgent`
-    /// never prompts). Throws on locked/unreadable or corrupted `vault.v1` instead of caching an empty vault.
+    /// never prompts). Automatically downgrades to the Login Keychain if a Data Protection Keychain call
+    /// throws `errSecMissingEntitlement` (-34018). Throws on locked/unreadable or corrupted `vault.v1`
+    /// instead of caching an empty vault.
     private func loadVaultLocked() throws -> [String: String] {
         if let cachedVault {
             return cachedVault
         }
         let useDP = isDataProtectionAvailableLocked()
+        do {
+            return try loadVaultLocked(useDataProtection: useDP)
+        } catch KeychainStoreError.unexpectedStatus(errSecMissingEntitlement) where useDP {
+            dataProtectionSupported = false
+            return try loadVaultLocked(useDataProtection: false)
+        }
+    }
+
+    private func loadVaultLocked(useDataProtection useDP: Bool) throws -> [String: String] {
         if let rawJSON = try backend.readRawItem(service: service, account: Self.vaultAccount, useDataProtection: useDP) {
             guard let data = rawJSON.data(using: .utf8),
                   let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
@@ -445,6 +476,8 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             } catch KeychainStoreError.unreadableVault {
                 // Skip locked legacy ad-hoc items without prompting or failing startup.
                 continue
+            } catch KeychainStoreError.unexpectedStatus(errSecMissingEntitlement) where useDP {
+                throw KeychainStoreError.unexpectedStatus(errSecMissingEntitlement)
             } catch {
                 continue
             }
@@ -460,12 +493,48 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             return migrated
         }
 
+        // If Data Protection Keychain has no vault yet, check the Login Keychain (non-interactively)
+        // in case credentials were previously stored there (e.g. after a -34018 fallback or build tier switch).
+        if useDP {
+            if let fallbackJSON = try? backend.readRawItem(
+                service: service,
+                account: Self.vaultAccount,
+                useDataProtection: false
+            ),
+               let data = fallbackJSON.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode([String: String].self, from: data),
+               !decoded.isEmpty {
+                do {
+                    let encoded = try JSONEncoder().encode(decoded)
+                    try backend.writeRawItem(encoded, service: service, account: Self.vaultAccount, useDataProtection: true)
+                    cachedVault = decoded
+                    return decoded
+                } catch KeychainStoreError.unexpectedStatus(errSecMissingEntitlement) {
+                    dataProtectionSupported = false
+                    cachedVault = decoded
+                    return decoded
+                } catch {
+                    cachedVault = decoded
+                    return decoded
+                }
+            }
+        }
+
         cachedVault = [:]
         return [:]
     }
 
     private func saveVaultLocked(_ vault: [String: String]) throws {
         let useDP = isDataProtectionAvailableLocked()
+        do {
+            try saveVaultLocked(vault, useDataProtection: useDP)
+        } catch KeychainStoreError.unexpectedStatus(errSecMissingEntitlement) where useDP {
+            dataProtectionSupported = false
+            try saveVaultLocked(vault, useDataProtection: false)
+        }
+    }
+
+    private func saveVaultLocked(_ vault: [String: String], useDataProtection useDP: Bool) throws {
         if vault.isEmpty {
             try backend.deleteRawItem(service: service, account: Self.vaultAccount, useDataProtection: useDP)
             cachedVault = [:]
@@ -493,12 +562,12 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
 
     public func deleteSecret(forAccount account: String) throws {
         try lock.withLock {
-            let useDP = isDataProtectionAvailableLocked()
             var vault = try loadVaultLocked()
             if vault.removeValue(forKey: account) != nil {
                 try saveVaultLocked(vault)
             }
             // Also clean up any stray legacy item in the active tier if present.
+            let useDP = isDataProtectionAvailableLocked()
             try? backend.deleteRawItem(service: service, account: account, useDataProtection: useDP)
         }
     }
