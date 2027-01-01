@@ -430,7 +430,7 @@ struct SettingsView: View {
                 Text("RetroAchievements")
             } footer: {
                 if !(appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil) {
-                    Text("Account tokens and keys are stored securely in your macOS Keychain.")
+                    Text("Account tokens and keys are stored encrypted locally on this Mac.")
                 }
             }
 
@@ -514,7 +514,7 @@ struct SettingsView: View {
                 } header: {
                     Text("ScreenScraper")
                 } footer: {
-                    Text("Account tokens and keys are stored securely in your macOS Keychain.")
+                    Text("Account tokens and keys are stored encrypted locally on this Mac.")
                 }
             }
         }

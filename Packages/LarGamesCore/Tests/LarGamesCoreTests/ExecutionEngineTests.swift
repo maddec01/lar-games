@@ -2418,9 +2418,63 @@ struct ExecutionEngineTests {
             #expect(backend.writeCount == 1)
 
             // Fresh store reading from Login Keychain tier finds the saved secret.
+            backend.dataProtection = false
             let reloaded = KeychainStore(service: "works.lar.games.test", backend: backend)
             #expect(try reloaded.secret(forAccount: KeychainAccount.steamID64) == "76561198000000777")
         }
+    }
+
+    @Test("LocalEncryptedSecretStore encrypts at rest with 0600 permissions, reloads cleanly without Keychain, and protects corrupted vaults")
+    func testLocalEncryptedSecretStoreEncryptionPermissionsAndCorruptionSafety() throws {
+        let root = try makeTempDir("local-enc-vault")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authDir = root.appendingPathComponent("Auth", isDirectory: true)
+
+        let store = LocalEncryptedSecretStore(directory: authDir)
+        #expect(try store.secret(forAccount: KeychainAccount.steamID64) == nil)
+        #expect(!store.hasSecret(forAccount: KeychainAccount.steamID64))
+
+        try store.setSecret("76561198000012345", forAccount: KeychainAccount.steamID64)
+        try store.setSecret("super_secret_token_xyz", forAccount: KeychainAccount.retroAchievementsToken)
+
+        // Verify disk files exist, are 0700/0600, and DO NOT contain plaintext secrets!
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: authDir.path)
+        let vaultAttrs = try FileManager.default.attributesOfItem(atPath: store.vaultURL.path)
+        let keyAttrs = try FileManager.default.attributesOfItem(atPath: store.keyURL.path)
+        #expect((dirAttrs[.posixPermissions] as? Int) == 0o700)
+        #expect((vaultAttrs[.posixPermissions] as? Int) == 0o600)
+        #expect((keyAttrs[.posixPermissions] as? Int) == 0o600)
+
+        let rawDisk = try Data(contentsOf: store.vaultURL)
+        #expect(rawDisk.range(of: Data("super_secret_token_xyz".utf8)) == nil)
+        #expect(rawDisk.range(of: Data("76561198000012345".utf8)) == nil)
+
+        // Fresh instance decrypts & reads both secrets cleanly with zero Keychain calls.
+        let reloaded = LocalEncryptedSecretStore(directory: authDir)
+        #expect(try reloaded.secret(forAccount: KeychainAccount.steamID64) == "76561198000012345")
+        #expect(try reloaded.secret(forAccount: KeychainAccount.retroAchievementsToken) == "super_secret_token_xyz")
+
+        // Deleting all entries removes vault.enc cleanly.
+        try reloaded.deleteSecret(forAccount: KeychainAccount.steamID64)
+        try reloaded.deleteSecret(forAccount: KeychainAccount.retroAchievementsToken)
+        #expect(!FileManager.default.fileExists(atPath: store.vaultURL.path))
+
+        // Corrupted vault.enc MUST throw and NEVER be silently overwritten!
+        try Data("corrupted-ciphertext".utf8).write(to: store.vaultURL)
+        let corrupted = LocalEncryptedSecretStore(directory: authDir)
+        do {
+            _ = try corrupted.secret(forAccount: KeychainAccount.steamID64)
+            Issue.record("Expected corruptedVaultData on tampered vault.enc")
+        } catch KeychainStoreError.corruptedVaultData {
+            // Expected
+        }
+        do {
+            try corrupted.setSecret("overwrite", forAccount: KeychainAccount.steamID64)
+            Issue.record("Expected setSecret to refuse overwriting corrupted vault.enc")
+        } catch KeychainStoreError.corruptedVaultData {
+            // Expected
+        }
+        #expect(try Data(contentsOf: store.vaultURL) == Data("corrupted-ciphertext".utf8))
     }
 
     @Test("Steam QR achievements propagate schema errors, survive duplicate keys, fall back to GetTopAchievements, and never hit legacy 403")

@@ -243,7 +243,7 @@ struct SteamQRSignInSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Signed In as \(signedInAccountName ?? "Steam User")")
                     .font(.headline)
-                Text("Your Steam session is saved securely in macOS Keychain. Games, playtime, and achievements are syncing in the background.")
+                Text("Your Steam session is saved encrypted locally on this Mac. Games, playtime, and achievements are syncing in the background.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

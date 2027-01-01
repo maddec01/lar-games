@@ -325,7 +325,7 @@ struct AchievementsView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    Text("Sign in with your RetroAchievements account to track and earn classic console achievements. Your sign-in information is stored in macOS Keychain.")
+                    Text("Sign in with your RetroAchievements account to track and earn classic console achievements. Your sign-in token is stored encrypted locally on this Mac.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

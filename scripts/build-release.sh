@@ -215,12 +215,20 @@ if [[ "$UNSIGNED" -eq 0 ]]; then
     fi
     PROFILE_XML="$(security cms -D -i "$PROFILE_DEST" 2>/dev/null || true)"
     APP_PREFIX=$(/usr/libexec/PlistBuddy -c "Print :ApplicationIdentifierPrefix:0" /dev/stdin <<< "$PROFILE_XML" 2>/dev/null || true)
+    TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" /dev/stdin <<< "$PROFILE_XML" 2>/dev/null || true)
     if [[ -z "$APP_PREFIX" ]]; then
-      APP_PREFIX=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" /dev/stdin <<< "$PROFILE_XML" 2>/dev/null || true)
+      APP_PREFIX="$TEAM_ID"
+    fi
+    if [[ -z "$TEAM_ID" ]]; then
+      TEAM_ID="$APP_PREFIX"
     fi
     if [[ -n "$APP_PREFIX" ]]; then
       SIGN_ENTITLEMENTS="$WORK_DIR/LarGames-Signed.entitlements"
-      sed "s/\$(AppIdentifierPrefix)/${APP_PREFIX}./g" "$REPO_ROOT/LarGames/LarGames-Signed.entitlements" > "$SIGN_ENTITLEMENTS"
+      sed \
+        -e "s/\$(AppIdentifierPrefix)/${APP_PREFIX}./g" \
+        -e "s/\$(TeamIdentifier)/${TEAM_ID}/g" \
+        "$REPO_ROOT/LarGames/LarGames-Signed.entitlements" > "$SIGN_ENTITLEMENTS"
+      echo "==> Embedded Developer ID provisioning profile (prefix=${APP_PREFIX}, team=${TEAM_ID}) for Data Protection Keychain."
     fi
   fi
 
