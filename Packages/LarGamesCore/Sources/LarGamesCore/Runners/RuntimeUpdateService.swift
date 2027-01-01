@@ -62,6 +62,29 @@ public struct RuntimeUpdateInfo: Sendable, Equatable, Identifiable {
     }
 }
 
+public enum RuntimeInstallOperation: String, Sendable, Equatable {
+    case install
+    case update
+    case reinstall
+    case coreInstall
+
+    public var activeVerb: String {
+        switch self {
+        case .install, .coreInstall: return "Installing"
+        case .update: return "Updating"
+        case .reinstall: return "Reinstalling"
+        }
+    }
+
+    public var completedVerb: String {
+        switch self {
+        case .install, .coreInstall: return "Installed"
+        case .update: return "Updated"
+        case .reinstall: return "Reinstalled"
+        }
+    }
+}
+
 public struct RuntimeInstallProgress: Sendable, Equatable {
     public let runtimeID: String
     public let displayName: String
@@ -69,7 +92,9 @@ public struct RuntimeInstallProgress: Sendable, Equatable {
     public let fractionCompleted: Double?
     public let downloadedBytes: Int64?
     public let expectedBytes: Int64?
+    public let bytesPerSecond: Int64?
     public let stage: String
+    public let operation: RuntimeInstallOperation
 
     public init(
         runtimeID: String,
@@ -78,7 +103,9 @@ public struct RuntimeInstallProgress: Sendable, Equatable {
         fractionCompleted: Double? = nil,
         downloadedBytes: Int64? = nil,
         expectedBytes: Int64? = nil,
-        stage: String = "Preparing"
+        bytesPerSecond: Int64? = nil,
+        stage: String = "Preparing",
+        operation: RuntimeInstallOperation = .install
     ) {
         self.runtimeID = runtimeID
         self.displayName = displayName
@@ -86,7 +113,9 @@ public struct RuntimeInstallProgress: Sendable, Equatable {
         self.fractionCompleted = fractionCompleted
         self.downloadedBytes = downloadedBytes
         self.expectedBytes = expectedBytes
+        self.bytesPerSecond = bytesPerSecond
         self.stage = stage
+        self.operation = operation
     }
 }
 
@@ -157,20 +186,22 @@ public actor RuntimeUpdateService {
         "dl.dolphin-emu.org",
     ]
 
-    private static let maxRuntimeDownloadBytes: Int64 = 512 * 1024 * 1024
+    private static let maxRuntimeDownloadBytes: Int64 = 1024 * 1024 * 1024
     private static let maxCoreDownloadBytes: Int64 = 64 * 1024 * 1024
 
     private let runtimeManager: RuntimeManager
     private let httpClient: any ArtworkHTTPClient
     private let explicitCoresDirectory: URL?
+    /// In-memory ETag cache for GitHub API metadata requests (`304 Not Modified` does not consume GitHub API rate limit quota).
+    private var metadataETagCache: [String: (etag: String, data: Data)] = [:]
 
     public init(
         runtimeManager: RuntimeManager,
-        httpClient: any ArtworkHTTPClient = URLSessionArtworkHTTPClient(),
+        httpClient: (any ArtworkHTTPClient)? = nil,
         retroArchCoresDirectory: URL? = nil
     ) {
         self.runtimeManager = runtimeManager
-        self.httpClient = httpClient
+        self.httpClient = httpClient ?? AllowedHostsHTTPClient(allowedHosts: Self.allowedDownloadHosts)
         self.explicitCoresDirectory = retroArchCoresDirectory
     }
 
@@ -220,7 +251,7 @@ public actor RuntimeUpdateService {
         if lp.suffixNumber != rp.suffixNumber {
             return lp.suffixNumber > rp.suffixNumber ? .orderedDescending : .orderedAscending
         }
-        return lClean.compare(iClean, options: [.caseInsensitive, .numeric])
+        return .orderedSame
     }
 
     /// Returns `true` when `latest` is strictly newer than `installed`.
@@ -370,7 +401,25 @@ public actor RuntimeUpdateService {
         let isReady = status.isReady
         let now = Date()
         do {
-            let fetch = try await fetchLatestGitHubRelease(owner: "SteamRE", repo: "DepotDownloader")
+            // Scan recent non-draft releases so if the newest release omits a verifiable SHA-256 digest
+            // (and is not pinned), Lar Games cleanly falls back to the newest verifiable release.
+            let fetch = try await fetchLatestGitHubRelease(
+                owner: "SteamRE",
+                repo: "DepotDownloader",
+                scanRecentReleases: true,
+                includePrereleases: false,
+                assetFilter: { release in
+                    let ver = Self.normalizedVersionString(release.tagName)
+                    return release.assets.contains { asset in
+                        let lower = asset.name.lowercased()
+                        guard lower.contains("macos") && lower.contains("arm64") && lower.hasSuffix(".zip") else {
+                            return false
+                        }
+                        let sha = asset.sha256Digest ?? Self.pinnedDepotDownloaderSHA256ByVersion[ver]
+                        return sha?.isEmpty == false
+                    }
+                }
+            )
             guard case let .found(release) = fetch else {
                 return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "Windows Steam Downloader", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
@@ -393,11 +442,7 @@ public actor RuntimeUpdateService {
             } else if isReady, let installed, !Self.isNewerVersion(latest, than: installed) {
                 state = .upToDate(latestVersion: latest)
             } else {
-                state = .manualRecommendation(
-                    latestVersion: latest,
-                    releasePageURL: release.htmlURL,
-                    note: "This version can't be installed automatically. Download it from GitHub Releases."
-                )
+                state = .checkFailed("Version \(latest) does not publish a verifiable checksum yet. Try again later.")
             }
             return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "Windows Steam Downloader", installedVersion: installed, state: state, checkedAt: now)
         } catch {
@@ -438,7 +483,22 @@ public actor RuntimeUpdateService {
         let isReady = status?.isReady ?? false
         let now = Date()
         do {
-            let fetch = try await fetchLatestGitHubRelease(owner: "hrydgard", repo: "ppsspp")
+            // Scan recent non-draft releases so if the newest release omits a GitHub SHA-256 digest,
+            // Lar Games falls back to the newest verifiable release.
+            let fetch = try await fetchLatestGitHubRelease(
+                owner: "hrydgard",
+                repo: "ppsspp",
+                scanRecentReleases: true,
+                includePrereleases: false,
+                assetFilter: { release in
+                    release.assets.contains { asset in
+                        let lower = asset.name.lowercased()
+                        return (lower.contains("macos") || lower.contains("osx"))
+                            && lower.hasSuffix(".zip")
+                            && (asset.sha256Digest?.isEmpty == false)
+                    }
+                }
+            )
             guard case let .found(release) = fetch else {
                 return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
@@ -460,11 +520,7 @@ public actor RuntimeUpdateService {
             } else if isReady, let installed, !Self.isNewerVersion(latest, than: installed) {
                 state = .upToDate(latestVersion: latest)
             } else {
-                state = .manualRecommendation(
-                    latestVersion: latest,
-                    releasePageURL: release.htmlURL,
-                    note: "This version can't be installed automatically. Download it from GitHub Releases."
-                )
+                state = .checkFailed("Version \(latest) does not publish a verifiable checksum yet. Try again later.")
             }
             return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: state, checkedAt: now)
         } catch {
@@ -502,43 +558,63 @@ public actor RuntimeUpdateService {
 
     public func checkProtiumUpdate(status: RuntimeStatus?) async -> RuntimeUpdateInfo {
         let installed: String? = {
+            if let v = status.flatMap(Self.installedVersionString(from:)), !v.isEmpty {
+                return v
+            }
             if let path = status?.resolvedPath {
                 let appURL = URL(fileURLWithPath: path)
                     .deletingLastPathComponent()
                     .deletingLastPathComponent()
                     .deletingLastPathComponent()
-                let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-                if let data = try? Data(contentsOf: plistURL),
-                   let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                   let ver = plist["CFBundleShortVersionString"] as? String, !ver.isEmpty {
+                if let ver = RuntimeManager.bundleVersionString(at: appURL), !ver.isEmpty {
                     return ver
                 }
             }
-            return status.flatMap(Self.installedVersionString(from:))
+            return nil
         }()
+        let isReady = status?.isReady ?? false
         let now = Date()
         do {
-            let fetch = try await fetchLatestGitHubRelease(owner: "0xLeathery", repo: "protium", allowPrereleaseFallback: true)
-            let release: GitHubRelease? = if case let .found(r) = fetch { r } else { nil }
-            let latest = release.map { Self.normalizedVersionString($0.tagName) }
-            let page = release?.htmlURL ?? Self.protiumReleasesURL
-            let state: RuntimeUpdateState
-            if let installed, let latest {
-                if Self.isNewerVersion(latest, than: installed) {
-                    state = .manualRecommendation(
-                        latestVersion: latest,
-                        releasePageURL: page,
-                        note: "Protium \(latest) is available on GitHub Releases."
-                    )
-                } else {
-                    state = .upToDate(latestVersion: latest)
+            let fetch = try await fetchLatestGitHubRelease(
+                owner: "0xLeathery",
+                repo: "protium",
+                allowPrereleaseFallback: true,
+                includePrereleases: true,
+                assetFilter: { release in
+                    release.assets.contains { $0.name.lowercased().hasSuffix(".dmg") }
                 }
-            } else {
-                state = .manualRecommendation(
-                    latestVersion: latest,
-                    releasePageURL: page,
-                    note: "Install Protium to play Windows Steam games on Apple silicon (macOS 27+)."
+            )
+            guard case let .found(release) = fetch else {
+                return RuntimeUpdateInfo(
+                    id: RunnerID.windowsProton.rawValue,
+                    displayName: "Windows Runtime",
+                    installedVersion: installed,
+                    state: .checkFailed("Couldn't check for updates right now."),
+                    checkedAt: now
                 )
+            }
+            let latest = Self.normalizedVersionString(release.tagName)
+            let asset = release.assets.first {
+                let lower = $0.name.lowercased()
+                return lower.hasSuffix(".dmg") && lower.contains("protium")
+            } ?? release.assets.first { $0.name.lowercased().hasSuffix(".dmg") }
+
+            let state: RuntimeUpdateState
+            if let asset {
+                // Protium DMG is verified via GitHub SHA-256 digest (when present) AND Developer ID Team
+                // + full Protium.app bundle + Apple FEX entitlements on `bin/wine`, `bin/wineserver`, and `lsteamclient.so`.
+                state = Self.computeManagedState(
+                    isReady: isReady,
+                    installed: installed,
+                    latest: latest,
+                    downloadURL: asset.downloadURL,
+                    releasePageURL: release.htmlURL,
+                    expectedSHA256: asset.sha256Digest
+                )
+            } else if isReady, let installed, !Self.isNewerVersion(latest, than: installed) {
+                state = .upToDate(latestVersion: latest)
+            } else {
+                state = .checkFailed("No macOS disk image was found on the latest Protium release.")
             }
             return RuntimeUpdateInfo(id: RunnerID.windowsProton.rawValue, displayName: "Windows Runtime", installedVersion: installed, state: state, checkedAt: now)
         } catch {
@@ -546,7 +622,7 @@ public actor RuntimeUpdateService {
                 id: RunnerID.windowsProton.rawValue,
                 displayName: "Windows Runtime",
                 installedVersion: installed,
-                state: .manualRecommendation(latestVersion: nil, releasePageURL: Self.protiumReleasesURL, note: "Install Protium to play Windows Steam games on Apple silicon."),
+                state: .checkFailed("Couldn't check for updates right now."),
                 checkedAt: now
             )
         }
@@ -556,45 +632,65 @@ public actor RuntimeUpdateService {
         let installed = status.flatMap(Self.installedVersionString(from:))
         let now = Date()
         let isMacGlantine = status?.resolvedPath?.lowercased().contains("glantine") ?? false
+        let isReady = status?.isReady ?? false
         let macGlantineInstalledVersion = isMacGlantine ? installed : nil
         do {
-            let fetch = try await fetchLatestGitHubRelease(owner: "ScriptType", repo: "MacGlantine", allowPrereleaseFallback: true)
-            let release: GitHubRelease? = if case let .found(r) = fetch { r } else { nil }
-            let latest = release.map { Self.normalizedVersionString($0.tagName) }
-            let page = release?.htmlURL ?? Self.macGlantineReleasesURL
-            let state: RuntimeUpdateState
-            if isMacGlantine, let installed, let latest, !Self.isNewerVersion(latest, than: installed) {
-                state = .upToDate(latestVersion: latest)
-            } else if isMacGlantine, let latest {
-                state = .manualRecommendation(
-                    latestVersion: latest,
-                    releasePageURL: page,
-                    note: "MacGlantine \(latest) is available on GitHub Releases."
-                )
-            } else if status?.isReady == true {
-                state = .manualRecommendation(
-                    latestVersion: nil,
-                    releasePageURL: page,
-                    note: "Switch emulator detected. MacGlantine is also available on GitHub Releases."
-                )
-            } else {
-                state = .manualRecommendation(
-                    latestVersion: latest,
-                    releasePageURL: page,
-                    note: "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Install it in /Applications."
+            let fetch = try await fetchLatestGitHubRelease(
+                owner: "ScriptType",
+                repo: "MacGlantine",
+                allowPrereleaseFallback: true,
+                includePrereleases: true,
+                assetFilter: { release in
+                    release.assets.contains { asset in
+                        let lower = asset.name.lowercased()
+                        let isMacZip = (lower.contains("macos") || lower.contains("osx")) && lower.hasSuffix(".zip")
+                        return isMacZip && (asset.sha256Digest?.isEmpty == false)
+                    }
+                }
+            )
+            guard case let .found(release) = fetch else {
+                return RuntimeUpdateInfo(
+                    id: RunnerID.switchMetal.rawValue,
+                    displayName: "Switch Emulator (MacGlantine)",
+                    installedVersion: macGlantineInstalledVersion,
+                    state: .checkFailed("Couldn't check for updates right now."),
+                    checkedAt: now
                 )
             }
-            return RuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue, displayName: "Switch Emulator", installedVersion: macGlantineInstalledVersion, state: state, checkedAt: now)
+            let latest = Self.normalizedVersionString(release.tagName)
+            let asset = release.assets.first {
+                let lower = $0.name.lowercased()
+                return lower.contains("macos") && lower.contains("arm64") && lower.hasSuffix(".zip") && ($0.sha256Digest?.isEmpty == false)
+            } ?? release.assets.first {
+                let lower = $0.name.lowercased()
+                return (lower.contains("macos") || lower.contains("osx")) && lower.hasSuffix(".zip") && ($0.sha256Digest?.isEmpty == false)
+            }
+
+            let state: RuntimeUpdateState
+            if isReady && !isMacGlantine {
+                // User installed Ryujinx/Eden/Sudachi in /Applications: treat as ready without nagging.
+                state = .installedUnknownVersion(latestVersion: latest, releasePageURL: release.htmlURL)
+            } else if let asset, let sha = asset.sha256Digest, !sha.isEmpty {
+                state = Self.computeManagedState(
+                    isReady: isMacGlantine && isReady,
+                    installed: macGlantineInstalledVersion,
+                    latest: latest,
+                    downloadURL: asset.downloadURL,
+                    releasePageURL: release.htmlURL,
+                    expectedSHA256: sha
+                )
+            } else if isMacGlantine, let installed, !Self.isNewerVersion(latest, than: installed) {
+                state = .upToDate(latestVersion: latest)
+            } else {
+                state = .checkFailed("No verifiable MacGlantine release was found right now.")
+            }
+            return RuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue, displayName: "Switch Emulator (MacGlantine)", installedVersion: macGlantineInstalledVersion, state: state, checkedAt: now)
         } catch {
             return RuntimeUpdateInfo(
                 id: RunnerID.switchMetal.rawValue,
-                displayName: "Switch Emulator",
+                displayName: "Switch Emulator (MacGlantine)",
                 installedVersion: macGlantineInstalledVersion,
-                state: .manualRecommendation(
-                    latestVersion: nil,
-                    releasePageURL: Self.macGlantineReleasesURL,
-                    note: "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Install it in /Applications."
-                ),
+                state: .checkFailed("Couldn't check for updates right now."),
                 checkedAt: now
             )
         }
@@ -602,7 +698,7 @@ public actor RuntimeUpdateService {
 
     // MARK: - Background Managed Runtime & Core Installation
 
-    /// Installs or updates a managed runtime (`depotdownloader-arm64`, `ppsspp`, `retroarch`, `dolphin`)
+    /// Installs or updates a managed runtime (`depotdownloader-arm64`, `proton-arm64`, `ppsspp`, `retroarch`, `dolphin`, `switch-metal`)
     /// from its strict-HTTPS allowlisted upstream release into `~/Library/Application Support/Lar Games/Runtimes/<id>/<version>/`.
     /// Every install requires an independently trusted SHA-256 digest and/or verified Developer ID Team signature.
     public func installManagedRuntime(
@@ -610,6 +706,7 @@ public actor RuntimeUpdateService {
         version: String,
         downloadURL: URL,
         expectedSHA256: String? = nil,
+        operation: RuntimeInstallOperation = .install,
         progress: @escaping @Sendable (RuntimeInstallProgress) -> Void
     ) async throws -> URL {
         let currentPaths = await runtimeManager.paths
@@ -637,8 +734,9 @@ public actor RuntimeUpdateService {
             runtimeID: id,
             displayName: displayName,
             message: "Connecting to download \(displayName) \(safeVersion)…",
-            fractionCompleted: 0.05,
-            stage: "Downloading"
+            fractionCompleted: nil,
+            stage: "Downloading",
+            operation: operation
         ))
 
         let tempRoot = FileManager.default.temporaryDirectory
@@ -652,48 +750,50 @@ public actor RuntimeUpdateService {
             from: downloadURL,
             to: downloadedURL,
             maxBytes: Self.maxRuntimeDownloadBytes,
-            onProgress: { frac, downloadedBytes, expectedBytes in
-                let pct = 0.08 + frac * 0.64
-                let sizeLabel: String
-                if expectedBytes > 0 {
-                    sizeLabel = " (\(ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: expectedBytes, countStyle: .file)))"
-                } else {
-                    sizeLabel = " (\(ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)))"
-                }
+            onProgress: { frac, downloadedBytes, expectedBytes, bytesPerSecond in
                 progress(RuntimeInstallProgress(
                     runtimeID: id,
                     displayName: displayName,
-                    message: "Downloading \(displayName) \(safeVersion)\(sizeLabel)…",
-                    fractionCompleted: pct,
+                    message: "Downloading \(displayName) \(safeVersion)…",
+                    fractionCompleted: frac,
                     downloadedBytes: downloadedBytes,
                     expectedBytes: expectedBytes > 0 ? expectedBytes : nil,
-                    stage: "Downloading"
+                    bytesPerSecond: bytesPerSecond,
+                    stage: "Downloading",
+                    operation: operation
                 ))
             }
         )
 
+        try Task.checkCancellation()
+
         let ext = downloadedURL.pathExtension.lowercased()
         if ext == "dmg" {
-            progress(RuntimeInstallProgress(
-                runtimeID: id,
-                displayName: displayName,
-                message: "Verifying signature & installing \(displayName) \(safeVersion)…",
-                fractionCompleted: 0.78,
-                stage: "Installing"
-            ))
-            let installed = try await installAppFromDMG(
+            let installed = try await runtimeManager.installVerifiedDMG(
                 dmgURL: downloadedURL,
+                expectedSHA256: verification.expectedSHA256,
                 runtimeID: id,
                 version: safeVersion,
                 requiredCodeSignBinaries: verification.requiredBinaries,
-                expectedTeamID: verification.expectedTeamID
+                expectedTeamID: verification.expectedTeamID,
+                onStage: { stage, detail, frac in
+                    progress(RuntimeInstallProgress(
+                        runtimeID: id,
+                        displayName: displayName,
+                        message: detail,
+                        fractionCompleted: frac,
+                        stage: stage,
+                        operation: operation
+                    ))
+                }
             )
             progress(RuntimeInstallProgress(
                 runtimeID: id,
                 displayName: displayName,
-                message: "Installed \(displayName) \(safeVersion).",
+                message: "\(operation.completedVerb) \(displayName) \(safeVersion).",
                 fractionCompleted: 1.0,
-                stage: "Done"
+                stage: "Done",
+                operation: operation
             ))
             return installed
         }
@@ -702,9 +802,12 @@ public actor RuntimeUpdateService {
             runtimeID: id,
             displayName: displayName,
             message: "Verifying & extracting \(displayName) \(safeVersion)…",
-            fractionCompleted: 0.78,
-            stage: "Installing"
+            fractionCompleted: nil,
+            stage: "Verifying",
+            operation: operation
         ))
+        try Task.checkCancellation()
+
         let dest = try await runtimeManager.installVerifiedArchive(
             archiveURL: downloadedURL,
             expectedSHA256: verification.expectedSHA256,
@@ -721,7 +824,14 @@ public actor RuntimeUpdateService {
             }
         }
 
-        progress(RuntimeInstallProgress(runtimeID: id, displayName: displayName, message: "Installed \(displayName) \(safeVersion).", fractionCompleted: 1.0, stage: "Done"))
+        progress(RuntimeInstallProgress(
+            runtimeID: id,
+            displayName: displayName,
+            message: "\(operation.completedVerb) \(displayName) \(safeVersion).",
+            fractionCompleted: 1.0,
+            stage: "Done",
+            operation: operation
+        ))
         return dest
     }
 
@@ -734,9 +844,11 @@ public actor RuntimeUpdateService {
     private nonisolated static func displayName(for runtimeID: String) -> String {
         switch runtimeID {
         case "depotdownloader-arm64": return "Windows Steam Downloader"
+        case "proton-arm64": return "Windows Runtime (Protium)"
         case "retroarch": return "RetroArch"
         case "ppsspp": return "PPSSPP"
         case "dolphin": return "Dolphin"
+        case "switch-metal": return "MacGlantine"
         default: return runtimeID.capitalized
         }
     }
@@ -749,6 +861,29 @@ public actor RuntimeUpdateService {
         let cleanSHA = providedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveProvidedSHA = (cleanSHA?.isEmpty == false) ? cleanSHA : nil
         switch runtimeID {
+        case "proton-arm64":
+            return VerificationPolicy(
+                expectedSHA256: effectiveProvidedSHA,
+                requiredBinaries: [
+                    RequiredCodeSignBinary(
+                        path: "Protium.app",
+                        requiredEntitlements: []
+                    ),
+                    RequiredCodeSignBinary(
+                        path: "Protium.app/Contents/SharedSupport/runtime/bin/wine",
+                        requiredEntitlements: RuntimeManager.protiumRequiredEntitlements
+                    ),
+                    RequiredCodeSignBinary(
+                        path: "Protium.app/Contents/SharedSupport/runtime/bin/wineserver",
+                        requiredEntitlements: []
+                    ),
+                    RequiredCodeSignBinary(
+                        path: "Protium.app/Contents/SharedSupport/runtime/lib/wine/aarch64-unix/lsteamclient.so",
+                        requiredEntitlements: []
+                    ),
+                ],
+                expectedTeamID: RuntimeManager.protiumExpectedTeamID
+            )
         case "retroarch":
             return VerificationPolicy(
                 expectedSHA256: effectiveProvidedSHA,
@@ -762,7 +897,14 @@ public actor RuntimeUpdateService {
                 expectedTeamID: dolphinExpectedTeamID
             )
         case "ppsspp":
-            // Official GitHub PPSSPP macOS zips are ad-hoc signed; authenticity is anchored by GitHub's official SHA-256 digest.
+            // Authenticity is anchored by GitHub's official SHA-256 digest.
+            return VerificationPolicy(
+                expectedSHA256: effectiveProvidedSHA,
+                requiredBinaries: [],
+                expectedTeamID: nil
+            )
+        case "switch-metal":
+            // Official GitHub MacGlantine arm64 zips are ad-hoc signed; authenticity is anchored by GitHub's official SHA-256 digest.
             return VerificationPolicy(
                 expectedSHA256: effectiveProvidedSHA,
                 requiredBinaries: [],
@@ -794,7 +936,7 @@ public actor RuntimeUpdateService {
         if let explicitCoresDirectory {
             targetCoresDir = explicitCoresDirectory
         } else {
-            targetCoresDir = await runtimeManager.effectiveRetroArchCoresDirectory()
+            targetCoresDir = try await runtimeManager.anchoredRetroArchCoresDirectory()
         }
         let destURL = targetCoresDir.appendingPathComponent(coreName)
         if fm.fileExists(atPath: destURL.path) {
@@ -809,8 +951,9 @@ public actor RuntimeUpdateService {
             runtimeID: "retroarch-core:\(coreName)",
             displayName: "\(system.displayName) Core",
             message: "Downloading \(system.displayName) core…",
-            fractionCompleted: 0.12,
-            stage: "Downloading"
+            fractionCompleted: nil,
+            stage: "Downloading",
+            operation: .coreInstall
         ))
 
         let tempRoot = fm.temporaryDirectory.appendingPathComponent("lar-core-\(UUID().uuidString.lowercased())", isDirectory: true)
@@ -822,23 +965,46 @@ public actor RuntimeUpdateService {
             from: url,
             to: zipURL,
             maxBytes: Self.maxCoreDownloadBytes,
-            onProgress: { frac, downloadedBytes, expectedBytes in
+            onProgress: { frac, downloadedBytes, expectedBytes, bytesPerSecond in
                 progress(RuntimeInstallProgress(
                     runtimeID: "retroarch-core:\(coreName)",
                     displayName: "\(system.displayName) Core",
                     message: "Downloading \(system.displayName) core…",
-                    fractionCompleted: 0.10 + frac * 0.65,
+                    fractionCompleted: frac,
                     downloadedBytes: downloadedBytes,
                     expectedBytes: expectedBytes > 0 ? expectedBytes : nil,
-                    stage: "Downloading"
+                    bytesPerSecond: bytesPerSecond,
+                    stage: "Downloading",
+                    operation: .coreInstall
                 ))
             }
         )
 
+        progress(RuntimeInstallProgress(
+            runtimeID: "retroarch-core:\(coreName)",
+            displayName: "\(system.displayName) Core",
+            message: "Extracting \(system.displayName) core…",
+            fractionCompleted: nil,
+            stage: "Installing",
+            operation: .coreInstall
+        ))
+        try Task.checkCancellation()
+
+        // Revalidate anchored cores destination immediately before committing extracted core!
+        let finalCoresDir: URL
+        if let explicitCoresDirectory {
+            finalCoresDir = explicitCoresDirectory
+        } else {
+            finalCoresDir = try await runtimeManager.anchoredRetroArchCoresDirectory()
+        }
+        guard finalCoresDir.standardizedFileURL == targetCoresDir.standardizedFileURL else {
+            throw RuntimeManagerError.downloadFailed("Runtime location changed while installing emulator core. Try again.")
+        }
+
         return try Self.installCoreFromArchive(
             zipURL: zipURL,
             coreName: coreName,
-            destinationDirectory: targetCoresDir,
+            destinationDirectory: finalCoresDir,
             displayName: "\(system.displayName) Core",
             progress: progress
         )
@@ -876,6 +1042,7 @@ public actor RuntimeUpdateService {
             throw RuntimeManagerError.unsafeArchiveEntry(coreName)
         }
 
+        try Task.checkCancellation()
         try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
         // Never overwrite a core that a user or concurrent task installed while we were downloading.
         if !fm.fileExists(atPath: destURL.path) {
@@ -888,7 +1055,8 @@ public actor RuntimeUpdateService {
             displayName: displayName,
             message: "Installed \(displayName).",
             fractionCompleted: 1.0,
-            stage: "Done"
+            stage: "Done",
+            operation: .coreInstall
         ))
         return destURL
     }
@@ -913,18 +1081,67 @@ public actor RuntimeUpdateService {
         case httpError(Int)
     }
 
-    private func fetchLatestGitHubRelease(
-        owner: String,
-        repo: String,
-        allowPrereleaseFallback: Bool = false
-    ) async throws -> GitHubReleaseFetchResult {
-        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest") else {
-            return .noPublishedRelease
-        }
+    /// Sends a conditional GitHub API metadata request with `If-None-Match` ETag caching so repeated
+    /// update checks return cached JSON on `304 Not Modified` without burning GitHub's unauthenticated rate limit.
+    private func sendGitHubMetadataRequest(url: URL, maxBytes: Int) async throws -> ArtworkHTTPResponse {
+        let key = url.absoluteString
         var req = URLRequest(url: url)
         req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let resp = try await httpClient.send(req, maxBytes: 1 * 1024 * 1024)
+        if let cached = metadataETagCache[key] {
+            req.setValue(cached.etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let resp = try await httpClient.send(req, maxBytes: maxBytes)
+        if resp.statusCode == 304, let cached = metadataETagCache[key] {
+            return ArtworkHTTPResponse(statusCode: 200, headers: resp.headers, data: cached.data)
+        }
+        if (200..<300).contains(resp.statusCode),
+           let etag = resp.headers["etag"], !etag.isEmpty {
+            metadataETagCache[key] = (etag: etag, data: resp.data)
+        }
+        return resp
+    }
+
+    private func fetchLatestGitHubRelease(
+        owner: String,
+        repo: String,
+        allowPrereleaseFallback: Bool = false,
+        scanRecentReleases: Bool = false,
+        includePrereleases: Bool = false,
+        assetFilter: ((GitHubRelease) -> Bool)? = nil
+    ) async throws -> GitHubReleaseFetchResult {
+        if includePrereleases || scanRecentReleases,
+           let listURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=10") {
+            let listResp = try await sendGitHubMetadataRequest(url: listURL, maxBytes: 1 * 1024 * 1024)
+            if (200..<300).contains(listResp.statusCode),
+               let arr = try? JSONSerialization.jsonObject(with: listResp.data) as? [[String: Any]] {
+                let candidates = arr.filter { entry in
+                    guard (entry["draft"] as? Bool) != true else { return false }
+                    if !includePrereleases && (entry["prerelease"] as? Bool) == true {
+                        return false
+                    }
+                    return true
+                }.compactMap(parseGitHubRelease)
+                let matching = assetFilter.map { filter in candidates.filter(filter) } ?? candidates
+                let pool = matching.isEmpty ? candidates : matching
+                if let newest = pool.max(by: {
+                    Self.compareVersions(
+                        Self.normalizedVersionString($0.tagName),
+                        Self.normalizedVersionString($1.tagName)
+                    ) == .orderedAscending
+                }) {
+                    return .found(newest)
+                }
+                return .noPublishedRelease
+            }
+            if listResp.statusCode != 404 {
+                return .httpError(listResp.statusCode)
+            }
+        }
+        guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest") else {
+            return .noPublishedRelease
+        }
+        let resp = try await sendGitHubMetadataRequest(url: url, maxBytes: 1 * 1024 * 1024)
         if (200..<300).contains(resp.statusCode),
            let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
            let parsed = parseGitHubRelease(obj) {
@@ -935,10 +1152,7 @@ public actor RuntimeUpdateService {
         }
         if allowPrereleaseFallback,
            let listURL = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases?per_page=3") {
-            var listReq = URLRequest(url: listURL)
-            listReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-            listReq.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-            let listResp = try await httpClient.send(listReq, maxBytes: 1 * 1024 * 1024)
+            let listResp = try await sendGitHubMetadataRequest(url: listURL, maxBytes: 1 * 1024 * 1024)
             if (200..<300).contains(listResp.statusCode),
                let arr = try? JSONSerialization.jsonObject(with: listResp.data) as? [[String: Any]] {
                 if let first = arr.first, let parsed = parseGitHubRelease(first) {
@@ -982,155 +1196,47 @@ public actor RuntimeUpdateService {
         guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/tags?per_page=25") else {
             return []
         }
-        var req = URLRequest(url: url)
-        req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        let resp = try await httpClient.send(req, maxBytes: 512 * 1024)
+        let resp = try await sendGitHubMetadataRequest(url: url, maxBytes: 512 * 1024)
         guard (200..<300).contains(resp.statusCode),
               let arr = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]]
         else { return [] }
         return arr.compactMap { $0["name"] as? String }
     }
 
-    /// Streams the download to disk while enforcing `maxBytes` DURING transfer (never allowing an oversized
-    /// response to fill temporary disk before checking) and emitting real byte-level download progress.
+    /// High-speed streaming download using `URLSessionDownloadTask` (zero byte-by-byte CPU overhead)
+    /// while strictly enforcing HTTPS + `allowedDownloadHosts` on redirects, enforcing `maxBytes` during
+    /// transfer, emitting real-time byte & transfer-rate progress (`nil` fraction when server omits Content-Length),
+    /// and supporting immediate `Task` cancellation with zero pre-resume race windows.
     private func downloadFileSafely(
         from url: URL,
         to destination: URL,
         maxBytes: Int64,
-        onProgress: (@Sendable (_ fraction: Double, _ downloadedBytes: Int64, _ expectedBytes: Int64) -> Void)? = nil
+        onProgress: (@Sendable (_ fraction: Double?, _ downloadedBytes: Int64, _ expectedBytes: Int64, _ bytesPerSecond: Int64?) -> Void)? = nil
     ) async throws {
         var req = URLRequest(url: url)
         req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
 
-        let delegate = HTTPSHostGuardDelegate(allowedHosts: Self.allowedDownloadHosts)
+        try Task.checkCancellation()
+
+        let delegate = StreamingDownloadDelegate(
+            allowedHosts: Self.allowedDownloadHosts,
+            destination: destination,
+            maxBytes: maxBytes,
+            onProgress: onProgress
+        )
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let (bytesStream, response) = try await session.bytes(for: req)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RuntimeManagerError.downloadFailed("Couldn't download the file. Try again later.")
-        }
-        let expectedBytes = response.expectedContentLength
-        if expectedBytes > maxBytes {
-            throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
-        }
+        let task = session.downloadTask(with: req)
 
-        let fm = FileManager.default
-        let partURL = destination.appendingPathExtension("part")
-        try? fm.removeItem(at: partURL)
-        fm.createFile(atPath: partURL.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: partURL)
-        defer {
-            try? handle.close()
-            if fm.fileExists(atPath: partURL.path) {
-                try? fm.removeItem(at: partURL)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                delegate.setContinuation(cont)
+                task.resume()
             }
+        } onCancel: {
+            task.cancel()
         }
-
-        var buffer = Data()
-        buffer.reserveCapacity(64 * 1024)
-        var totalWritten: Int64 = 0
-        var lastReportedBytes: Int64 = 0
-
-        for try await byte in bytesStream {
-            buffer.append(byte)
-            if buffer.count >= 64 * 1024 {
-                totalWritten += Int64(buffer.count)
-                if totalWritten > maxBytes {
-                    throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
-                }
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: true)
-                if totalWritten - lastReportedBytes >= 256 * 1024 {
-                    lastReportedBytes = totalWritten
-                    let frac = expectedBytes > 0 ? min(1.0, Double(totalWritten) / Double(expectedBytes)) : 0.35
-                    onProgress?(frac, totalWritten, expectedBytes)
-                }
-            }
-        }
-        if !buffer.isEmpty {
-            totalWritten += Int64(buffer.count)
-            if totalWritten > maxBytes {
-                throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
-            }
-            try handle.write(contentsOf: buffer)
-        }
-        try handle.close()
-
-        guard totalWritten > 0 else {
-            throw RuntimeManagerError.downloadFailed("The downloaded file was empty. Try again later.")
-        }
-        onProgress?(1.0, totalWritten, expectedBytes)
-
-        if fm.fileExists(atPath: destination.path) {
-            try fm.removeItem(at: destination)
-        }
-        try fm.moveItem(at: partURL, to: destination)
-    }
-
-    private func installAppFromDMG(
-        dmgURL: URL,
-        runtimeID: String,
-        version: String,
-        requiredCodeSignBinaries: [RequiredCodeSignBinary],
-        expectedTeamID: String?
-    ) async throws -> URL {
-        let fm = FileManager.default
-        let mountDir = fm.temporaryDirectory.appendingPathComponent("lar-dmg-\(UUID().uuidString.lowercased())", isDirectory: true)
-        try fm.createDirectory(at: mountDir, withIntermediateDirectories: true)
-        defer {
-            let detach = Process()
-            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-            detach.arguments = ["detach", "-quiet", "-force", mountDir.path]
-            _ = ProcessPipeReader.runAndDrain(detach)
-            try? fm.removeItem(at: mountDir)
-        }
-
-        let attach = Process()
-        attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        // `-nobrowse -noverify -noautoopen` keeps DMG staging 100% silent with zero Finder or DiskImageMounter popups
-        // while preserving stderr diagnostics if mounting fails (we independently verify Developer ID Team signature after).
-        attach.arguments = ["attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mountDir.path, dmgURL.path]
-        let attachRes = ProcessPipeReader.runAndDrain(attach)
-        guard attachRes.exitCode == 0 else {
-            throw RuntimeManagerError.extractionFailed("Could not mount DMG: \(attachRes.stderr)")
-        }
-
-        guard let entries = try? fm.contentsOfDirectory(at: mountDir, includingPropertiesForKeys: nil),
-              let appBundle = entries.first(where: { $0.pathExtension.lowercased() == "app" })
-        else {
-            throw RuntimeManagerError.extractionFailed("No .app bundle found inside downloaded DMG.")
-        }
-
-        // Verify the `.app` bundle inside the mounted DMG is a real directory (never a symlink escape!).
-        let bundleAttrs = try fm.attributesOfItem(atPath: appBundle.path)
-        guard (bundleAttrs[.type] as? FileAttributeType) == .typeDirectory else {
-            throw RuntimeManagerError.unsafeArchiveEntry(appBundle.lastPathComponent)
-        }
-
-        // Package the .app into a clean zip and pass through `runtimeManager.installVerifiedArchive`
-        // with Developer ID Team signature verification, zip-slip protection, active-session pinning,
-        // and atomic `current`/`previous` rollback!
-        let tempZip = fm.temporaryDirectory.appendingPathComponent("lar-dmg-stage-\(UUID().uuidString.lowercased()).zip")
-        defer { try? fm.removeItem(at: tempZip) }
-
-        let ditto = Process()
-        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ditto.arguments = ["-c", "-k", "--keepParent", appBundle.path, tempZip.path]
-        let dittoRes = ProcessPipeReader.runAndDrain(ditto)
-        guard dittoRes.exitCode == 0 else {
-            throw RuntimeManagerError.extractionFailed("Could not stage app from DMG: \(dittoRes.stderr)")
-        }
-
-        return try await runtimeManager.installVerifiedArchive(
-            archiveURL: tempZip,
-            expectedSHA256: nil,
-            runtimeID: runtimeID,
-            version: version,
-            requiredCodeSignBinaries: requiredCodeSignBinaries,
-            expectedTeamID: expectedTeamID
-        )
     }
 
     private static func installedVersionString(from status: RuntimeStatus) -> String? {
@@ -1176,9 +1282,57 @@ public actor RuntimeUpdateService {
     }
 }
 
-/// Strict URLSession redirect guard blocking HTTP downgrades and any host outside `allowedHosts`.
-private final class HTTPSHostGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+/// Strict HTTPS + host-allowlisted HTTP client for upstream release metadata queries
+/// (prevents redirects from GitHub API endpoints to untrusted HTTPS origins).
+private struct AllowedHostsHTTPClient: ArtworkHTTPClient, Sendable {
     let allowedHosts: Set<String>
+
+    func send(_ request: URLRequest, maxBytes: Int) async throws -> ArtworkHTTPResponse {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedHosts.contains(host)
+        else {
+            throw RuntimeManagerError.invalidDownloadURL(request.url?.absoluteString ?? "")
+        }
+
+        let guardDelegate = MetadataRedirectGuardDelegate(allowedHosts: allowedHosts)
+        let session = URLSession(configuration: .ephemeral, delegate: guardDelegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if let rejectedURL = guardDelegate.rejectedURL {
+                throw RuntimeManagerError.invalidDownloadURL(rejectedURL)
+            }
+            throw error
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw RuntimeManagerError.downloadFailed("Invalid server response.")
+        }
+        if let rejectedURL = guardDelegate.rejectedURL {
+            throw RuntimeManagerError.invalidDownloadURL(rejectedURL)
+        }
+        guard data.count <= maxBytes else {
+            throw RuntimeManagerError.downloadFailed("Metadata response exceeded size limit.")
+        }
+        var headers: [String: String] = [:]
+        for (k, v) in http.allHeaderFields {
+            headers[String(describing: k).lowercased()] = String(describing: v)
+        }
+        return ArtworkHTTPResponse(statusCode: http.statusCode, headers: headers, data: data)
+    }
+}
+
+private final class MetadataRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let allowedHosts: Set<String>
+    private let lock = NSLock()
+    private var _rejectedURL: String?
+
+    var rejectedURL: String? { lock.withLock { _rejectedURL } }
 
     init(allowedHosts: Set<String>) {
         self.allowedHosts = allowedHosts
@@ -1196,9 +1350,232 @@ private final class HTTPSHostGuardDelegate: NSObject, URLSessionTaskDelegate, @u
               let host = url.host?.lowercased(),
               allowedHosts.contains(host)
         else {
+            lock.withLock { _rejectedURL = request.url?.absoluteString ?? response.url?.absoluteString ?? "" }
+            task.cancel()
             completionHandler(nil)
             return
         }
         completionHandler(request)
+    }
+}
+
+/// Strict URLSession download delegate enforcing HTTPS + host allowlist on redirects,
+/// real-time `maxBytes` caps, throttled byte & speed progress, and race-free cancellation.
+internal final class StreamingDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let allowedHosts: Set<String>
+    private let destination: URL
+    private let maxBytes: Int64
+    private let onProgress: (@Sendable (_ fraction: Double?, _ downloadedBytes: Int64, _ expectedBytes: Int64, _ bytesPerSecond: Int64?) -> Void)?
+
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, any Error>?
+    private var completedResult: Result<Void, any Error>?
+    private var rejectedError: (any Error)?
+    private var movedFile = false
+    private let startTime = CFAbsoluteTimeGetCurrent()
+    private var lastReportTime: CFAbsoluteTime = 0
+    private var lastSampleTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var lastSampleBytes: Int64 = 0
+    private var smoothedSpeed: Double = 0
+
+    init(
+        allowedHosts: Set<String>,
+        destination: URL,
+        maxBytes: Int64,
+        onProgress: (@Sendable (_ fraction: Double?, _ downloadedBytes: Int64, _ expectedBytes: Int64, _ bytesPerSecond: Int64?) -> Void)?
+    ) {
+        self.allowedHosts = allowedHosts
+        self.destination = destination
+        self.maxBytes = maxBytes
+        self.onProgress = onProgress
+    }
+
+    func setContinuation(_ cont: CheckedContinuation<Void, any Error>) {
+        let earlyResult: Result<Void, any Error>? = lock.withLock {
+            if let existing = completedResult {
+                completedResult = nil
+                return existing
+            }
+            continuation = cont
+            return nil
+        }
+        if let earlyResult {
+            switch earlyResult {
+            case .success:
+                cont.resume()
+            case let .failure(error):
+                cont.resume(throwing: error)
+            }
+        }
+    }
+
+    private func finish(with result: Result<Void, any Error>) {
+        let cont: CheckedContinuation<Void, any Error>? = lock.withLock {
+            if let c = continuation {
+                continuation = nil
+                return c
+            }
+            if completedResult == nil {
+                completedResult = result
+            }
+            return nil
+        }
+        guard let cont else { return }
+        switch result {
+        case .success:
+            cont.resume()
+        case let .failure(error):
+            cont.resume(throwing: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              allowedHosts.contains(host)
+        else {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.invalidDownloadURL(request.url?.absoluteString ?? "")
+                }
+            }
+            task.cancel()
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if totalBytesWritten > maxBytes || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maxBytes) {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.downloadFailed(
+                        "The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB)."
+                    )
+                }
+            }
+            downloadTask.cancel()
+            return
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        let shouldReport: (emit: Bool, speed: Int64?) = lock.withLock {
+            let dt = now - lastSampleTime
+            if dt >= 0.25 {
+                let instSpeed = Double(totalBytesWritten - lastSampleBytes) / dt
+                smoothedSpeed = smoothedSpeed == 0 ? instSpeed : (smoothedSpeed * 0.65 + instSpeed * 0.35)
+                lastSampleTime = now
+                lastSampleBytes = totalBytesWritten
+            } else if smoothedSpeed == 0, now - startTime >= 0.1 {
+                smoothedSpeed = Double(totalBytesWritten) / (now - startTime)
+            }
+            let emit = (now - lastReportTime >= 0.10) || (totalBytesExpectedToWrite > 0 && totalBytesWritten >= totalBytesExpectedToWrite)
+            if emit {
+                lastReportTime = now
+            }
+            let bps: Int64? = smoothedSpeed > 1 ? Int64(smoothedSpeed) : nil
+            return (emit, bps)
+        }
+
+        if shouldReport.emit {
+            let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : -1
+            let frac: Double? = expected > 0 ? min(1.0, Double(totalBytesWritten) / Double(expected)) : nil
+            onProgress?(frac, totalBytesWritten, expected, shouldReport.speed)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let alreadyRejected = lock.withLock { rejectedError != nil }
+        if alreadyRejected { return }
+
+        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.downloadFailed("Couldn't download the file (HTTP \(http.statusCode)). Try again later.")
+                }
+            }
+            return
+        }
+
+        let fm = FileManager.default
+        let fileSize = ((try? fm.attributesOfItem(atPath: location.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 0 else {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.downloadFailed("The downloaded file was empty. Try again later.")
+                }
+            }
+            return
+        }
+        guard fileSize <= maxBytes else {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.downloadFailed(
+                        "The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB)."
+                    )
+                }
+            }
+            return
+        }
+
+        do {
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.moveItem(at: location, to: destination)
+            let finalSpeed: Int64? = lock.withLock {
+                movedFile = true
+                return smoothedSpeed > 1 ? Int64(smoothedSpeed) : nil
+            }
+            let expected = downloadTask.countOfBytesExpectedToReceive > 0
+                ? downloadTask.countOfBytesExpectedToReceive
+                : fileSize
+            onProgress?(1.0, fileSize, expected, finalSpeed)
+        } catch {
+            lock.withLock {
+                if rejectedError == nil {
+                    rejectedError = RuntimeManagerError.downloadFailed("Couldn't save the downloaded file: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let state = lock.withLock { (rejectedError, movedFile) }
+        if let rejected = state.0 {
+            finish(with: .failure(rejected))
+            return
+        }
+        if let error {
+            if (error as NSError).domain == NSURLErrorDomain && (error as NSError).code == NSURLErrorCancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(RuntimeManagerError.downloadFailed("Couldn't download the file: \(error.localizedDescription)")))
+            }
+            return
+        }
+        if state.1 {
+            finish(with: .success(()))
+        } else {
+            finish(with: .failure(RuntimeManagerError.downloadFailed("The download didn't complete. Try again later.")))
+        }
     }
 }

@@ -1611,8 +1611,356 @@ struct ExecutionEngineTests {
         #expect(RuntimeUpdateService.isNewerVersion("2609a", than: "2609"))
         #expect(RuntimeUpdateService.isNewerVersion("0.7.5b4", than: "0.7.5b3"))
         #expect(RuntimeUpdateService.isNewerVersion("0.7.5", than: "0.7.5b4"))
+        #expect(RuntimeUpdateService.compareVersions("0.7.5-beta.4", "0.7.5b4") == .orderedSame)
         #expect(!RuntimeUpdateService.isNewerVersion("2612", than: "2612"))
         #expect(!RuntimeUpdateService.isNewerVersion("2609a", than: "2609b"))
+    }
+
+    @Test("RuntimeUpdateService resolves in-app managed Protium and MacGlantine installers and managed Protium bundle layout")
+    func testManagedProtiumAndMacGlantineUpdatesAndResolution() async throws {
+        let root = try makeTempDir("rt-protium-glantine")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = LarGamesPaths(applicationSupportRoot: root)
+        let shaHex = String(repeating: "a", count: 64)
+
+        let mockHTTP = MockSteamHTTPClient { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("0xLeathery/protium") {
+                let json = """
+                [
+                  {
+                    "tag_name": "v0.7.5-beta.4",
+                    "prerelease": true,
+                    "draft": false,
+                    "html_url": "https://github.com/0xLeathery/protium/releases/tag/v0.7.5-beta.4",
+                    "assets": [
+                      {
+                        "name": "Protium-0.7.5-beta.4.dmg",
+                        "browser_download_url": "https://github.com/0xLeathery/protium/releases/download/v0.7.5-beta.4/Protium-0.7.5-beta.4.dmg",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  },
+                  {
+                    "tag_name": "v0.7.3",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/0xLeathery/protium/releases/tag/v0.7.3",
+                    "assets": [
+                      {
+                        "name": "Protium-0.7.3.dmg",
+                        "browser_download_url": "https://github.com/0xLeathery/protium/releases/download/v0.7.3/Protium-0.7.3.dmg",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            if url.contains("ScriptType/MacGlantine") {
+                let json = """
+                [
+                  {
+                    "tag_name": "v0.3.4",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/ScriptType/MacGlantine/releases/tag/v0.3.4",
+                    "assets": [
+                      {
+                        "name": "MacGlantine-v0.3.4-macos-arm64.zip",
+                        "browser_download_url": "https://github.com/ScriptType/MacGlantine/releases/download/v0.3.4/MacGlantine-v0.3.4-macos-arm64.zip"
+                      }
+                    ]
+                  },
+                  {
+                    "tag_name": "v0.3.3",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/ScriptType/MacGlantine/releases/tag/v0.3.3",
+                    "assets": [
+                      {
+                        "name": "MacGlantine-v0.3.3-macos-arm64.zip",
+                        "browser_download_url": "https://github.com/ScriptType/MacGlantine/releases/download/v0.3.3/MacGlantine-v0.3.3-macos-arm64.zip",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            if url.contains("hrydgard/ppsspp") {
+                let json = """
+                [
+                  {
+                    "tag_name": "v2.1.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/hrydgard/ppsspp/releases/tag/v2.1.0",
+                    "assets": [
+                      {
+                        "name": "PPSSPP-macOS-v2.1.0.zip",
+                        "browser_download_url": "https://github.com/hrydgard/ppsspp/releases/download/v2.1.0/PPSSPP-macOS-v2.1.0.zip"
+                      }
+                    ]
+                  },
+                  {
+                    "tag_name": "v2.0.2",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/hrydgard/ppsspp/releases/tag/v2.0.2",
+                    "assets": [
+                      {
+                        "name": "PPSSPP-macOS-v2.0.2.zip",
+                        "browser_download_url": "https://github.com/hrydgard/ppsspp/releases/download/v2.0.2/PPSSPP-macOS-v2.0.2.zip",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            if url.contains("SteamRE/DepotDownloader") {
+                let json = """
+                [
+                  {
+                    "tag_name": "DepotDownloader_3.5.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/SteamRE/DepotDownloader/releases/tag/DepotDownloader_3.5.0",
+                    "assets": [
+                      {
+                        "name": "DepotDownloader-macos-arm64.zip",
+                        "browser_download_url": "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.5.0/DepotDownloader-macos-arm64.zip"
+                      }
+                    ]
+                  },
+                  {
+                    "tag_name": "DepotDownloader_3.4.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/SteamRE/DepotDownloader/releases/tag/DepotDownloader_3.4.0",
+                    "assets": [
+                      {
+                        "name": "DepotDownloader-macos-arm64.zip",
+                        "browser_download_url": "https://github.com/SteamRE/DepotDownloader/releases/download/DepotDownloader_3.4.0/DepotDownloader-macos-arm64.zip",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            return ArtworkHTTPResponse(statusCode: 404, headers: [:], data: Data())
+        }
+
+        let rtMgr = RuntimeManager(
+            paths: paths,
+            hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 3, isAppleSilicon: true),
+            codeSignVerifier: AlwaysPassCodeSignVerifier(),
+            protiumRuntimeOverridePath: root.appendingPathComponent("NoExternalProtium").path,
+            applicationsDirectory: root.appendingPathComponent("EmptyApps", isDirectory: true)
+        )
+        let updater = RuntimeUpdateService(runtimeManager: rtMgr, httpClient: mockHTTP)
+
+        // Protium missing -> .installAvailable with DMG URL & SHA-256
+        let protiumMissing = await updater.checkProtiumUpdate(status: .missing(guidance: ""))
+        if case let .installAvailable(ver, url?, _, sha) = protiumMissing.state {
+            #expect(ver == "0.7.5-beta.4")
+            #expect(url.lastPathComponent == "Protium-0.7.5-beta.4.dmg")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected Protium .installAvailable, got \(protiumMissing.state)")
+        }
+
+        // Protium installed at 0.7.5b4 -> .upToDate against v0.7.5-beta.4
+        let protiumCurrent = await updater.checkProtiumUpdate(
+            status: .ready(version: "0.7.5b4", path: "/tmp/Protium.app/Contents/SharedSupport/runtime", source: .managed, isCodeSignVerified: true)
+        )
+        #expect(protiumCurrent.state == .upToDate(latestVersion: "0.7.5-beta.4"))
+
+        // MacGlantine missing -> .installAvailable with arm64 zip & SHA-256
+        let switchMissing = await updater.checkSwitchRecommendation(status: .missing(guidance: ""))
+        if case let .installAvailable(ver, url?, _, sha) = switchMissing.state {
+            #expect(ver == "0.3.3")
+            #expect(url.lastPathComponent == "MacGlantine-v0.3.3-macos-arm64.zip")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected MacGlantine .installAvailable, got \(switchMissing.state)")
+        }
+
+        // MacGlantine installed at 0.3.1 in /Applications -> .updateAvailable to 0.3.3 in-app
+        let switchOutdated = await updater.checkSwitchRecommendation(
+            status: .ready(version: "0.3.1", path: "/Applications/MacGlantine.app", source: .systemApplication)
+        )
+        if case let .updateAvailable(ver, url?, _, sha) = switchOutdated.state {
+            #expect(ver == "0.3.3")
+            #expect(url.lastPathComponent == "MacGlantine-v0.3.3-macos-arm64.zip")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected MacGlantine .updateAvailable, got \(switchOutdated.state)")
+        }
+
+        // PPSSPP & DepotDownloader fall back to the newest verifiable release when the latest omits a SHA-256 digest
+        let ppssppFallback = await updater.checkPPSSPPUpdate(status: .missing(guidance: ""))
+        if case let .installAvailable(ver, url?, _, sha) = ppssppFallback.state {
+            #expect(ver == "2.0.2")
+            #expect(url.lastPathComponent == "PPSSPP-macOS-v2.0.2.zip")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected PPSSPP fallback to verifiable 2.0.2, got \(ppssppFallback.state)")
+        }
+
+        let depotFallback = await updater.checkDepotDownloaderUpdate(status: .missing(guidance: ""))
+        if case let .installAvailable(ver, url?, _, sha) = depotFallback.state {
+            #expect(ver == "3.4.0")
+            #expect(url.lastPathComponent == "DepotDownloader-macos-arm64.zip")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected DepotDownloader fallback to verifiable 3.4.0, got \(depotFallback.state)")
+        }
+
+        // Managed Protium.app bundle layout under Runtimes/proton-arm64/current/Protium.app/Contents/SharedSupport/runtime
+        let managedRuntimeDir = paths.runtimesDirectory
+            .appendingPathComponent("proton-arm64/0.7.5-beta.4/Protium.app/Contents/SharedSupport/runtime", isDirectory: true)
+        try FileManager.default.createDirectory(at: managedRuntimeDir.appendingPathComponent("bin"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: managedRuntimeDir.appendingPathComponent("lib/wine/aarch64-unix"), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\n".utf8).write(to: managedRuntimeDir.appendingPathComponent("bin/wine"))
+        try Data("#!/bin/sh\n".utf8).write(to: managedRuntimeDir.appendingPathComponent("bin/wineserver"))
+        try Data("so".utf8).write(to: managedRuntimeDir.appendingPathComponent("lib/wine/aarch64-unix/lsteamclient.so"))
+        try FileManager.default.createSymbolicLink(
+            atPath: paths.runtimesDirectory.appendingPathComponent("proton-arm64/current").path,
+            withDestinationPath: "0.7.5-beta.4"
+        )
+
+        let resolvedProton = await rtMgr.resolveWindowsProtonRuntime()
+        if case let .ready(ver, path, source, verified) = resolvedProton {
+            #expect(ver == "0.7.5-beta.4")
+            #expect(source == .managed)
+            #expect(verified)
+            #expect(path.hasSuffix("Protium.app/Contents/SharedSupport/runtime"))
+        } else {
+            Issue.record("Expected managed Protium.app runtime to resolve, got \(resolvedProton)")
+        }
+    }
+
+    @Test("StreamingDownloadDelegate handles early completion before setContinuation and preserves blocked redirect errors")
+    func testStreamingDownloadDelegateEarlyCompletionAndRedirectError() async throws {
+        let root = try makeTempDir("rt-stream-delegate")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dest = root.appendingPathComponent("artifact.zip")
+        let delegate = StreamingDownloadDelegate(
+            allowedHosts: ["github.com"],
+            destination: dest,
+            maxBytes: 1024 * 1024,
+            onProgress: nil
+        )
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dummyTask = session.downloadTask(with: URL(string: "https://github.com/test/file.zip")!)
+
+        // Simulate a disallowed redirect arriving BEFORE continuation is attached.
+        let redirectResp = HTTPURLResponse(
+            url: URL(string: "https://github.com/test/file.zip")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: ["Location": "https://evil.example.com/payload.zip"]
+        )!
+        let allowedRedirectRequest: URLRequest? = await withCheckedContinuation { cont in
+            delegate.urlSession(
+                session,
+                task: dummyTask,
+                willPerformHTTPRedirection: redirectResp,
+                newRequest: URLRequest(url: URL(string: "https://evil.example.com/payload.zip")!)
+            ) { req in
+                cont.resume(returning: req)
+            }
+        }
+        #expect(allowedRedirectRequest == nil)
+
+        // Simulate URLSession delivering cancellation completion BEFORE setContinuation runs.
+        delegate.urlSession(session, task: dummyTask, didCompleteWithError: URLError(.cancelled))
+
+        // setContinuation must resume immediately (never hang) and surface .invalidDownloadURL (not HTTP 302 / cancelled).
+        do {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                delegate.setContinuation(cont)
+            }
+            Issue.record("Expected invalidDownloadURL error")
+        } catch let error as RuntimeManagerError {
+            if case let .invalidDownloadURL(badURL) = error {
+                #expect(badURL.contains("evil.example.com"))
+            } else {
+                Issue.record("Expected .invalidDownloadURL, got \(error)")
+            }
+        }
+    }
+
+    @Test("RuntimeManager enforces portable Cores symlink confinement, honors pre-promotion cancellation, and prunes versions older than previous")
+    func testPortableCoresConfinementCancellationAndPruning() async throws {
+        let root = try makeTempDir("rt-confinement-prune")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let portableRoot = root.appendingPathComponent("Portable", isDirectory: true)
+        let outsideDir = root.appendingPathComponent("Outside", isDirectory: true)
+        try fm.createDirectory(at: portableRoot, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+
+        // Symlink Portable/Cores -> Outside must be rejected by anchoredRetroArchCoresDirectory().
+        try fm.createSymbolicLink(
+            atPath: portableRoot.appendingPathComponent("Cores").path,
+            withDestinationPath: outsideDir.path
+        )
+        let portablePaths = LarGamesPaths(applicationSupportRoot: root.appendingPathComponent("AppSupport"))
+            .withCustomRuntimesRoot(portableRoot)
+        let portableMgr = RuntimeManager(paths: portablePaths, applicationsDirectory: root.appendingPathComponent("Apps"))
+        do {
+            _ = try await portableMgr.anchoredRetroArchCoresDirectory()
+            Issue.record("Expected symlinked portable Cores directory to be rejected")
+        } catch let error as RuntimeManagerError {
+            if case .unsafeArchiveEntry = error {
+                // expected
+            } else {
+                Issue.record("Expected .unsafeArchiveEntry, got \(error)")
+            }
+        }
+
+        // Pre-cancelled archive install must throw CancellationError without creating runtime directory.
+        let localPaths = LarGamesPaths(applicationSupportRoot: root.appendingPathComponent("LocalAppSupport"))
+        let localMgr = RuntimeManager(paths: localPaths, applicationsDirectory: root.appendingPathComponent("Apps"))
+        let fakeArchive = root.appendingPathComponent("fake.zip")
+        try Data("zip-bytes".utf8).write(to: fakeArchive)
+        let cancelledTask = Task {
+            try await localMgr.installVerifiedArchive(
+                archiveURL: fakeArchive,
+                expectedSHA256: String(repeating: "0", count: 64),
+                runtimeID: "ppsspp",
+                version: "2.0.2"
+            )
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        #expect(!fm.fileExists(atPath: localPaths.runtimesDirectory.appendingPathComponent("ppsspp/current").path))
+
+        // pruneVersionsOlderThanPrevious keeps current + previous and removes older versions.
+        let rtDir = localPaths.runtimesDirectory.appendingPathComponent("ppsspp", isDirectory: true)
+        for ver in ["1.0.0", "1.5.0", "2.0.0"] {
+            try fm.createDirectory(at: rtDir.appendingPathComponent(ver, isDirectory: true), withIntermediateDirectories: true)
+        }
+        try fm.createSymbolicLink(atPath: rtDir.appendingPathComponent("previous").path, withDestinationPath: "1.5.0")
+        try fm.createSymbolicLink(atPath: rtDir.appendingPathComponent("current").path, withDestinationPath: "2.0.0")
+        try await localMgr.pruneVersionsOlderThanPrevious(runtimeID: "ppsspp")
+        #expect(!fm.fileExists(atPath: rtDir.appendingPathComponent("1.0.0").path))
+        #expect(fm.fileExists(atPath: rtDir.appendingPathComponent("1.5.0").path))
+        #expect(fm.fileExists(atPath: rtDir.appendingPathComponent("2.0.0").path))
     }
 
     @Test("RuntimeUpdateService blocks untrusted hosts and core zip-slip archives before extraction")

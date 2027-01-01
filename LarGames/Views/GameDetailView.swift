@@ -49,6 +49,7 @@ struct GameDetailView: View {
 
     private var isPreparingLaunch: Bool {
         appState.launchingGameIDs.contains(libraryGame.id)
+            || appState.activeLaunchPreparation?.game.id == libraryGame.id
     }
 
     private var isInstalling: Bool {
@@ -527,6 +528,9 @@ struct GameDetailView: View {
             return LarTheme.brandFill
         }()
         let primaryTitle: String = {
+            if appState.activeLaunchPreparation?.game.id == libraryGame.id {
+                return "Preparing…"
+            }
             if isPreparingLaunch {
                 return "Starting…"
             }
@@ -865,8 +869,18 @@ struct GameDetailView: View {
         let rt = appState.runtimeDetails(for: libraryGame)
         let activeDisplay = appState.effectiveDisplayPolicy(for: libraryGame)
         let hasPerGameDisplayOverride = libraryGame.override?.displayPolicy != nil
-        let isInstallingRT = rt.autoInstallRuntimeID.flatMap { appState.activeRuntimeInstalls[$0] } != nil
-        let isInstallingCore = rt.coreFilename.flatMap { appState.activeRuntimeInstalls["retroarch-core:\($0)"] } != nil
+        let activeRuntimeProgress = rt.autoInstallRuntimeID.flatMap { appState.activeRuntimeInstalls[$0] }
+        let activeCoreKey = rt.coreFilename.map { "retroarch-core:\($0)" }
+        let activeCoreProgress = activeCoreKey.flatMap { appState.activeRuntimeInstalls[$0] }
+        let isInstallingRT = activeRuntimeProgress != nil
+        let isInstallingCore = activeCoreProgress != nil
+        let updateInfo = rt.autoInstallRuntimeID.flatMap { appState.runtimeUpdatesByID[$0] }
+        let availableUpdateVersion: String? = {
+            guard let info = updateInfo,
+                  case let .updateAvailable(ver, .some, _, _) = info.state
+            else { return nil }
+            return ver
+        }()
         let successTint: Color = colorScheme == .dark
             ? Color(red: 0.42, green: 0.88, blue: 0.56)
             : Color(red: 0.06, green: 0.44, blue: 0.18)
@@ -876,172 +890,187 @@ struct GameDetailView: View {
             Text("Runtime & Display")
                 .font(.title3.weight(.semibold))
 
-            HStack(alignment: .center, spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
-                        .frame(width: 42, height: 42)
-                    Image(systemName: rt.runnerID == .nativeMacOS ? "desktopcomputer" : (rt.runnerID == .windowsProton ? "bolt.shield.fill" : "cpu"))
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(accentColor)
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 16) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: rt.runnerID == .nativeMacOS ? "desktopcomputer" : (rt.runnerID == .windowsProton ? "bolt.shield.fill" : "cpu"))
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(accentColor)
+                    }
 
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        let runtimeHeading: String = {
-                            guard let ver = rt.version, !ver.isEmpty else { return rt.runtimeName }
-                            if rt.runnerID == .nativeMacOS && ver.hasPrefix("macOS") {
-                                return "Native \(ver)"
-                            }
-                            return "\(rt.runtimeName) \(ver)"
-                        }()
-                        Text(runtimeHeading)
-                            .font(.subheadline.weight(.semibold))
-
-                        if rt.status.isReady && rt.isCoreInstalled {
-                            Text("Ready")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(successTint)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.11)))
-                        } else if rt.status.isReady && !rt.isCoreInstalled {
-                            Text("Core Missing")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(warnTint)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
-                        } else {
-                            let badgeLabel: String = {
-                                switch rt.status {
-                                case .invalidSignature: return "Verification Failed"
-                                case .unsupportedHost: return "Unsupported on This Mac"
-                                default: return "Not Installed"
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            let runtimeHeading: String = {
+                                guard let ver = rt.version, !ver.isEmpty else { return rt.runtimeName }
+                                if rt.runnerID == .nativeMacOS && ver.hasPrefix("macOS") {
+                                    return "Native \(ver)"
                                 }
+                                return "\(rt.runtimeName) \(ver)"
                             }()
-                            Text(badgeLabel)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(warnTint)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
-                        }
+                            Text(runtimeHeading)
+                                .font(.subheadline.weight(.semibold))
 
-                        if rt.status.isReady {
-                            Text(rt.locationLabel)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.primary.opacity(0.06)))
-                        }
-                    }
-
-                    if let coreName = rt.coreDisplayName {
-                        Text("Core: \(coreName)\(rt.isCoreInstalled ? "" : " · Not Installed")")
-                            .font(.caption)
-                            .foregroundStyle(rt.isCoreInstalled ? .secondary : warnTint)
-                    }
-
-                    if let path = rt.locationPath {
-                        Text(path)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-
-                Spacer(minLength: 12)
-
-                HStack(spacing: 8) {
-                    if !rt.status.isReady, let installID = rt.autoInstallRuntimeID {
-                        Button {
-                            Task {
-                                launchNote = await appState.installOrUpdateRuntime(id: installID)
-                            }
-                        } label: {
-                            if isInstallingRT {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.mini)
-                                    Text("Installing…")
-                                }
+                            if rt.status.isReady && rt.isCoreInstalled {
+                                Text("Ready")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(successTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                            } else if rt.status.isReady && !rt.isCoreInstalled {
+                                Text("Core Missing")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(warnTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
                             } else {
+                                let badgeLabel: String = {
+                                    switch rt.status {
+                                    case .invalidSignature: return "Verification Failed"
+                                    case .unsupportedHost: return "Unsupported on This Mac"
+                                    default: return "Not Installed"
+                                    }
+                                }()
+                                Text(badgeLabel)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(warnTint)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                            }
+
+                            if rt.status.isReady {
+                                Text(rt.locationLabel)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.primary.opacity(0.06)))
+                            }
+                        }
+
+                        if let coreName = rt.coreDisplayName {
+                            Text("Core: \(coreName)\(rt.isCoreInstalled ? "" : " · Not Installed")")
+                                .font(.caption)
+                                .foregroundStyle(rt.isCoreInstalled ? .secondary : warnTint)
+                        }
+
+                        if let path = rt.locationPath {
+                            Text(path)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 12)
+
+                    HStack(spacing: 8) {
+                        if !rt.status.isReady, let installID = rt.autoInstallRuntimeID, !isInstallingRT {
+                            Button {
+                                Task {
+                                    launchNote = await appState.installOrUpdateRuntime(id: installID)
+                                }
+                            } label: {
                                 Label("Install Runtime", systemImage: "arrow.down.circle.fill")
                             }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-                        .disabled(isInstallingRT)
-                    } else if rt.status.isReady && !rt.isCoreInstalled {
-                        Button {
-                            Task {
-                                launchNote = await appState.ensureRetroArchCoreInstalled(for: libraryGame.game.platformSystem)
-                            }
-                        } label: {
-                            if isInstallingCore {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.mini)
-                                    Text("Installing Core…")
+                            .buttonStyle(.borderedProminent)
+                            .tint(LarTheme.brandFill)
+                            .controlSize(.small)
+                        } else if rt.status.isReady && !rt.isCoreInstalled && !isInstallingCore {
+                            Button {
+                                Task {
+                                    launchNote = await appState.ensureRetroArchCoreInstalled(for: libraryGame.game.platformSystem)
                                 }
-                            } else {
+                            } label: {
                                 Label("Install Core", systemImage: "arrow.down.circle.fill")
                             }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-                        .disabled(isInstallingCore)
-                    }
-
-                    Menu {
-                        Button {
-                            let updated = GameOverride(
-                                id: libraryGame.override?.id ?? UUID().uuidString.lowercased(),
-                                gameID: libraryGame.id,
-                                preferredBuild: libraryGame.override?.preferredBuild,
-                                runnerID: libraryGame.override?.runnerID,
-                                displayPolicy: nil,
-                                launchArgs: libraryGame.override?.launchArgs ?? [],
-                                envVars: libraryGame.override?.envVars ?? [:],
-                                customSavePaths: libraryGame.override?.customSavePaths ?? []
-                            )
-                            Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
-                        } label: {
-                            if !hasPerGameDisplayOverride {
-                                Label("Use Default (\(appState.globalDisplayPolicy.title))", systemImage: "checkmark")
-                            } else {
-                                Text("Use Default (\(appState.globalDisplayPolicy.title))")
+                            .buttonStyle(.borderedProminent)
+                            .tint(LarTheme.brandFill)
+                            .controlSize(.small)
+                        } else if let ver = availableUpdateVersion, let installID = rt.autoInstallRuntimeID, !isInstallingRT {
+                            Button("Update to \(ver)") {
+                                Task {
+                                    launchNote = await appState.installOrUpdateRuntime(id: installID)
+                                }
                             }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        Divider()
-                        ForEach(DisplayPolicy.allCases) { policy in
+
+                        Menu {
                             Button {
                                 let updated = GameOverride(
                                     id: libraryGame.override?.id ?? UUID().uuidString.lowercased(),
                                     gameID: libraryGame.id,
                                     preferredBuild: libraryGame.override?.preferredBuild,
                                     runnerID: libraryGame.override?.runnerID,
-                                    displayPolicy: policy,
+                                    displayPolicy: nil,
                                     launchArgs: libraryGame.override?.launchArgs ?? [],
                                     envVars: libraryGame.override?.envVars ?? [:],
                                     customSavePaths: libraryGame.override?.customSavePaths ?? []
                                 )
                                 Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
                             } label: {
-                                if hasPerGameDisplayOverride && activeDisplay == policy {
-                                    Label(policy.title, systemImage: "checkmark")
+                                if !hasPerGameDisplayOverride {
+                                    Label("Use Default (\(appState.globalDisplayPolicy.title))", systemImage: "checkmark")
                                 } else {
-                                    Text(policy.title)
+                                    Text("Use Default (\(appState.globalDisplayPolicy.title))")
                                 }
                             }
+                            Divider()
+                            ForEach(DisplayPolicy.allCases) { policy in
+                                Button {
+                                    let updated = GameOverride(
+                                        id: libraryGame.override?.id ?? UUID().uuidString.lowercased(),
+                                        gameID: libraryGame.id,
+                                        preferredBuild: libraryGame.override?.preferredBuild,
+                                        runnerID: libraryGame.override?.runnerID,
+                                        displayPolicy: policy,
+                                        launchArgs: libraryGame.override?.launchArgs ?? [],
+                                        envVars: libraryGame.override?.envVars ?? [:],
+                                        customSavePaths: libraryGame.override?.customSavePaths ?? []
+                                    )
+                                    Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
+                                } label: {
+                                    if hasPerGameDisplayOverride && activeDisplay == policy {
+                                        Label(policy.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(policy.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(activeDisplay.title, systemImage: "macwindow")
                         }
-                    } label: {
-                        Label(activeDisplay.title, systemImage: "macwindow")
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
+                }
+
+                let isShowingLaunchSheetForThisGame = appState.activeLaunchPreparation?.game.id == libraryGame.id
+                if !isShowingLaunchSheetForThisGame {
+                    if let activeRuntimeProgress, let rtID = rt.autoInstallRuntimeID {
+                        RuntimeProgressInlineView(
+                            progress: activeRuntimeProgress,
+                            compact: true,
+                            onCancel: {
+                                appState.cancelRuntimeInstall(id: rtID)
+                            }
+                        )
+                    } else if let activeCoreProgress, let key = activeCoreKey {
+                        RuntimeProgressInlineView(
+                            progress: activeCoreProgress,
+                            compact: true,
+                            onCancel: {
+                                appState.cancelRuntimeInstall(id: key)
+                            }
+                        )
+                    }
                 }
             }
             .padding(14)

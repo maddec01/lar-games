@@ -1489,7 +1489,7 @@ public struct DolphinRunner: GameRunner, Sendable {
     }
 }
 
-// MARK: - 6. Switch Runner (Detection-Only — Never Auto-Downloads)
+// MARK: - 6. Switch Runner (Managed MacGlantine or Detected Local Switch Emulator)
 
 public struct SwitchRunner: GameRunner, Sendable {
     public let id: RunnerID = .switchMetal
@@ -1518,7 +1518,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     }
 
     public func install(request: InstallRequest, progress: @escaping @Sendable (InstallProgress) -> Void) async throws -> InstallOutcome {
-        throw RunnerError.installationNotSupported("Switch emulators are installed separately. We recommend MacGlantine for Switch 1 & 2 on Apple silicon.")
+        throw RunnerError.installationNotSupported("Switch ROMs are added from local folders in Settings → Library.")
     }
 
     public func prepareLaunch(
@@ -1530,8 +1530,8 @@ public struct SwitchRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
-        guard case let .ready(_, appPath, _, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install a Switch emulator such as MacGlantine, Ryujinx, Eden, or Sudachi in /Applications to launch Switch games.")
+        guard case let .ready(_, appPath, source, _) = status else {
+            throw RunnerError.runtimeUnavailable("Install MacGlantine in Runtimes & Updates, or install Ryujinx, Eden, or Sudachi in /Applications to launch Switch games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1541,8 +1541,9 @@ public struct SwitchRunner: GameRunner, Sendable {
         let appURL = URL(fileURLWithPath: appPath)
         let isMacGlantine = appURL.deletingPathExtension().lastPathComponent.lowercased().contains("glantine")
         let binaryURL = Self.resolveAppExecutable(in: appURL, preferGlantineCLI: isMacGlantine)
-        guard let binaryURL else {
-            throw RunnerError.runtimeUnavailable("This Switch emulator appears to be incomplete. Reinstall it in /Applications.")
+        guard let binaryURL,
+              PathConfinement.isContained(binaryURL, inside: appURL) else {
+            throw RunnerError.runtimeUnavailable("This Switch emulator appears to be incomplete. Reinstall it in Runtimes & Updates.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
@@ -1585,6 +1586,7 @@ public struct SwitchRunner: GameRunner, Sendable {
             effectiveDisplayPolicy: resolvedDisplay.effective,
             displayPolicySupport: resolvedDisplay.support,
             displayPolicyNote: resolvedDisplay.note,
+            pinnedRuntimePath: source == .managed ? appPath : nil,
             protectedSaveRoots: saveSpecs.map(\.path),
             trackedExecutablePath: romURL.path
         )

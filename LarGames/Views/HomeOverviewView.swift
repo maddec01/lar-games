@@ -163,28 +163,39 @@ struct HomeOverviewView: View {
     }
 
     private var backgroundInstallsStrip: some View {
-        HStack(spacing: 10) {
-            ProgressView()
+        let sorted = appState.activeRuntimeInstalls
+            .map { (key: $0.key, progress: $0.value) }
+            .sorted { $0.key < $1.key }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(sorted.count == 1 ? "Setting Up Runtime" : "Setting Up Runtimes (\(sorted.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("View Runtimes") {
+                    appState.selectedSection = .runtimes
+                }
+                .buttonStyle(.bordered)
                 .controlSize(.small)
-            if let first = appState.activeRuntimeInstalls.values.first {
-                Text(first.message)
-                    .font(.callout.weight(.medium))
             }
-            Spacer()
-            Button("View Runtimes") {
-                appState.selectedSection = .runtimes
+
+            ForEach(sorted, id: \.key) { item in
+                RuntimeProgressInlineView(
+                    progress: item.progress,
+                    compact: true,
+                    onCancel: {
+                        appState.cancelRuntimeInstall(id: item.key)
+                    }
+                )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(14)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(accent.opacity(colorScheme == .dark ? 0.16 : 0.09))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(accent.opacity(0.28), lineWidth: 1)
         )
         .padding(.horizontal, 28)

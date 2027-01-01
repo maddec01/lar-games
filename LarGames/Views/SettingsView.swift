@@ -955,10 +955,14 @@ struct SettingsView: View {
         let appUpdate = appState.runtimeUpdatesByID["lar-games-app"]
         return Form {
             Section {
-                Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
-                Text("Downloads missing emulators, cores, and tools in the background. Protium and Switch emulators are installed separately.")
+                Toggle("Automatically install missing runtimes in the background", isOn: $appState.autoInstallMissingRuntimes)
+                Text("Installs missing emulators and cores automatically in the background and immediately when you click Play. When off, Play asks before downloading.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                let hasActiveRuntimeOps = appState.isChangingRuntimeLocation
+                    || !appState.activeRuntimeInstalls.isEmpty
+                    || appState.activeLaunchPreparation != nil
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -987,6 +991,7 @@ struct SettingsView: View {
                         }
                     }
                     .controlSize(.small)
+                    .disabled(hasActiveRuntimeOps)
                     if appState.paths.isUsingCustomRuntimesRoot {
                         Button("Use This Mac") {
                             Task {
@@ -994,6 +999,7 @@ struct SettingsView: View {
                             }
                         }
                         .controlSize(.small)
+                        .disabled(hasActiveRuntimeOps)
                     }
                 }
 
