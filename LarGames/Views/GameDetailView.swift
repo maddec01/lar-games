@@ -18,8 +18,10 @@ struct GameDetailView: View {
     @State private var logoImage: NSImage?
     @State private var showingOverrides = false
     @State private var showingArtworkPicker = false
+    @State private var showingRASignIn = false
     @State private var confirmingReleaseLock = false
     @State private var launchNote: String?
+    @State private var achievementFilter: Int = 0 // 0 = All, 1 = Unlocked, 2 = Locked
 
     private var accentColor: Color {
         LarTheme.accent(for: colorScheme)
@@ -107,6 +109,8 @@ struct GameDetailView: View {
                     }
 
                     overviewStrip
+                    achievementsDetailSection
+                    playtimeHistorySection
                     installationsSection
                 }
                 .padding(.horizontal, 32)
@@ -117,8 +121,17 @@ struct GameDetailView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .modifier(SoftTopScrollEdgeEffect())
+        .task(id: libraryGame.id) {
+            await appState.loadGameDetailsData(for: libraryGame)
+        }
         .sheet(isPresented: $showingArtworkPicker) {
             ChangeArtworkSheet(appState: appState, libraryGame: libraryGame)
+        }
+        .sheet(isPresented: $showingRASignIn) {
+            RetroAchievementsSignInSheet(appState: appState) {
+                showingRASignIn = false
+                Task { await appState.loadGameDetailsData(for: libraryGame, forceSyncAchievements: true) }
+            }
         }
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
@@ -244,11 +257,12 @@ struct GameDetailView: View {
         var facts: [String] = []
         if libraryGame.combinedPlaytimeSeconds > 0 {
             facts.append("\(AppState.formatPlaytime(seconds: libraryGame.combinedPlaytimeSeconds)) played")
-        } else {
-            facts.append("Unplayed")
         }
         if let lastPlayed = libraryGame.lastPlayedAt {
             facts.append("Last played \(lastPlayed.formatted(date: .abbreviated, time: .omitted))")
+        }
+        if facts.isEmpty {
+            facts.append("Unplayed")
         }
         return facts.joined(separator: "  ·  ")
     }
@@ -838,6 +852,345 @@ struct GameDetailView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.bottom, 16)
+    }
+
+    // MARK: - Achievements Section (In Game Details)
+
+    private var achievementsDetailSection: some View {
+        let records = appState.gameAchievementsByGameID[libraryGame.id] ?? []
+        let summary = appState.achievementSummariesByGameID[libraryGame.id]
+        let isSyncing = appState.syncingSingleGameIDs.contains(libraryGame.id)
+        let supportsAchievements = (libraryGame.game.source == .steam && libraryGame.game.steamAppID != nil)
+            || (libraryGame.game.source == .rom && RetroAchievementsHasher.supports(system: libraryGame.game.platformSystem))
+
+        return Group {
+            if supportsAchievements || !records.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .center, spacing: 10) {
+                        Text("Achievements")
+                            .font(.title3.weight(.semibold))
+
+                        if let summary, summary.totalCount > 0 {
+                            let pct = Int((summary.completionFraction * 100).rounded())
+                            Text("\(summary.unlockedCount) / \(summary.totalCount) · \(pct)%")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(accentColor)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(accentColor.opacity(colorScheme == .dark ? 0.20 : 0.11)))
+                        }
+
+                        Spacer()
+
+                        if !records.isEmpty {
+                            Picker("Filter", selection: $achievementFilter) {
+                                Text("All").tag(0)
+                                Text("Unlocked").tag(1)
+                                Text("Locked").tag(2)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 210)
+                        }
+
+                        let providerConnected: Bool = {
+                            if libraryGame.game.source == .steam { return appState.isSteamConnected }
+                            return appState.raSession != nil
+                        }()
+
+                        if providerConnected {
+                            Button {
+                                Task { await appState.loadGameDetailsData(for: libraryGame, forceSyncAchievements: true) }
+                            } label: {
+                                Label(isSyncing ? "Syncing…" : "Sync", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isSyncing)
+                        }
+                    }
+
+                    if let syncError = appState.gameAchievementErrorByGameID[libraryGame.id] {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(syncError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Retry") {
+                                Task { await appState.loadGameDetailsData(for: libraryGame, forceSyncAchievements: true) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.08))
+                        )
+                    }
+
+                    if let summary, summary.totalCount > 0 {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(accentColor)
+                                    .frame(width: max(6, geo.size.width * CGFloat(summary.completionFraction)))
+                            }
+                        }
+                        .frame(height: 6)
+                    }
+
+                    let filteredRecords: [AchievementRecord] = {
+                        switch achievementFilter {
+                        case 1: return records.filter(\.isUnlocked)
+                        case 2: return records.filter { !$0.isUnlocked }
+                        default: return records
+                        }
+                    }()
+
+                    if records.isEmpty {
+                        let needsSignIn: Bool = {
+                            if libraryGame.game.source == .steam { return !appState.isSteamConnected }
+                            return appState.raSession == nil
+                        }()
+                        HStack(spacing: 12) {
+                            Image(systemName: "trophy")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(needsSignIn ? "Connect an account to track achievements" : (isSyncing ? "Checking achievements…" : "No achievements found for this title"))
+                                    .font(.subheadline.weight(.medium))
+                                Text(needsSignIn
+                                     ? (libraryGame.game.source == .steam
+                                        ? "Sign in with Steam QR code to sync your Steam achievements and progress."
+                                        : "Sign in to RetroAchievements with your username & password to unlock and track achievements.")
+                                     : "Click Sync after playing to refresh unlocked achievements.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if needsSignIn && libraryGame.game.source == .steam {
+                                Button("Sign In with Steam QR…") {
+                                    appState.showingSteamSignInSheet = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LarTheme.brandFill)
+                                .controlSize(.small)
+                            } else if needsSignIn && libraryGame.game.source == .rom {
+                                Button("Sign In to RetroAchievements…") {
+                                    showingRASignIn = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LarTheme.brandFill)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(14)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.50 : 0.80))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                    } else if filteredRecords.isEmpty {
+                        Text("No achievements match the selected filter.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(Array(filteredRecords.prefix(24).enumerated()), id: \.element.id) { idx, ach in
+                                gameAchievementRow(ach)
+                                if idx < min(filteredRecords.count, 24) - 1 {
+                                    Divider().padding(.leading, 52)
+                                }
+                            }
+                            if filteredRecords.count > 24 {
+                                Divider()
+                                HStack {
+                                    Text("Showing 24 of \(filteredRecords.count) achievements. View all in the Achievements tab.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 9)
+                            }
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func gameAchievementRow(_ ach: AchievementRecord) -> some View {
+        let goldTint: Color = colorScheme == .dark
+            ? Color(red: 0.98, green: 0.78, blue: 0.28)
+            : Color(red: 0.60, green: 0.37, blue: 0.0)
+        let badgeTint: Color = ach.isHardcoreUnlocked ? goldTint : (ach.isUnlocked ? accentColor : .secondary.opacity(0.45))
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(badgeTint.opacity(colorScheme == .dark ? 0.22 : 0.13))
+                    .frame(width: 32, height: 32)
+                Image(systemName: ach.isHardcoreUnlocked ? "flame.fill" : (ach.isUnlocked ? "trophy.fill" : "lock.fill"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(badgeTint)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(ach.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ach.isUnlocked ? .primary : .secondary)
+                    if ach.isHardcoreUnlocked {
+                        Text("Hardcore")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(goldTint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(goldTint.opacity(colorScheme == .dark ? 0.20 : 0.12)))
+                    }
+                    if ach.points > 0 {
+                        Text("\(ach.points) pts")
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let desc = ach.description, !desc.isEmpty {
+                    Text(desc)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            Spacer()
+            if let date = ach.hardcoreUnlockedAt ?? ach.unlockedAt, date.timeIntervalSince1970 > 1000 {
+                Text(date.formatted(date: .abbreviated, time: .omitted))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else if ach.isUnlocked {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(badgeTint)
+            } else {
+                Text("Locked")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Playtime & Session History Section (In Game Details)
+
+    private var playtimeHistorySection: some View {
+        let sessions = (appState.gameSessionsByGameID[libraryGame.id] ?? []).filter {
+            $0.status == .running || $0.status == .completed || $0.durationSeconds > 0
+        }
+        let steamSeconds = libraryGame.game.steamPlaytimeSeconds ?? 0
+        let larSeconds = libraryGame.totalPlaytimeSeconds
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Playtime & Activity")
+                .font(.title3.weight(.semibold))
+
+            HStack(spacing: 14) {
+                playtimeStatBox(
+                    title: "TOTAL PLAYTIME",
+                    value: AppState.formatPlaytime(seconds: libraryGame.combinedPlaytimeSeconds),
+                    caption: steamSeconds > 0 && larSeconds > 0
+                        ? "\(AppState.formatPlaytime(seconds: larSeconds)) in Lar · \(AppState.formatPlaytime(seconds: steamSeconds)) on Steam"
+                        : (steamSeconds > 0 ? "Synced from Steam" : (larSeconds > 0 ? "Tracked by Lar Games" : "Launch to start tracking"))
+                )
+                playtimeStatBox(
+                    title: "SESSIONS",
+                    value: "\(sessions.count)",
+                    caption: sessions.first.map { "Latest \($0.startedAt.formatted(date: .abbreviated, time: .shortened))" } ?? "No recorded sessions yet"
+                )
+                playtimeStatBox(
+                    title: "LAST PLAYED",
+                    value: libraryGame.lastPlayedAt?.formatted(date: .abbreviated, time: .omitted) ?? "Never",
+                    caption: libraryGame.lastPlayedAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "Ready to play"
+                )
+            }
+
+            if !sessions.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(Array(sessions.prefix(6).enumerated()), id: \.element.id) { idx, session in
+                        HStack(spacing: 12) {
+                            Image(systemName: session.status == .running ? "play.circle.fill" : "clock")
+                                .foregroundStyle(session.status == .running ? accentColor : .secondary)
+                                .frame(width: 22)
+                            VStack(alignment: .leading, spacing: 1.5) {
+                                Text(session.startedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .font(.subheadline.weight(.medium))
+                                Text(runnerDisplayName(session.runnerID))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(session.status == .running ? "Playing now" : AppState.formatSessionDuration(seconds: session.durationSeconds))
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(session.status == .running ? accentColor : .primary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        if idx < min(sessions.count, 6) - 1 {
+                            Divider().padding(.leading, 48)
+                        }
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func playtimeStatBox(title: String, value: String, caption: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .tracking(0.8)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(13)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.50 : 0.82))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     private var installationsSection: some View {

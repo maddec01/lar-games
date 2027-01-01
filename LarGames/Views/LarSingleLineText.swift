@@ -68,6 +68,7 @@ private struct SingleLineClampLayout: Layout {
         guard let subview = subviews.first else { return .zero }
         let ideal = cache.idealSize ?? subview.sizeThatFits(.unspecified)
         cache.idealSize = ideal
+        idealWidth.value = ideal.width
         let width = proposal.width.map { min(ideal.width, $0) } ?? ideal.width
         return CGSize(width: width, height: ideal.height)
     }

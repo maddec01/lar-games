@@ -147,29 +147,66 @@ struct InstallProgressSheet: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 if !isInstalling && !didSucceed {
+                    let knownBuilds = context.availableBuilds.isEmpty ? context.game.game.supportedBuilds : context.availableBuilds
+                    let macAvailable = knownBuilds.isEmpty || knownBuilds.contains(.macOS)
+                    let windowsAvailable = knownBuilds.isEmpty || knownBuilds.contains(.windows)
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Build Variant")
                             .font(.subheadline.weight(.semibold))
-                        Picker("Build Variant", selection: $selectedBuild) {
-                            Text("macOS Native (via Steam)").tag(BuildVariant.macOS)
-                            Text("Windows ARM64 Depot (DepotDownloader)").tag(BuildVariant.windows)
+                        if macAvailable && windowsAvailable {
+                            Picker("Build Variant", selection: $selectedBuild) {
+                                Text("macOS Native (via Steam)").tag(BuildVariant.macOS)
+                                Text("Windows ARM64 Depot (DepotDownloader)").tag(BuildVariant.windows)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                        } else {
+                            HStack(spacing: 8) {
+                                Image(systemName: macAvailable ? "desktopcomputer" : "bolt.shield")
+                                    .foregroundStyle(accent)
+                                Text(macAvailable
+                                     ? "macOS Native build only (via Steam)"
+                                     : "Windows ARM64 Depot only (no native macOS build available on Steam)")
+                                    .font(.callout.weight(.medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                            )
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
 
                         if selectedBuild == .windows && !appState.depotDownloaderStatus.isReady {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
-                                    .padding(.top, 2)
-                                Text("DepotDownloader is not installed yet. Run `brew tap steamre/tools && brew install depotdownloader`, then click Refresh Status in Runtimes & Updates to enable direct Windows Steam downloads.")
+                            let isInstallingDepot = appState.activeRuntimeInstalls["depotdownloader-arm64"] != nil
+                            HStack(alignment: .center, spacing: 10) {
+                                if isInstallingDepot {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .foregroundStyle(accent)
+                                }
+                                Text(isInstallingDepot
+                                     ? (appState.activeRuntimeInstalls["depotdownloader-arm64"]?.message ?? "Installing DepotDownloader…")
+                                     : "DepotDownloader is needed for Windows Steam downloads. Lar Games can install it automatically in one click.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                Spacer()
+                                if !isInstallingDepot {
+                                    Button("Install Now") {
+                                        Task { _ = await appState.installOrUpdateRuntime(id: "depotdownloader-arm64") }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(LarTheme.brandFill)
+                                    .controlSize(.small)
+                                }
                             }
                             .padding(10)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.09))
+                                    .fill(accent.opacity(colorScheme == .dark ? 0.14 : 0.09))
                             )
                         } else if selectedBuild == .windows {
                             Text("DepotDownloader uses QR / Steam Guard sign-in inside an isolated 0700 session directory and never passes passwords in command arguments.")

@@ -28,6 +28,12 @@
 		B10000160000000000000001 /* InstallProgressSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000160000000000000001 /* InstallProgressSheet.swift */; };
 		B10000170000000000000001 /* AchievementsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000170000000000000001 /* AchievementsView.swift */; };
 		B10000180000000000000001 /* SaveVaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000180000000000000001 /* SaveVaultView.swift */; };
+		B10000190000000000000001 /* LarArtworkProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000190000000000000001 /* LarArtworkProgress.swift */; };
+		B100001A0000000000000001 /* SteamQRSignInSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001A0000000000000001 /* SteamQRSignInSheet.swift */; };
+		B100001B0000000000000001 /* SteamLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001B0000000000000001 /* SteamLibraryView.swift */; };
+		B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001C0000000000000001 /* SystemsOverviewView.swift */; };
+		B100001D0000000000000001 /* HomeOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001D0000000000000001 /* HomeOverviewView.swift */; };
+		B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001E0000000000000001 /* SetupAssistantSheet.swift */; };
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
@@ -55,6 +61,12 @@
 		B20000160000000000000001 /* InstallProgressSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallProgressSheet.swift; sourceTree = "<group>"; };
 		B20000170000000000000001 /* AchievementsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AchievementsView.swift; sourceTree = "<group>"; };
 		B20000180000000000000001 /* SaveVaultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaveVaultView.swift; sourceTree = "<group>"; };
+		B20000190000000000000001 /* LarArtworkProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarArtworkProgress.swift; sourceTree = "<group>"; };
+		B200001A0000000000000001 /* SteamQRSignInSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamQRSignInSheet.swift; sourceTree = "<group>"; };
+		B200001B0000000000000001 /* SteamLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamLibraryView.swift; sourceTree = "<group>"; };
+		B200001C0000000000000001 /* SystemsOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemsOverviewView.swift; sourceTree = "<group>"; };
+		B200001D0000000000000001 /* HomeOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewView.swift; sourceTree = "<group>"; };
+		B200001E0000000000000001 /* SetupAssistantSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupAssistantSheet.swift; sourceTree = "<group>"; };
 		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
@@ -149,6 +161,12 @@
 				B20000160000000000000001 /* InstallProgressSheet.swift */,
 				B20000170000000000000001 /* AchievementsView.swift */,
 				B20000180000000000000001 /* SaveVaultView.swift */,
+				B20000190000000000000001 /* LarArtworkProgress.swift */,
+				B200001A0000000000000001 /* SteamQRSignInSheet.swift */,
+				B200001B0000000000000001 /* SteamLibraryView.swift */,
+				B200001C0000000000000001 /* SystemsOverviewView.swift */,
+				B200001D0000000000000001 /* HomeOverviewView.swift */,
+				B200001E0000000000000001 /* SetupAssistantSheet.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -254,6 +272,12 @@
 				B10000160000000000000001 /* InstallProgressSheet.swift in Sources */,
 				B10000170000000000000001 /* AchievementsView.swift in Sources */,
 				B10000180000000000000001 /* SaveVaultView.swift in Sources */,
+				B10000190000000000000001 /* LarArtworkProgress.swift in Sources */,
+				B100001A0000000000000001 /* SteamQRSignInSheet.swift in Sources */,
+				B100001B0000000000000001 /* SteamLibraryView.swift in Sources */,
+				B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */,
+				B100001D0000000000000001 /* HomeOverviewView.swift in Sources */,
+				B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

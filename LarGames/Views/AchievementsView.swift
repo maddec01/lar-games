@@ -58,14 +58,14 @@ struct AchievementsView: View {
     }
 
     private var canSyncAnyService: Bool {
-        let steamReady = appState.hasSteamWebAPIKey && !appState.steamID64.isEmpty
-        let raReady = appState.raSession?.hasWebAPIKey == true
+        let steamReady = appState.isSteamConnected
+        let raReady = appState.raSession != nil
         return steamReady || raReady
     }
 
     private var connectedCount: Int {
         var count = 0
-        if appState.hasSteamWebAPIKey && !appState.steamID64.isEmpty { count += 1 }
+        if appState.isSteamConnected { count += 1 }
         if appState.raSession != nil { count += 1 }
         return count
     }
@@ -222,7 +222,7 @@ struct AchievementsView: View {
                 }
 
                 if let ra = appState.raSession {
-                    Text("Signed in as **\(ra.username)**. Session tokens are handed to RetroArch strictly in ephemeral 0600 per-session configs — never written to your user `retroarch.cfg`.")
+                    Text("Signed in as **\(ra.username)**. Credentials are passed only for the active session without modifying your personal emulator settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -245,7 +245,7 @@ struct AchievementsView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    Text("Sign in once to exchange your password for a Keychain-stored `cheevos_token`. Your password is never persisted to disk, SQLite, or Keychain.")
+                    Text("Sign in with your RetroAchievements username and password. Your password is verified once and never saved — only a secure session token is stored in macOS Keychain.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -277,23 +277,61 @@ struct AchievementsView: View {
                     Label("Steam Achievements", systemImage: "cloud.fill")
                         .font(.headline)
                     Spacer()
-                    if appState.hasSteamWebAPIKey && !appState.steamID64.isEmpty {
+                    if appState.steamSessionExpired {
+                        statusPill("Session Expired", tint: goldTint)
+                    } else if appState.isSteamConnected {
                         statusPill("Connected", tint: successTint)
                     } else {
-                        statusPill("Setup in Settings", tint: .secondary)
+                        statusPill("Not Connected", tint: .secondary)
                     }
                 }
 
-                if appState.hasSteamWebAPIKey && !appState.steamID64.isEmpty {
-                    Text("Syncing SteamID64 `\(appState.steamID64)` read-only via the official Steam Web API (`GetSchemaForGame` & `GetPlayerAchievements`). Zero Steam config mutations.")
+                if appState.steamSessionExpired {
+                    Text("Your Steam QR session expired. Sign in again with the Steam Mobile App to resume syncing Steam Achievements.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Sign Out", role: .destructive) {
+                            appState.signOutSteam()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Button("Sign In Again with Steam QR…") {
+                            appState.showingSteamSignInSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+                        .controlSize(.small)
+                    }
+                } else if appState.isSteamConnected {
+                    Text("Signed in as **\(appState.steamAccountName ?? appState.steamID64)**. Syncing owned games, playtimes, and Steam Achievements without modifying Steam settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Sign Out", role: .destructive) {
+                            appState.signOutSteam()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 } else {
-                    Text("Add your Steam Web API key and SteamID64 under **Settings → Library** to include Steam Achievements alongside your retro collection.")
+                    Text("Scan a QR code with the Steam Mobile App to sign in instantly and sync your Steam library, playtimes, and achievements.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("Sign In with Steam QR…") {
+                            appState.showingSteamSignInSheet = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+                        .controlSize(.small)
+                    }
                 }
                 Spacer(minLength: 0)
             }
@@ -445,15 +483,24 @@ struct AchievementsView: View {
 
             VStack(alignment: .trailing, spacing: 3) {
                 if let hcDate = ach.hardcoreUnlockedAt {
-                    Label(hcDate.formatted(date: .abbreviated, time: .shortened), systemImage: "flame.fill")
+                    let hcLabel = hcDate.timeIntervalSince1970 > 1000
+                        ? hcDate.formatted(date: .abbreviated, time: .shortened)
+                        : "Hardcore"
+                    Label(hcLabel, systemImage: "flame.fill")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(goldTint)
                 }
                 if let scDate = ach.unlockedAt {
-                    let prefix = (ach.provider == .retroAchievements && ach.hardcoreUnlockedAt != nil) ? "Softcore · " : ""
-                    Text("\(prefix)\(scDate.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
+                    if scDate.timeIntervalSince1970 > 1000 {
+                        let prefix = (ach.provider == .retroAchievements && ach.hardcoreUnlockedAt != nil) ? "Softcore · " : ""
+                        Text("\(prefix)\(scDate.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else if ach.hardcoreUnlockedAt == nil {
+                        Text("Unlocked")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 if !ach.isUnlocked {
                     Text("Locked")
@@ -485,6 +532,7 @@ struct RetroAchievementsSignInSheet: View {
     @State private var username: String = ""
     @State private var password: String = ""
     @State private var webAPIKey: String = ""
+    @State private var showingAdvancedKey = false
     @State private var isSubmitting = false
     @State private var errorMessage: String?
 
@@ -493,7 +541,7 @@ struct RetroAchievementsSignInSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Sign In to RetroAchievements")
                     .font(.title3.weight(.semibold))
-                Text("Your password is sent once over HTTPS POST to obtain a `cheevos_token` and is immediately discarded — never stored in Keychain, SQLite, or RetroArch configs.")
+                Text("Sign in with your RetroAchievements username and password. Your password is exchanged once for a session token and immediately discarded — never stored anywhere.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -511,18 +559,24 @@ struct RetroAchievementsSignInSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Password (one-time token exchange)")
+                    Text("Password")
                         .font(.subheadline.weight(.medium))
-                    SecureField("Password (never saved)", text: $password)
+                    SecureField("Password (exchanged once, never saved)", text: $password)
                         .textFieldStyle(.roundedBorder)
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Web API Key (optional, enables achievement feed sync)")
-                        .font(.subheadline.weight(.medium))
-                    SecureField("From retroachievements.org/controlpanel.php", text: $webAPIKey)
-                        .textFieldStyle(.roundedBorder)
+                DisclosureGroup("Advanced: Optional Web API Key (for exact earn timestamps)", isExpanded: $showingAdvancedKey) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        SecureField("From retroachievements.org/controlpanel.php", text: $webAPIKey)
+                            .textFieldStyle(.roundedBorder)
+                        Text("Not required — your login token already syncs achievements and unlocks automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.top, 8)
                 }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
 
                 if let errorMessage {
                     HStack(spacing: 6) {
@@ -540,7 +594,7 @@ struct RetroAchievementsSignInSheet: View {
             Divider()
 
             HStack {
-                if appState.raSession != nil {
+                if appState.raSession != nil && showingAdvancedKey {
                     Button("Save API Key Only") {
                         saveAPIKeyOnly()
                     }
@@ -554,7 +608,7 @@ struct RetroAchievementsSignInSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button(isSubmitting ? "Signing In…" : "Exchange Token & Save") {
+                Button(isSubmitting ? "Signing In…" : "Sign In") {
                     submit()
                 }
                 .buttonStyle(.borderedProminent)
@@ -565,7 +619,7 @@ struct RetroAchievementsSignInSheet: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 14)
         }
-        .frame(width: 510, height: 400)
+        .frame(width: 480, height: showingAdvancedKey ? 430 : 350)
         .onAppear {
             if let existing = appState.raSession?.username {
                 username = existing

@@ -4,9 +4,12 @@ import LarGamesCore
 import Observation
 
 enum SidebarSection: Hashable, Identifiable {
+    case home
+    case systems
     case allGames
     case recentlyPlayed
     case favorites
+    case steamLibrary
     case platform(PlatformSystem)
     case achievements
     case saveVault
@@ -14,9 +17,12 @@ enum SidebarSection: Hashable, Identifiable {
 
     var id: String {
         switch self {
+        case .home: return "home"
+        case .systems: return "systems"
         case .allGames: return "all"
         case .recentlyPlayed: return "recent"
         case .favorites: return "favorites"
+        case .steamLibrary: return "steamLibrary"
         case let .platform(sys): return "platform:\(sys.rawValue)"
         case .achievements: return "achievements"
         case .saveVault: return "saveVault"
@@ -26,9 +32,12 @@ enum SidebarSection: Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .home: return "Home"
+        case .systems: return "Systems"
         case .allGames: return "All Games"
         case .recentlyPlayed: return "Recently Played"
         case .favorites: return "Favorites"
+        case .steamLibrary: return "Steam Library"
         case let .platform(sys): return sys.displayName
         case .achievements: return "Achievements"
         case .saveVault: return "Save Vault"
@@ -38,9 +47,12 @@ enum SidebarSection: Hashable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .home: return "house"
+        case .systems: return "square.grid.3x3.square"
         case .allGames: return "square.grid.2x2"
         case .recentlyPlayed: return "clock"
         case .favorites: return "star"
+        case .steamLibrary: return "cloud"
         case let .platform(sys): return sys.sfSymbolName
         case .achievements: return "trophy"
         case .saveVault: return "externaldrive.badge.checkmark"
@@ -98,16 +110,20 @@ final class AppState {
     private static let steamID64Key = "works.lar.games.steamID64"
     private static let raHardcoreKey = "works.lar.games.raHardcore"
     private static let saveVaultPathKey = "works.lar.games.saveVaultPath"
+    private static let autoInstallRuntimesKey = "works.lar.games.autoInstallMissingRuntimes"
+    private static let onboardingCompletedKey = "works.lar.games.onboardingCompleted"
 
     let paths: LarGamesPaths
     let hostCapabilities: HostCapabilities
     private let secretStore: any SecretStore
+    private let steamCredentialCoordinator: SteamCredentialCoordinator
     private let workspaceBridge: any WorkspaceSessionBridge
     private let profileStore: CompatibilityProfileStore
     private var repository: LibraryRepository?
     private var scanner: LibraryScannerCoordinator?
     private var artworkManager: ArtworkManager?
     private var runtimeManager: RuntimeManager?
+    private var runtimeUpdateService: RuntimeUpdateService?
     private var runnerRegistry: RunnerRegistry?
     private var sessionMonitor: ProcessSessionMonitor?
     private var achievementsService: AchievementsService?
@@ -119,7 +135,7 @@ final class AppState {
 
     var games: [LibraryGame] = []
     var folders: [LibraryFolder] = []
-    var selectedSection: SidebarSection = .allGames
+    var selectedSection: SidebarSection = .home
     var selectedGameID: String?
     var searchText: String = ""
     var filterMode: LibraryFilterMode = .all
@@ -127,6 +143,13 @@ final class AppState {
     var isScanning: Bool = false
     var isScrapingArtwork: Bool = false
     var isHydratingArtwork: Bool = false
+    var backgroundArtworkProgressText: String? = nil
+    private var backgroundArtworkTask: Task<Void, Never>?
+    private var artworkHydrationAttemptedGameIDs: Set<String> = []
+    private var suppressAutoHydrationAfterClear: Bool = false
+    private var steamPlatformProbeTask: Task<Void, Never>?
+    private var steamPlatformProbedAppIDs: Set<Int> = []
+    var steamPlatformUnavailableAppIDs: Set<Int> = []
     var isRefreshingRuntimes: Bool = false
     var isSyncingSteamOwned: Bool = false
     var lastScanSummary: LibraryScanSummary?
@@ -139,7 +162,9 @@ final class AppState {
     var artworkCacheBytes: Int64 { artworkAutomatedCacheBytes + artworkCustomOverrideBytes }
     /// Live runtime verification summaries for `RuntimesView`.
     var runtimeSummaries: [DetectedRuntimeSummary] = []
+    var installedRetroArchCores: Set<String> = []
     var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Run `brew tap steamre/tools && brew install depotdownloader` to download Windows Steam depots directly.")
+    var isProbingSteamPlatforms: Bool = false
     /// Live active/launching sessions keyed by `gameID`.
     var activeSessionsByGameID: [String: ActiveSessionState] = [:]
     /// Games currently preparing a launch (disables double-click reentrancy).
@@ -160,8 +185,76 @@ final class AppState {
     /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
     var providerCredentialStatus: [ArtworkProviderID: Bool] = [:]
     var hasSteamWebAPIKey: Bool = false
+    var hasSteamQRSession: Bool = false
+    var steamSessionExpired: Bool = false
+    var steamAccountName: String? = nil
+    var screenScraperUsername: String? = nil
+    var localSteamUserHints: [LocalSteamUserHint] = []
+    var isSteamConnected: Bool {
+        ((hasSteamQRSession && !steamSessionExpired) || hasSteamWebAPIKey)
+            && !steamID64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    /// Account-scoped library games visible across all browsing shelves (`All Games`, `Favorites`,
+    /// `Recently Played`, `Platforms`, `Home`, `Systems`, and `Couch Mode`). Preserved uninstalled
+    /// Steam entries from a prior account stay in `games` for Save Vault recovery but never appear
+    /// in another Steam account's library shelves.
+    var visibleLibraryGames: [LibraryGame] {
+        LibraryGame.visibleLibraryGames(
+            in: games,
+            activeSteamID64: steamID64,
+            isSteamConnected: isSteamConnected
+        )
+    }
+
+    /// Steam titles visible for the active session: installed Steam games are always shown,
+    /// while uninstalled Steam catalog entries require an active signed-in session AND an exact
+    /// `steamOwnerAccountID` match (never showing ownerless preserved entries from a prior account).
+    var visibleSteamLibraryGames: [LibraryGame] {
+        LibraryGame.visibleSteamGames(
+            in: games,
+            activeSteamID64: steamID64,
+            isSteamConnected: isSteamConnected
+        )
+    }
+    var hasBundledScreenScraperDevCreds: Bool {
+        ScreenScraperDeveloperCredentials.hasBundledCredentials()
+    }
+    var appVersionString: String {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+    }
     /// Incremented whenever Keychain credentials change so Settings UI refreshes cleanly.
     var credentialsRevision: Int = 0
+
+    // MARK: - Live Runtime Updates, Background Auto-Install & Onboarding
+    var runtimeUpdatesByID: [String: RuntimeUpdateInfo] = [:]
+    var isCheckingRuntimeUpdates: Bool = false
+    var lastRuntimeUpdateCheckAt: Date? = nil
+    var activeRuntimeInstalls: [String: RuntimeInstallProgress] = [:]
+    private var activeRuntimeInstallGenerations: [String: Int] = [:]
+    private var inFlightRuntimeInstallTasks: [String: Task<String, Never>] = [:]
+    private var achievementsAccountEpoch: Int = 0
+    private var needsResyncAchievements: Bool = false
+    private var steamPlatformProbeGeneration: Int = 0
+    var showingSetupAssistant: Bool = false
+    var showingSteamSignInSheet: Bool = false
+
+    var autoInstallMissingRuntimes: Bool {
+        didSet {
+            UserDefaults.standard.set(autoInstallMissingRuntimes, forKey: Self.autoInstallRuntimesKey)
+        }
+    }
+
+    var hasCompletedOnboarding: Bool {
+        didSet {
+            UserDefaults.standard.set(hasCompletedOnboarding, forKey: Self.onboardingCompletedKey)
+        }
+    }
+
+    // MARK: - Per-Game Detail Data (Achievements & Session History)
+    var gameAchievementsByGameID: [String: [AchievementRecord]] = [:]
+    var gameAchievementErrorByGameID: [String: String] = [:]
+    var gameSessionsByGameID: [String: [PlaySessionRecord]] = [:]
+    var syncingSingleGameIDs: Set<String> = []
 
     // MARK: - Unified Achievements & Safe Save Vault State
     var achievementFeed: [UnifiedAchievementFeedItem] = []
@@ -252,6 +345,7 @@ final class AppState {
         self.paths = paths
         self.hostCapabilities = .current
         self.secretStore = secretStore
+        self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: secretStore)
         self.workspaceBridge = WorkspaceSessionBridgeImpl()
         self.profileStore = CompatibilityProfileStore(userOverridesURL: paths.compatibilityOverridesURL)
         self.steamClient = SteamWebAPIClient()
@@ -266,9 +360,15 @@ final class AppState {
             return ArtworkProviderConfig.reconciled(decoded)
         }()
         let savedConsoleArt = UserDefaults.standard.string(forKey: Self.customConsoleArtFolderKey)
-        let savedSteamID = UserDefaults.standard.string(forKey: Self.steamID64Key) ?? ""
+        let savedSteamID = UserDefaults.standard.string(forKey: Self.steamID64Key)
+            ?? (try? secretStore.secret(forAccount: KeychainAccount.steamID64))
+            ?? ""
         let savedRAHardcore = UserDefaults.standard.bool(forKey: Self.raHardcoreKey)
         let savedVaultPath = UserDefaults.standard.string(forKey: Self.saveVaultPathKey)
+        let savedAutoInstall: Bool = UserDefaults.standard.object(forKey: Self.autoInstallRuntimesKey) == nil
+            ? true
+            : UserDefaults.standard.bool(forKey: Self.autoInstallRuntimesKey)
+        let savedOnboarding = UserDefaults.standard.bool(forKey: Self.onboardingCompletedKey)
 
         self.globalDisplayPolicy = savedPolicy
         self.gridAspectMode = savedAspect
@@ -277,11 +377,19 @@ final class AppState {
         self.steamID64 = savedSteamID
         self.retroAchievementsHardcore = savedRAHardcore
         self.customSaveVaultPath = savedVaultPath
+        self.autoInstallMissingRuntimes = savedAutoInstall
+        self.hasCompletedOnboarding = savedOnboarding
         self.providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
         self.hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+        self.hasSteamQRSession = secretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
+            || secretStore.hasSecret(forAccount: KeychainAccount.steamRefreshToken)
+        self.steamAccountName = try? secretStore.secret(forAccount: KeychainAccount.steamAccountName)
+        self.screenScraperUsername = try? secretStore.secret(forAccount: KeychainAccount.screenScraperUsername)
+        self.localSteamUserHints = SteamWebAPIClient.detectLocalSteamUsers()
 
         let rtManager = RuntimeManager(paths: paths, hostCapabilities: hostCapabilities)
         self.runtimeManager = rtManager
+        self.runtimeUpdateService = RuntimeUpdateService(runtimeManager: rtManager)
         let registry = RunnerRegistry(
             runtimeManager: rtManager,
             paths: paths,
@@ -320,12 +428,16 @@ final class AppState {
                 },
                 onSessionFinished: { [weak self] finishedSession in
                     Task { @MainActor [weak self] in
-                        await self?.capturePostExitSnapshot(for: finishedSession)
+                        await self?.handleSessionFinished(finishedSession)
                     }
                 }
             )
             self.sessionMonitor = monitor
-            self.achievementsService = AchievementsService(secretStore: secretStore, repository: repo)
+            self.achievementsService = AchievementsService(
+                secretStore: secretStore,
+                credentialCoordinator: steamCredentialCoordinator,
+                repository: repo
+            )
             let effectiveVaultURL = savedVaultPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
                 ?? paths.defaultSaveVaultDirectory
             self.saveVaultManager = SaveVaultManager(
@@ -366,6 +478,7 @@ final class AppState {
         self.hostCapabilities = previewHostCapabilities
         let memStore = InMemorySecretStore(initial: previewSecrets)
         self.secretStore = memStore
+        self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: memStore)
         self.workspaceBridge = HeadlessWorkspaceBridge()
         self.profileStore = CompatibilityProfileStore()
         self.steamClient = SteamWebAPIClient()
@@ -373,6 +486,7 @@ final class AppState {
         self.scanner = nil
         self.artworkManager = nil
         self.runtimeManager = nil
+        self.runtimeUpdateService = nil
         self.runnerRegistry = nil
         self.sessionMonitor = nil
         self.achievementsService = nil
@@ -391,8 +505,13 @@ final class AppState {
         self.steamID64 = ""
         self.retroAchievementsHardcore = true
         self.customSaveVaultPath = nil
+        self.autoInstallMissingRuntimes = true
+        self.hasCompletedOnboarding = true
         self.providerCredentialStatus = Self.computeCredentialStatus(using: memStore)
         self.hasSteamWebAPIKey = memStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+        self.hasSteamQRSession = memStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
+        self.steamAccountName = try? memStore.secret(forAccount: KeychainAccount.steamAccountName)
+        self.screenScraperUsername = try? memStore.secret(forAccount: KeychainAccount.screenScraperUsername)
         self.runtimeSummaries = previewRuntimeSummaries
         self.depotDownloaderStatus = previewDepotDownloaderStatus
         self.activeSessionsByGameID = Dictionary(uniqueKeysWithValues: previewActiveSessions.map { ($0.gameID, $0) })
@@ -450,6 +569,18 @@ final class AppState {
         await refreshArtworkCacheUsage()
         await refreshRuntimes()
         await scanLibrary()
+        if !hasCompletedOnboarding {
+            showingSetupAssistant = true
+        } else if autoInstallMissingRuntimes {
+            let discoveredSystems = Set(games.map { $0.game.platformSystem })
+            let hasSteam = games.contains { $0.game.source == .steam } || isSteamConnected
+            Task { [weak self] in
+                await self?.autoInstallMissingDependenciesInBackground(
+                    for: discoveredSystems,
+                    includeWindowsSteam: hasSteam
+                )
+            }
+        }
     }
 
     private func handleVolumeMounted() async {
@@ -495,6 +626,97 @@ final class AppState {
         } while pendingRescan
 
         isScanning = false
+        startBackgroundArtworkHydrationIfNeeded()
+    }
+
+    /// Gently fetches missing covers (Steam CDN, Libretro Thumbnails, ScreenScraper if signed in)
+    /// into local `ArtworkCache/` after a library scan finishes — zero idle polling!
+    /// Skips games already attempted this session and respects explicit "Clear Automated Cache".
+    func startBackgroundArtworkHydrationIfNeeded(forceRetryAttempted: Bool = false) {
+        guard let artworkManager else { return }
+        if suppressAutoHydrationAfterClear && !forceRetryAttempted {
+            return
+        }
+        if forceRetryAttempted {
+            artworkHydrationAttemptedGameIDs.removeAll()
+            suppressAutoHydrationAfterClear = false
+        }
+        let cacheRoot = paths.artworkCacheDirectory
+        let candidates = games.filter { game in
+            guard !artworkHydrationAttemptedGameIDs.contains(game.id) else { return false }
+            guard let cover = game.artwork[.cover] else { return true }
+            if let rel = cover.localCachePath, !rel.isEmpty {
+                let abs = cacheRoot.appendingPathComponent(rel).path
+                return !FileManager.default.fileExists(atPath: abs)
+            }
+            if let src = cover.sourceURL, src.hasPrefix("/") {
+                return !FileManager.default.fileExists(atPath: src)
+            }
+            return true
+        }
+        .sorted { lhs, rhs in
+            let lPrio = (lhs.combinedPlaytimeSeconds > 0 ? 4 : 0) + (lhs.game.isFavorite ? 2 : 0) + (lhs.game.source == .steam ? 1 : 0)
+            let rPrio = (rhs.combinedPlaytimeSeconds > 0 ? 4 : 0) + (rhs.game.isFavorite ? 2 : 0) + (rhs.game.source == .steam ? 1 : 0)
+            if lPrio != rPrio { return lPrio > rPrio }
+            return lhs.game.title.localizedCaseInsensitiveCompare(rhs.game.title) == .orderedAscending
+        }
+        guard !candidates.isEmpty else { return }
+
+        backgroundArtworkTask?.cancel()
+        let configs = artworkProviderConfigs
+        backgroundArtworkTask = Task { [weak self] in
+            guard let self else { return }
+            let total = candidates.count
+            var completed = 0
+            var updatedSinceReload = 0
+            self.backgroundArtworkProgressText = "Fetching cover art (0/\(total))…"
+
+            // Process in small batches of 3 so UI stays buttery smooth and remote servers aren't hammered;
+            // batch DB reloads to at most once per 12 updated titles + once on completion.
+            let batchSize = 3
+            var idx = 0
+            while idx < candidates.count {
+                if Task.isCancelled { break }
+                let end = min(idx + batchSize, candidates.count)
+                let slice = Array(candidates[idx..<end])
+                idx = end
+                for item in slice {
+                    self.artworkHydrationAttemptedGameIDs.insert(item.id)
+                }
+
+                let updatedCount = await withTaskGroup(of: Bool.self) { group in
+                    for item in slice {
+                        group.addTask {
+                            let summary = await artworkManager.scrapeAllSlots(
+                                for: item,
+                                configs: configs,
+                                overwriteNonUser: false
+                            )
+                            return !summary.updatedSlots.isEmpty
+                        }
+                    }
+                    var hits = 0
+                    for await didUpdate in group {
+                        if didUpdate { hits += 1 }
+                    }
+                    return hits
+                }
+
+                completed += slice.count
+                updatedSinceReload += updatedCount
+                self.backgroundArtworkProgressText = "Fetching cover art (\(completed)/\(total))…"
+                if updatedSinceReload >= 12 {
+                    updatedSinceReload = 0
+                    await self.reloadFromDatabase()
+                }
+            }
+
+            if updatedSinceReload > 0 {
+                await self.reloadFromDatabase()
+            }
+            self.backgroundArtworkProgressText = nil
+            await self.refreshArtworkCacheUsage()
+        }
     }
 
     func addFolder(url: URL, kind: LibraryFolderKind, systemHint: PlatformSystem? = nil) async {
@@ -704,14 +926,14 @@ final class AppState {
                 map[id] = true
             case .retroAchievements:
                 map[id] = store.hasSecret(forAccount: KeychainAccount.retroAchievementsUsername)
-                    && store.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey)
+                    && (store.hasSecret(forAccount: KeychainAccount.retroAchievementsToken)
+                        || store.hasSecret(forAccount: KeychainAccount.retroAchievementsWebAPIKey))
             case .steamGridDB:
                 map[id] = store.hasSecret(forAccount: KeychainAccount.steamGridDBAPIKey)
             case .screenScraper:
-                map[id] = store.hasSecret(forAccount: KeychainAccount.screenScraperDevID)
-                    && store.hasSecret(forAccount: KeychainAccount.screenScraperDevPassword)
-                    && store.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
+                map[id] = store.hasSecret(forAccount: KeychainAccount.screenScraperUsername)
                     && store.hasSecret(forAccount: KeychainAccount.screenScraperPassword)
+                    && ScreenScraperDeveloperCredentials.resolve(secrets: store) != nil
             case .igdb:
                 map[id] = store.hasSecret(forAccount: KeychainAccount.igdbClientID)
                     && store.hasSecret(forAccount: KeychainAccount.igdbClientSecret)
@@ -745,9 +967,7 @@ final class AppState {
                 try secretStore.setSecret(item.value, forAccount: item.account)
                 writtenAccounts.append(item.account)
             }
-            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
-            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
-            credentialsRevision += 1
+            refreshCredentialState()
             if cleaned.contains(where: { $0.account == KeychainAccount.steamWebAPIKey }) {
                 Task { await refreshAchievementsFromDB() }
             }
@@ -761,9 +981,7 @@ final class AppState {
                     try? secretStore.deleteSecret(forAccount: account)
                 }
             }
-            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
-            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
-            credentialsRevision += 1
+            refreshCredentialState()
             return error.localizedDescription
         }
     }
@@ -772,21 +990,212 @@ final class AppState {
         saveSecrets([(account: account, value: value)])
     }
 
-    func deleteSecrets(forAccounts accounts: [String]) -> String? {
+    private func refreshCredentialState() {
+        providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+        hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+        hasSteamQRSession = secretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
+            || secretStore.hasSecret(forAccount: KeychainAccount.steamRefreshToken)
+        steamAccountName = try? secretStore.secret(forAccount: KeychainAccount.steamAccountName)
+        screenScraperUsername = try? secretStore.secret(forAccount: KeychainAccount.screenScraperUsername)
+        credentialsRevision += 1
+    }
+
+    func beginSteamQRLogin() async throws -> SteamQRChallenge {
+        try await steamClient.beginQRAuthSession()
+    }
+
+    func pollSteamQRLogin(challenge: SteamQRChallenge) async throws -> SteamQRPollOutcome {
+        try await steamClient.pollQRAuthSession(challenge: challenge)
+    }
+
+    /// Persists Steam QR tokens to Keychain atomically via `SteamCredentialCoordinator` and returns an
+    /// error string if Keychain storage fails (so callers never falsely display "Signed in!" or mix accounts).
+    @discardableResult
+    func completeSteamQRLogin(tokens: SteamAuthTokens) async -> String? {
+        let previousSteamID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
-            for account in accounts {
-                try secretStore.deleteSecret(forAccount: account)
-            }
-            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
-            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
-            credentialsRevision += 1
-            if accounts.contains(KeychainAccount.steamWebAPIKey) {
-                Task { await refreshAchievementsFromDB() }
-            }
-            return nil
+            try steamCredentialCoordinator.saveQRSession(
+                steamID64: tokens.steamID64,
+                accountName: tokens.accountName,
+                accessToken: tokens.accessToken,
+                refreshToken: tokens.refreshToken
+            )
         } catch {
+            refreshCredentialState()
+            return "Could not store Steam credentials in Keychain: \(error.localizedDescription)"
+        }
+        let switchedAccount = !previousSteamID.isEmpty && previousSteamID != tokens.steamID64
+        steamID64 = tokens.steamID64
+        steamSessionExpired = false
+        if switchedAccount {
+            achievementsAccountEpoch += 1
+            gameAchievementsByGameID.removeAll()
+            gameAchievementErrorByGameID.removeAll()
+            achievementSummariesByGameID.removeAll()
+            achievementFeed.removeAll()
+            achievementKPIs = AchievementKPIs()
+        }
+        refreshCredentialState()
+        statusMessage = "Signed in to Steam as \(tokens.accountName)."
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.syncOwnedSteamGames()
+            await self.syncAllAchievements()
+            if self.hasCompletedOnboarding && self.autoInstallMissingRuntimes {
+                await self.autoInstallMissingDependenciesInBackground(for: [], includeWindowsSteam: true)
+            }
+        }
+        return nil
+    }
+
+    /// Saves a manual Steam Web API key cleanly via `SteamCredentialCoordinator`, clearing any stale QR
+    /// tokens atomically under the same lock that serializes background token refreshes.
+    @discardableResult
+    func completeSteamAPIKeyLogin(steamID64 newSteamID: String, apiKey: String) -> String? {
+        let trimmedID = newSteamID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try steamCredentialCoordinator.saveWebAPIKeySession(steamID64: trimmedID, apiKey: trimmedKey)
+        } catch {
+            refreshCredentialState()
             return error.localizedDescription
         }
+        let previousSteamID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        steamID64 = trimmedID
+        steamSessionExpired = false
+        if !previousSteamID.isEmpty && previousSteamID != trimmedID {
+            achievementsAccountEpoch += 1
+            gameAchievementsByGameID.removeAll()
+            gameAchievementErrorByGameID.removeAll()
+            achievementSummariesByGameID.removeAll()
+            achievementFeed.removeAll()
+            achievementKPIs = AchievementKPIs()
+        }
+        refreshCredentialState()
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.syncOwnedSteamGames()
+            await self.syncAllAchievements()
+        }
+        return nil
+    }
+
+    @discardableResult
+    func signOutSteam() -> String? {
+        let signedOutAccountID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        var deleteError: String?
+        do {
+            try steamCredentialCoordinator.signOutSteam()
+        } catch {
+            deleteError = error.localizedDescription
+        }
+        refreshCredentialState()
+        if let deleteError {
+            let msg = "Could not completely clear Steam credentials from Keychain: \(deleteError)"
+            errorMessage = msg
+            // If any Steam secret still remains in Keychain, do not falsely pretend sign-out succeeded.
+            if hasSteamQRSession || hasSteamWebAPIKey {
+                return msg
+            }
+        }
+        steamID64 = ""
+        steamSessionExpired = false
+        achievementsAccountEpoch += 1
+        gameAchievementsByGameID.removeAll()
+        gameAchievementErrorByGameID.removeAll()
+        achievementSummariesByGameID.removeAll()
+        achievementFeed.removeAll()
+        achievementKPIs = AchievementKPIs()
+        refreshCredentialState()
+        Task { [weak self] in
+            guard let self else { return }
+            if let repository = self.repository {
+                try? await repository.clearUninstalledOwnedSteamGames(
+                    forAccountID: signedOutAccountID.isEmpty ? nil : signedOutAccountID
+                )
+            }
+            await self.reloadFromDatabase()
+            await self.refreshAchievementsFromDB()
+        }
+        return deleteError
+    }
+
+    func signInScreenScraper(
+        username: String,
+        password: String,
+        customDevID: String? = nil,
+        customDevPassword: String? = nil
+    ) async -> String? {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPass = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUser.isEmpty, !trimmedPass.isEmpty else {
+            return "Enter both your ScreenScraper username and password."
+        }
+
+        let trimmedDevID = customDevID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDevPass = customDevPassword?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveDevPair: ScreenScraperDeveloperCredentials.Pair?
+        if let trimmedDevID, let trimmedDevPass, !trimmedDevID.isEmpty, !trimmedDevPass.isEmpty {
+            effectiveDevPair = ScreenScraperDeveloperCredentials.Pair(
+                devID: trimmedDevID,
+                devPassword: trimmedDevPass,
+                isBundled: false
+            )
+        } else {
+            effectiveDevPair = ScreenScraperDeveloperCredentials.resolve(secrets: secretStore)
+        }
+
+        // Verify BEFORE writing Keychain so a failed retry NEVER destroys previously working credentials,
+        // and self-builds without developer keys report an honest error instead of falsely saying "Connected".
+        let verification = await ScreenScraperArtworkProvider.verifyAccount(
+            username: trimmedUser,
+            password: trimmedPass,
+            devCredentials: effectiveDevPair
+        )
+        switch verification {
+        case .verified:
+            break
+        case .invalidCredentials:
+            return "ScreenScraper rejected that username or password."
+        case .missingDeveloperCredentials:
+            return "This local build has no bundled ScreenScraper developer key. Expand Advanced Developer Keys to add your devid/devpassword, or use an official signed release."
+        case let .unreachable(reason):
+            return reason
+        }
+
+        var pairs: [(account: String, value: String)] = [
+            (KeychainAccount.screenScraperUsername, trimmedUser),
+            (KeychainAccount.screenScraperPassword, trimmedPass),
+        ]
+        if let trimmedDevID, let trimmedDevPass, !trimmedDevID.isEmpty, !trimmedDevPass.isEmpty {
+            pairs.append((KeychainAccount.screenScraperDevID, trimmedDevID))
+            pairs.append((KeychainAccount.screenScraperDevPassword, trimmedDevPass))
+        }
+        if let err = saveSecrets(pairs) {
+            return err
+        }
+        toggleArtworkProvider(.screenScraper, enabled: true)
+        refreshCredentialState()
+        startBackgroundArtworkHydrationIfNeeded(forceRetryAttempted: true)
+        return nil
+    }
+
+    func deleteSecrets(forAccounts accounts: [String]) -> String? {
+        var failures: [String] = []
+        for account in accounts {
+            do {
+                try secretStore.deleteSecret(forAccount: account)
+            } catch {
+                failures.append("\(account): \(error.localizedDescription)")
+            }
+        }
+        refreshCredentialState()
+        if accounts.contains(KeychainAccount.steamWebAPIKey)
+            || accounts.contains(KeychainAccount.steamAccessToken)
+            || accounts.contains(KeychainAccount.steamRefreshToken) {
+            Task { await refreshAchievementsFromDB() }
+        }
+        return failures.isEmpty ? nil : failures.joined(separator: "; ")
     }
 
     // MARK: - Execution Engine, Runtimes & Steam Sync
@@ -883,6 +1292,7 @@ final class AppState {
         isRefreshingRuntimes = true
         defer { isRefreshingRuntimes = false }
         runtimeSummaries = await runtimeManager.inspectAllRuntimes()
+        installedRetroArchCores = Set(await runtimeManager.installedRetroArchCoreNames())
         depotDownloaderStatus = await runtimeManager.resolveDepotDownloaderBinary()
     }
 
@@ -920,6 +1330,16 @@ final class AppState {
             profile: mergedProfile
         ) else {
             return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
+        }
+
+        // Automatically install missing managed runtime/core on demand when enabled (Switch is suggestion-only).
+        if autoInstallMissingRuntimes && runner.id != .switchMetal && runner.id != .windowsProton && runner.id != .nativeMacOS {
+            let status = await runner.runtimeStatus()
+            if !status.isReady {
+                await autoInstallMissingDependenciesInBackground(for: [libraryGame.game.platformSystem], includeWindowsSteam: false)
+            } else if runner.id == .retroArch {
+                await ensureRetroArchCoreInstalled(for: libraryGame.game.platformSystem)
+            }
         }
 
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
@@ -1032,14 +1452,21 @@ final class AppState {
             ?? .auto
 
         let defaultBuild: BuildVariant = {
+            if !supportedBuilds.isEmpty {
+                switch preferred {
+                case .windows:
+                    return supportedBuilds.contains(.windows) ? .windows : (supportedBuilds.first ?? .windows)
+                case .macOS:
+                    return supportedBuilds.contains(.macOS) ? .macOS : (supportedBuilds.first ?? .windows)
+                case .auto:
+                    if supportedBuilds.contains(.macOS) { return .macOS }
+                    return supportedBuilds.contains(.windows) ? .windows : (supportedBuilds.first ?? .windows)
+                }
+            }
             switch preferred {
-            case .windows:
-                return .windows
-            case .macOS:
-                return .macOS
-            case .auto:
-                if supportedBuilds.contains(.macOS) { return .macOS }
-                return .windows
+            case .windows: return .windows
+            case .macOS: return .macOS
+            case .auto: return .windows
             }
         }()
 
@@ -1209,23 +1636,440 @@ final class AppState {
     func syncOwnedSteamGames() async -> String {
         guard let repository else { return "Library database unavailable." }
         let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty else { return "Enter your SteamID64 first." }
-        guard let apiKey = try? secretStore.secret(forAccount: KeychainAccount.steamWebAPIKey),
-              !apiKey.isEmpty
-        else { return "Save your Steam Web API key in Keychain first." }
+        guard !trimmedID.isEmpty else { return "Sign in to Steam first." }
+
+        let epoch = achievementsAccountEpoch
+        let credential: SteamAuthCredential
+        if let achievementsService {
+            switch await achievementsService.resolveSteamCredentialResult(steamID64: trimmedID) {
+            case let .available(cred):
+                guard epoch == achievementsAccountEpoch else { return "Steam account changed during sync." }
+                steamSessionExpired = false
+                credential = cred
+            case .sessionExpired:
+                guard epoch == achievementsAccountEpoch else { return "Steam account changed during sync." }
+                steamSessionExpired = true
+                return "Your Steam QR session expired. Sign in again with Steam QR to sync your library."
+            case let .temporarilyUnavailable(reason):
+                return reason
+            case .notSignedIn:
+                return "Sign in to Steam (QR code or Web API key) to browse your owned library."
+            }
+        } else if let apiKey = try? secretStore.secret(forAccount: KeychainAccount.steamWebAPIKey), !apiKey.isEmpty {
+            credential = .webAPIKey(apiKey)
+        } else {
+            return "Sign in to Steam (QR code or Web API key) to browse your owned library."
+        }
 
         isSyncingSteamOwned = true
         defer { isSyncingSteamOwned = false }
         do {
-            let owned = try await steamClient.fetchOwnedGames(steamID64: trimmedID, apiKey: apiKey)
-            try await repository.upsertOwnedSteamGames(owned)
+            let owned = try await steamClient.fetchOwnedGames(steamID64: trimmedID, credential: credential)
+            // Discard result if user signed out or switched accounts while the network request was in flight!
+            guard epoch == achievementsAccountEpoch else { return "Steam sync cancelled (account changed)." }
+            try await repository.upsertOwnedSteamGames(owned, accountID: trimmedID)
+            guard epoch == achievementsAccountEpoch else { return "Steam sync cancelled (account changed)." }
             await reloadFromDatabase()
             return "Synced \(owned.count) owned Steam title\(owned.count == 1 ? "" : "s")."
+        } catch SteamAuthError.expired {
+            guard epoch == achievementsAccountEpoch else { return "Steam sync cancelled (account changed)." }
+            steamSessionExpired = true
+            let msg = "Your Steam QR session expired. Sign in again with Steam QR."
+            self.errorMessage = msg
+            return msg
         } catch {
             let msg = "Steam sync failed: \(error.localizedDescription)"
             self.errorMessage = msg
             return msg
         }
+    }
+
+    /// Gently probes `supportedBuilds` (macOS vs Windows) for uninstalled Steam games whose platform support
+    /// is still unknown, throttled via `SteamWebAPIClient.fetchPlatformAvailability`, so Steam Library filters
+    /// become accurate without hammering Valve's Store API.
+    func probeSteamPlatformSupportIfNeeded(maxCount: Int = 20) {
+        guard let repository else { return }
+        let candidates = games.filter {
+            $0.game.source == .steam
+                && !$0.isInstalled
+                && $0.game.supportedBuilds.isEmpty
+                && $0.game.steamAppID != nil
+                && !steamPlatformProbedAppIDs.contains($0.game.steamAppID!)
+        }
+        .sorted { lhs, rhs in
+            if lhs.combinedPlaytimeSeconds != rhs.combinedPlaytimeSeconds {
+                return lhs.combinedPlaytimeSeconds > rhs.combinedPlaytimeSeconds
+            }
+            return lhs.game.title.localizedCaseInsensitiveCompare(rhs.game.title) == .orderedAscending
+        }
+        .prefix(maxCount)
+
+        guard !candidates.isEmpty else { return }
+        let slice = Array(candidates)
+        steamPlatformProbeTask?.cancel()
+        steamPlatformProbeGeneration += 1
+        let generation = steamPlatformProbeGeneration
+        steamPlatformProbeTask = Task { [weak self] in
+            guard let self else { return }
+            self.isProbingSteamPlatforms = true
+            defer {
+                if self.steamPlatformProbeGeneration == generation {
+                    self.isProbingSteamPlatforms = false
+                }
+            }
+            var anyUpdated = false
+            for item in slice {
+                if Task.isCancelled { break }
+                guard let appID = item.game.steamAppID else { continue }
+                do {
+                    if let support = try await self.steamClient.fetchPlatformAvailability(appID: appID) {
+                        self.steamPlatformProbedAppIDs.insert(appID)
+                        let builds = support.buildVariants
+                        if !builds.isEmpty {
+                            self.steamPlatformUnavailableAppIDs.remove(appID)
+                            try? await repository.updateSupportedBuilds(gameID: item.id, builds: builds)
+                            anyUpdated = true
+                        } else {
+                            self.steamPlatformUnavailableAppIDs.insert(appID)
+                        }
+                    } else {
+                        // Store API succeeded but returned no Store listing (e.g., delisted/unlisted app).
+                        self.steamPlatformProbedAppIDs.insert(appID)
+                        self.steamPlatformUnavailableAppIDs.insert(appID)
+                    }
+                } catch {
+                    // Transient network/rate-limit error: leave unprobed so "Check More" can retry cleanly.
+                    continue
+                }
+            }
+            if anyUpdated && !Task.isCancelled && self.steamPlatformProbeGeneration == generation {
+                await self.reloadFromDatabase()
+            }
+        }
+    }
+
+    // MARK: - Live Runtime Update Checker, Uninstall/Reinstall & Background Auto-Installer
+
+    private func beginInstallProgress(key: String) -> Int {
+        let next = (activeRuntimeInstallGenerations[key] ?? 0) + 1
+        activeRuntimeInstallGenerations[key] = next
+        return next
+    }
+
+    private func publishInstallProgress(key: String, generation: Int, progress: RuntimeInstallProgress) {
+        guard activeRuntimeInstallGenerations[key] == generation else { return }
+        activeRuntimeInstalls[key] = progress
+    }
+
+    private func endInstallProgress(key: String, generation: Int) {
+        guard activeRuntimeInstallGenerations[key] == generation else { return }
+        activeRuntimeInstallGenerations[key] = generation + 1
+        activeRuntimeInstalls.removeValue(forKey: key)
+    }
+
+    private func catalogRuntimeID(for id: String) -> String {
+        switch id {
+        case RunnerID.retroArch.rawValue: return "retroarch"
+        case RunnerID.ppsspp.rawValue: return "ppsspp"
+        case RunnerID.dolphin.rawValue: return "dolphin"
+        case RunnerID.windowsProton.rawValue: return "proton-arm64"
+        default: return id
+        }
+    }
+
+    func checkAllRuntimeAndAppUpdates() async {
+        guard let runtimeUpdateService, !isCheckingRuntimeUpdates else { return }
+        isCheckingRuntimeUpdates = true
+        defer { isCheckingRuntimeUpdates = false }
+        await refreshRuntimes()
+        let updates = await runtimeUpdateService.checkAllUpdates(
+            appVersion: appVersionString,
+            summaries: runtimeSummaries,
+            depotDownloaderStatus: depotDownloaderStatus
+        )
+        runtimeUpdatesByID = updates
+        lastRuntimeUpdateCheckAt = Date()
+    }
+
+    func installOrUpdateRuntime(id: String) async -> String {
+        if let existingTask = inFlightRuntimeInstallTasks[id] {
+            return await existingTask.value
+        }
+        let task = Task<String, Never> { @MainActor [weak self] in
+            guard let self else { return "Runtime updater is unavailable." }
+            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: id) }
+            guard let runtimeUpdateService = self.runtimeUpdateService else {
+                return "Runtime updater is unavailable."
+            }
+            if self.runtimeUpdatesByID[id] == nil {
+                await self.checkAllRuntimeAndAppUpdates()
+            }
+            guard let info = self.runtimeUpdatesByID[id] else {
+                return "Could not resolve release metadata for \(id)."
+            }
+            let targetVersion: String
+            let targetURL: URL
+            let expectedSHA256: String?
+            switch info.state {
+            case let .installAvailable(ver, url?, _, sha), let .updateAvailable(ver, url?, _, sha):
+                targetVersion = ver
+                targetURL = url
+                expectedSHA256 = sha
+            case let .manualRecommendation(_, pageURL, note):
+                _ = await self.workspaceBridge.openURL(pageURL)
+                return note
+            case let .upToDate(ver):
+                return "\(info.displayName) is already up to date (\(ver))."
+            default:
+                return "No automatic installer is available for \(info.displayName)."
+            }
+
+            let catalogID = self.catalogRuntimeID(for: id)
+            let gen = self.beginInstallProgress(key: id)
+            defer { self.endInstallProgress(key: id, generation: gen) }
+
+            do {
+                _ = try await runtimeUpdateService.installManagedRuntime(
+                    id: catalogID,
+                    version: targetVersion,
+                    downloadURL: targetURL,
+                    expectedSHA256: expectedSHA256
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.publishInstallProgress(key: id, generation: gen, progress: progress)
+                    }
+                }
+                self.endInstallProgress(key: id, generation: gen)
+                await self.refreshRuntimes()
+                await self.refreshSingleRuntimeUpdateInfo(id: id)
+                return "Installed \(info.displayName) \(targetVersion)."
+            } catch {
+                self.endInstallProgress(key: id, generation: gen)
+                let msg = "Failed to install \(info.displayName): \(error.localizedDescription)"
+                self.errorMessage = msg
+                return msg
+            }
+        }
+        inFlightRuntimeInstallTasks[id] = task
+        return await task.value
+    }
+
+    /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `retroarch`, `ppsspp`, `dolphin`).
+    /// Never touches system `/Applications/*.app` installs and refuses while pinned by a running game session.
+    func uninstallRuntime(id: String) async -> String {
+        guard inFlightRuntimeInstallTasks[id] == nil else {
+            return "Wait for the current installation of \(id) to finish before uninstalling."
+        }
+        guard let runtimeManager else {
+            return "Runtime manager is unavailable."
+        }
+        let catalogID = catalogRuntimeID(for: id)
+        do {
+            try await runtimeManager.uninstallManagedRuntime(runtimeID: catalogID)
+            await refreshRuntimes()
+            await refreshSingleRuntimeUpdateInfo(id: id)
+            return "Uninstalled Lar-managed runtime (\(id))."
+        } catch {
+            let msg = "Could not uninstall \(id): \(error.localizedDescription)"
+            errorMessage = msg
+            return msg
+        }
+    }
+
+    /// Performs a safe, atomic A-to-Z reinstall of a Lar-managed runtime:
+    /// resolves upstream release metadata, downloads and verifies the replacement FIRST,
+    /// atomically swaps it into place (never deleting the working copy if offline/rate-limited/verification fails),
+    /// and prunes stale managed versions only after the fresh install succeeds.
+    func reinstallRuntime(id: String) async -> String {
+        guard id != RunnerID.windowsProton.rawValue && id != RunnerID.switchMetal.rawValue && id != RunnerID.nativeMacOS.rawValue else {
+            return "This runtime is managed outside Lar Games."
+        }
+        if let existingTask = inFlightRuntimeInstallTasks[id] {
+            return await existingTask.value
+        }
+        let task = Task<String, Never> { @MainActor [weak self] in
+            guard let self else { return "Runtime updater is unavailable." }
+            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: id) }
+            guard let runtimeUpdateService = self.runtimeUpdateService,
+                  let runtimeManager = self.runtimeManager else {
+                return "Runtime updater is unavailable."
+            }
+
+            let catalogID = self.catalogRuntimeID(for: id)
+            let gen = self.beginInstallProgress(key: id)
+            defer { self.endInstallProgress(key: id, generation: gen) }
+            self.publishInstallProgress(
+                key: id,
+                generation: gen,
+                progress: RuntimeInstallProgress(runtimeID: id, displayName: id, message: "Checking latest release for reinstall…", fractionCompleted: 0.05)
+            )
+
+            // Query upstream release metadata treating the runtime as absent so we always get the verified download URL + SHA-256.
+            let freshInfo: RuntimeUpdateInfo?
+            switch id {
+            case "depotdownloader-arm64":
+                freshInfo = await runtimeUpdateService.checkDepotDownloaderUpdate(status: .missing(guidance: ""))
+            case RunnerID.retroArch.rawValue:
+                freshInfo = await runtimeUpdateService.checkRetroArchUpdate(status: nil)
+            case RunnerID.ppsspp.rawValue:
+                freshInfo = await runtimeUpdateService.checkPPSSPPUpdate(status: nil)
+            case RunnerID.dolphin.rawValue:
+                freshInfo = await runtimeUpdateService.checkDolphinUpdate(status: nil)
+            default:
+                freshInfo = nil
+            }
+
+            guard let freshInfo,
+                  case let .installAvailable(targetVersion, targetURL?, _, expectedSHA256) = freshInfo.state else {
+                let reason: String
+                if case let .checkFailed(err) = freshInfo?.state {
+                    reason = err
+                } else if case let .manualRecommendation(_, _, note) = freshInfo?.state {
+                    reason = note
+                } else {
+                    reason = "Could not resolve verified upstream release for \(id). Your existing runtime was kept intact."
+                }
+                self.errorMessage = reason
+                return reason
+            }
+
+            do {
+                _ = try await runtimeUpdateService.installManagedRuntime(
+                    id: catalogID,
+                    version: targetVersion,
+                    downloadURL: targetURL,
+                    expectedSHA256: expectedSHA256
+                ) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.publishInstallProgress(key: id, generation: gen, progress: progress)
+                    }
+                }
+                // Only prune stale managed versions AFTER the fresh verified copy is live!
+                try? await runtimeManager.pruneStaleManagedVersions(runtimeID: catalogID, keeping: targetVersion)
+                self.endInstallProgress(key: id, generation: gen)
+                await self.refreshRuntimes()
+                await self.refreshSingleRuntimeUpdateInfo(id: id)
+                return "Reinstalled \(freshInfo.displayName) \(targetVersion)."
+            } catch {
+                self.endInstallProgress(key: id, generation: gen)
+                let msg = "Reinstall failed (existing runtime preserved): \(error.localizedDescription)"
+                self.errorMessage = msg
+                return msg
+            }
+        }
+        inFlightRuntimeInstallTasks[id] = task
+        return await task.value
+    }
+
+    private func refreshSingleRuntimeUpdateInfo(id: String) async {
+        guard let runtimeUpdateService else { return }
+        let updated: RuntimeUpdateInfo?
+        switch id {
+        case "depotdownloader-arm64":
+            updated = await runtimeUpdateService.checkDepotDownloaderUpdate(status: depotDownloaderStatus)
+        case RunnerID.retroArch.rawValue:
+            updated = await runtimeUpdateService.checkRetroArchUpdate(status: runtimeSummaries.first { $0.runnerID == .retroArch }?.status)
+        case RunnerID.ppsspp.rawValue:
+            updated = await runtimeUpdateService.checkPPSSPPUpdate(status: runtimeSummaries.first { $0.runnerID == .ppsspp }?.status)
+        case RunnerID.dolphin.rawValue:
+            updated = await runtimeUpdateService.checkDolphinUpdate(status: runtimeSummaries.first { $0.runnerID == .dolphin }?.status)
+        default:
+            updated = nil
+        }
+        if let updated {
+            runtimeUpdatesByID[id] = updated
+        }
+    }
+
+    @discardableResult
+    func ensureRetroArchCoreInstalled(for system: PlatformSystem) async -> String? {
+        guard let coreFilename = RetroArchRunner.coreFilename(for: system) else { return nil }
+        let key = "retroarch-core:\(coreFilename)"
+        if let existingTask = inFlightRuntimeInstallTasks[key] {
+            return await existingTask.value
+        }
+        let task = Task<String, Never> { @MainActor [weak self] in
+            guard let self else { return "" }
+            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: key) }
+            guard let runtimeUpdateService = self.runtimeUpdateService else { return "" }
+            let gen = self.beginInstallProgress(key: key)
+            defer { self.endInstallProgress(key: key, generation: gen) }
+            do {
+                _ = try await runtimeUpdateService.ensureRetroArchCore(for: system) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        self?.publishInstallProgress(key: key, generation: gen, progress: progress)
+                    }
+                }
+                self.endInstallProgress(key: key, generation: gen)
+                await self.refreshRuntimes()
+                return "Installed \(coreFilename)."
+            } catch {
+                self.endInstallProgress(key: key, generation: gen)
+                let msg = "Failed to install \(coreFilename): \(error.localizedDescription)"
+                self.errorMessage = msg
+                return msg
+            }
+        }
+        inFlightRuntimeInstallTasks[key] = task
+        return await task.value
+    }
+
+    /// Quietly ensures missing managed runtimes & libretro cores are installed in the background
+    /// for the systems the user plays (never auto-downloading Switch emulators — suggests MacGlantine instead).
+    /// All installs are deduplicated per runtime ID so concurrent triggers never race.
+    func autoInstallMissingDependenciesInBackground(
+        for systems: Set<PlatformSystem>,
+        includeWindowsSteam: Bool
+    ) async {
+        guard runtimeUpdateService != nil else { return }
+        await refreshRuntimes()
+
+        // 1. Ensure DepotDownloader if Steam / Windows games are used.
+        if includeWindowsSteam && !depotDownloaderStatus.isReady {
+            await refreshSingleRuntimeUpdateInfo(id: "depotdownloader-arm64")
+            if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID["depotdownloader-arm64"]?.state {
+                _ = await installOrUpdateRuntime(id: "depotdownloader-arm64")
+            }
+        }
+
+        // 2. Ensure RetroArch + missing libretro cores for any RetroArch systems the user has.
+        let retroSystems = systems.filter { RetroArchRunner.coreFilename(for: $0) != nil }
+        if !retroSystems.isEmpty {
+            let raReady = runtimeSummaries.first { $0.runnerID == .retroArch }?.status.isReady ?? false
+            if !raReady {
+                await refreshSingleRuntimeUpdateInfo(id: RunnerID.retroArch.rawValue)
+                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.retroArch.rawValue]?.state {
+                    _ = await installOrUpdateRuntime(id: RunnerID.retroArch.rawValue)
+                }
+            }
+            for sys in retroSystems {
+                await ensureRetroArchCoreInstalled(for: sys)
+            }
+        }
+
+        // 3. Ensure PPSSPP if PSP is present.
+        if systems.contains(.psp) {
+            let pspReady = runtimeSummaries.first { $0.runnerID == .ppsspp }?.status.isReady ?? false
+            if !pspReady {
+                await refreshSingleRuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue)
+                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.ppsspp.rawValue]?.state {
+                    _ = await installOrUpdateRuntime(id: RunnerID.ppsspp.rawValue)
+                }
+            }
+        }
+
+        // 4. Ensure Dolphin if GameCube or Wii is present.
+        if systems.contains(.gameCube) || systems.contains(.wii) {
+            let dolphinReady = runtimeSummaries.first { $0.runnerID == .dolphin }?.status.isReady ?? false
+            if !dolphinReady {
+                await refreshSingleRuntimeUpdateInfo(id: RunnerID.dolphin.rawValue)
+                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.dolphin.rawValue]?.state {
+                    _ = await installOrUpdateRuntime(id: RunnerID.dolphin.rawValue)
+                }
+            }
+        }
+
+        await refreshRuntimes()
     }
 
     func refreshArtworkCacheUsage() async {
@@ -1238,6 +2082,10 @@ final class AppState {
 
     func clearArtworkCache() async {
         guard let artworkManager else { return }
+        backgroundArtworkTask?.cancel()
+        backgroundArtworkProgressText = nil
+        suppressAutoHydrationAfterClear = true
+        artworkHydrationAttemptedGameIDs.removeAll()
         do {
             try await artworkManager.clearAutomatedCache()
             await reloadFromDatabase()
@@ -1249,6 +2097,8 @@ final class AppState {
 
     func hydrateClearedRemoteArtwork() async -> Int {
         guard let artworkManager else { return 0 }
+        suppressAutoHydrationAfterClear = false
+        artworkHydrationAttemptedGameIDs.removeAll()
         isHydratingArtwork = true
         defer { isHydratingArtwork = false }
         let restored = await artworkManager.hydrateClearedRemoteArtwork()
@@ -1265,7 +2115,7 @@ final class AppState {
 
     var discoveredPlatforms: [(system: PlatformSystem, count: Int)] {
         var counts: [PlatformSystem: Int] = [:]
-        for item in games {
+        for item in visibleLibraryGames {
             counts[item.game.platformSystem, default: 0] += 1
         }
         return counts
@@ -1276,17 +2126,20 @@ final class AppState {
     // MARK: - Unified Achievements Actions
 
     func refreshAchievementsFromDB() async {
+        let epoch = achievementsAccountEpoch
         if let achievementsService {
             raSession = await achievementsService.currentRetroAchievementsSession()
         }
+        guard epoch == achievementsAccountEpoch else { return }
         guard let repository else { return }
         let steamAcct = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         let raAcct = raSession?.username
-        let activeSteam: String? = (hasSteamWebAPIKey && !steamAcct.isEmpty) ? steamAcct : nil
+        let activeSteam: String? = (isSteamConnected && !steamAcct.isEmpty) ? steamAcct : nil
         if activeSteam == nil && raAcct == nil {
             self.achievementFeed = []
             self.achievementKPIs = AchievementKPIs()
             self.achievementSummariesByGameID = [:]
+            self.gameAchievementsByGameID = [:]
             return
         }
         do {
@@ -1303,9 +2156,13 @@ final class AppState {
                 steamAccountID: activeSteam,
                 raAccountID: raAcct
             )
-            self.achievementFeed = try await feed
-            self.achievementKPIs = try await kpis
-            self.achievementSummariesByGameID = try await summaries
+            let loadedFeed = try await feed
+            let loadedKPIs = try await kpis
+            let loadedSummaries = try await summaries
+            guard epoch == achievementsAccountEpoch else { return }
+            self.achievementFeed = loadedFeed
+            self.achievementKPIs = loadedKPIs
+            self.achievementSummariesByGameID = loadedSummaries
         } catch {
             self.achievementStatusMessage = "Could not load achievements: \(error.localizedDescription)"
         }
@@ -1322,10 +2179,12 @@ final class AppState {
                 webAPIKey: webAPIKey
             )
             raSession = info
-            providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
-            credentialsRevision += 1
-            achievementStatusMessage = "Signed in to RetroAchievements as \(info.username)."
+            refreshCredentialState()
+            achievementStatusMessage = "Signed in to RetroAchievements as \(info.username). Syncing achievements…"
             await refreshAchievementsFromDB()
+            Task { [weak self] in
+                await self?.syncAllAchievements()
+            }
             return nil
         } catch {
             return error.localizedDescription
@@ -1351,6 +2210,9 @@ final class AppState {
     }
 
     func signOutRetroAchievements() {
+        achievementsAccountEpoch += 1
+        gameAchievementsByGameID.removeAll()
+        gameAchievementErrorByGameID.removeAll()
         Task {
             guard let achievementsService else { return }
             try? await achievementsService.signOutRetroAchievements()
@@ -1363,21 +2225,48 @@ final class AppState {
     }
 
     func syncAllAchievements() async {
-        guard let achievementsService, !isSyncingAchievements else { return }
+        guard let achievementsService else { return }
+        if isSyncingAchievements {
+            needsResyncAchievements = true
+            return
+        }
         isSyncingAchievements = true
         defer { isSyncingAchievements = false }
-        let summary = await achievementsService.syncAll(games: games, steamID64: steamID64)
-        await reloadFromDatabase()
-        await refreshAchievementsFromDB()
-        var parts: [String] = []
-        if summary.steamGamesSynced > 0 { parts.append("\(summary.steamGamesSynced) Steam") }
-        if summary.raGamesSynced > 0 { parts.append("\(summary.raGamesSynced) RetroAchievements") }
-        if parts.isEmpty {
-            achievementStatusMessage = summary.warnings.first ?? "Sync completed with no new achievements found."
-        } else {
-            let promo = summary.promotedROMsCount > 0 ? " (\(summary.promotedROMsCount) ROM hash promoted)" : ""
-            achievementStatusMessage = "Synced \(summary.totalAchievementsUpserted) achievements across \(parts.joined(separator: " + "))\(promo)."
-        }
+
+        repeat {
+            needsResyncAchievements = false
+            let epoch = achievementsAccountEpoch
+            let trimmedSteam = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedSteam.isEmpty && hasSteamQRSession {
+                switch await achievementsService.resolveSteamCredentialResult(steamID64: trimmedSteam) {
+                case .sessionExpired:
+                    if epoch == achievementsAccountEpoch {
+                        steamSessionExpired = true
+                    }
+                case .available:
+                    if epoch == achievementsAccountEpoch {
+                        steamSessionExpired = false
+                    }
+                case .temporarilyUnavailable, .notSignedIn:
+                    break
+                }
+            }
+            let summary = await achievementsService.syncAll(games: games, steamID64: steamID64)
+            guard epoch == achievementsAccountEpoch else {
+                continue
+            }
+            await reloadFromDatabase()
+            await refreshAchievementsFromDB()
+            var parts: [String] = []
+            if summary.steamGamesSynced > 0 { parts.append("\(summary.steamGamesSynced) Steam") }
+            if summary.raGamesSynced > 0 { parts.append("\(summary.raGamesSynced) RetroAchievements") }
+            if parts.isEmpty {
+                achievementStatusMessage = summary.warnings.first ?? "Sync completed with no new achievements found."
+            } else {
+                let promo = summary.promotedROMsCount > 0 ? " (\(summary.promotedROMsCount) ROM hash promoted)" : ""
+                achievementStatusMessage = "Synced \(summary.totalAchievementsUpserted) achievements across \(parts.joined(separator: " + "))\(promo)."
+            }
+        } while needsResyncAchievements
     }
 
     // MARK: - Safe Unified Save Vault Actions
@@ -1615,6 +2504,65 @@ final class AppState {
         saveVaultRefreshToken += 1
     }
 
+    /// Loads per-game achievements & session history for `GameDetailView`, triggering an on-demand
+    /// achievement fetch if the user is signed in and this game has not been synced yet.
+    func loadGameDetailsData(for libraryGame: LibraryGame, forceSyncAchievements: Bool = false) async {
+        guard let repository else { return }
+        let epoch = achievementsAccountEpoch
+        let steamAcct = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeSteam: String? = (isSteamConnected && !steamAcct.isEmpty) ? steamAcct : nil
+        let raAcct = raSession?.username
+
+        if let sessions = try? await repository.fetchPlaySessions(gameID: libraryGame.id) {
+            gameSessionsByGameID[libraryGame.id] = sessions
+        }
+        if activeSteam != nil || raAcct != nil {
+            if let existing = try? await repository.fetchAchievements(
+                forGameID: libraryGame.id,
+                steamAccountID: activeSteam,
+                raAccountID: raAcct
+            ) {
+                guard epoch == achievementsAccountEpoch else { return }
+                gameAchievementsByGameID[libraryGame.id] = existing
+                let shouldFetch: Bool = forceSyncAchievements || existing.isEmpty
+                let canSyncThisGame = (libraryGame.game.source == .steam && activeSteam != nil)
+                    || (libraryGame.game.source == .rom && raAcct != nil && RetroAchievementsHasher.supports(system: libraryGame.game.platformSystem))
+                if shouldFetch && canSyncThisGame, let achievementsService, !syncingSingleGameIDs.contains(libraryGame.id) {
+                    syncingSingleGameIDs.insert(libraryGame.id)
+                    defer { syncingSingleGameIDs.remove(libraryGame.id) }
+                    gameAchievementErrorByGameID.removeValue(forKey: libraryGame.id)
+                    let outcome = await achievementsService.syncSingleGameDetailed(libraryGame, steamID64: steamID64)
+                    guard epoch == achievementsAccountEpoch else { return }
+                    if outcome.sessionExpired {
+                        steamSessionExpired = true
+                    }
+                    if let errMsg = outcome.errorMessage {
+                        gameAchievementErrorByGameID[libraryGame.id] = errMsg
+                    }
+                    if let updated = try? await repository.fetchAchievements(
+                        forGameID: libraryGame.id,
+                        steamAccountID: activeSteam,
+                        raAccountID: raAcct
+                    ) {
+                        guard epoch == achievementsAccountEpoch else { return }
+                        gameAchievementsByGameID[libraryGame.id] = updated
+                    }
+                    await refreshAchievementsFromDB()
+                }
+            }
+        } else {
+            gameAchievementsByGameID[libraryGame.id] = []
+        }
+    }
+
+    private func handleSessionFinished(_ session: PlaySessionRecord) async {
+        await reloadFromDatabase()
+        await capturePostExitSnapshot(for: session)
+        if let updatedGame = games.first(where: { $0.id == session.gameID }) {
+            await loadGameDetailsData(for: updatedGame, forceSyncAchievements: true)
+        }
+    }
+
     private func capturePostExitSnapshot(for session: PlaySessionRecord) async {
         guard let saveVaultManager,
               let libraryGame = games.first(where: { $0.id == session.gameID }) else { return }
@@ -1636,8 +2584,21 @@ final class AppState {
         }
     }
 
+    /// Games displayed in Couch Mode: uses `filteredGames` when on a library shelf, or falls back to
+    /// the full playable library (installed first, then recently played / title) when invoked from
+    /// Home, Systems, Achievements, Save Vault, or Runtimes so Couch Mode never opens empty!
+    var couchModeGames: [LibraryGame] {
+        let filtered = filteredGames
+        if !filtered.isEmpty { return filtered }
+        return LibraryGame.couchModeFallbackGames(
+            in: games,
+            activeSteamID64: steamID64,
+            isSteamConnected: isSteamConnected
+        )
+    }
+
     var filteredGames: [LibraryGame] {
-        var list = games
+        var list = visibleLibraryGames
 
         switch selectedSection {
         case .allGames:
@@ -1646,9 +2607,11 @@ final class AppState {
             list = list.filter { $0.lastPlayedAt != nil }
         case .favorites:
             list = list.filter { $0.game.isFavorite }
+        case .steamLibrary:
+            list = list.filter { $0.game.source == .steam }
         case let .platform(system):
             list = list.filter { $0.game.platformSystem == system }
-        case .achievements, .saveVault, .runtimes:
+        case .home, .systems, .achievements, .saveVault, .runtimes:
             return []
         }
 
@@ -1689,12 +2652,23 @@ final class AppState {
 
     static func formatPlaytime(seconds: Int) -> String {
         guard seconds > 0 else { return "Unplayed" }
+        if seconds < 60 {
+            return "< 1m"
+        }
         let hours = seconds / 3600
         let minutes = (seconds % 3600) / 60
         if hours > 0 {
             return minutes > 0 ? "\(hours)h \(minutes)m" : "\(hours)h"
         }
-        return "\(max(1, minutes))m"
+        return "\(minutes)m"
+    }
+
+    static func formatSessionDuration(seconds: Int) -> String {
+        guard seconds > 0 else { return "0s" }
+        if seconds < 60 {
+            return "\(seconds)s"
+        }
+        return formatPlaytime(seconds: seconds)
     }
 
     static func formatByteCount(_ bytes: Int64) -> String {

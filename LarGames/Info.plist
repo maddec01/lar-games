@@ -38,5 +38,9 @@
 	<string>https://github.com/maddec01/lar-games/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string></string>
+	<key>ScreenScraperDevID</key>
+	<string></string>
+	<key>ScreenScraperDevPassword</key>
+	<string></string>
 </dict>
 </plist>
