@@ -886,4 +886,44 @@ struct ArtworkSystemTests {
         #expect(ConsoleArtPackResolver.iconPath(for: .psp, in: packDir.path) == nil)
         #expect(ConsoleArtPackResolver.iconPath(for: .n64, in: packDir.path) == nil)
     }
+
+    @Test("scrapeCoverOnly distinguishes transient network failures from definitive 404 not-found and success")
+    func scrapeCoverOnlyTransientVsDefinitiveOutcomes() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lar-cover-outcomes-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let db = try SQLiteDatabase(path: dir.appendingPathComponent("lib.sqlite").path)
+        let repo = LibraryRepository(database: db)
+        let cache = ArtworkDiskCache(rootDirectory: dir.appendingPathComponent("Cache", isDirectory: true))
+        let item = DiscoveredGameItem(
+            canonicalKey: "steam:1145360", title: "Hades", source: .steam, platformSystem: .macOS,
+            steamAppID: 1145360, buildVariant: .macOS, installOwner: .steam, installPath: "/Steam/common/Hades"
+        )
+        try await repo.reconcileDiscoveredItems([item])
+        let game = try #require(try await repo.fetchLibraryGames().first)
+        let configs = [ArtworkProviderConfig(providerID: .steamCDN, isEnabled: true)]
+
+        // 1. Offline / URLError -> MUST return `.transientFailure` so AppState retries when online!
+        let offlineHTTP = MockArtworkHTTPClient { _ in throw URLError(.notConnectedToInternet) }
+        let offlineMgr = ArtworkManager(repository: repo, cache: cache, secrets: InMemorySecretStore(), httpClient: offlineHTTP, providers: [SteamCDNArtworkProvider()])
+        #expect(await offlineMgr.scrapeCoverOnly(for: game, configs: configs) == .transientFailure)
+
+        // 2. Definitive 404 -> MUST return `.definitiveNotFound`
+        let notFoundHTTP = MockArtworkHTTPClient { _ in ArtworkHTTPResponse(statusCode: 404) }
+        let notFoundMgr = ArtworkManager(repository: repo, cache: cache, secrets: InMemorySecretStore(), httpClient: notFoundHTTP, providers: [SteamCDNArtworkProvider()])
+        #expect(await notFoundMgr.scrapeCoverOnly(for: game, configs: configs) == .definitiveNotFound)
+
+        // 3. HTTP 200 valid PNG -> MUST return `.updated`
+        let validPNG = makeTestPNG(width: 600, height: 900, opaque: true)
+        let okHTTP = MockArtworkHTTPClient { req in
+            if req.url?.absoluteString.contains("library_600x900_2x.jpg") == true {
+                return ArtworkHTTPResponse(statusCode: 200, headers: ["Content-Type": "image/png"], data: req.httpMethod == "HEAD" ? Data() : validPNG)
+            }
+            return ArtworkHTTPResponse(statusCode: 404)
+        }
+        let okMgr = ArtworkManager(repository: repo, cache: cache, secrets: InMemorySecretStore(), httpClient: okHTTP, providers: [SteamCDNArtworkProvider()])
+        #expect(await okMgr.scrapeCoverOnly(for: game, configs: configs) == .updated)
+    }
 }

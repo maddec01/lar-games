@@ -59,19 +59,35 @@ public struct HostCapabilities: Sendable, Equatable {
     }
 }
 
-/// Canonical local storage paths under `~/Library/Application Support/Lar Games/`.
-/// SQLite and recovery journals remain strictly local (never placed in iCloud Drive).
+/// Canonical local storage paths under `~/Library/Application Support/Lar Games/` with optional
+/// portable/custom root for managed runtimes & RetroArch cores (e.g. an external SSD `/Volumes/MySSD/LarGames`).
+/// SQLite and recovery journals always remain strictly local (never placed in iCloud Drive).
 public struct LarGamesPaths: Sendable, Equatable {
     public let applicationSupportRoot: URL
+    /// Optional portable/custom root folder for runtimes (`<root>/Runtimes`) and RetroArch cores (`<root>/Cores`).
+    /// When set on a portable drive, plugging that drive into another Mac makes all installed emulators and cores
+    /// immediately playable with zero re-downloading.
+    public let customRuntimesRoot: URL?
 
-    public init(applicationSupportRoot: URL) {
+    public init(applicationSupportRoot: URL, customRuntimesRoot: URL? = nil) {
         self.applicationSupportRoot = applicationSupportRoot
+        self.customRuntimesRoot = customRuntimesRoot
     }
 
-    public static func defaultLocal(fileManager: FileManager = .default) -> LarGamesPaths {
+    public static func defaultLocal(
+        customRuntimesRoot: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> LarGamesPaths {
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        return LarGamesPaths(applicationSupportRoot: base.appendingPathComponent("Lar Games", isDirectory: true))
+        return LarGamesPaths(
+            applicationSupportRoot: base.appendingPathComponent("Lar Games", isDirectory: true),
+            customRuntimesRoot: customRuntimesRoot
+        )
+    }
+
+    public func withCustomRuntimesRoot(_ root: URL?) -> LarGamesPaths {
+        LarGamesPaths(applicationSupportRoot: applicationSupportRoot, customRuntimesRoot: root)
     }
 
     /// Strictly local SQLite WAL database path.
@@ -79,8 +95,45 @@ public struct LarGamesPaths: Sendable, Equatable {
         applicationSupportRoot.appendingPathComponent("library.sqlite", isDirectory: false)
     }
 
+    public var isUsingCustomRuntimesRoot: Bool {
+        customRuntimesRoot != nil
+    }
+
+    /// Returns `true` if using local storage OR if the configured portable drive/volume is currently mounted.
+    public var isCustomRuntimesRootAvailable: Bool {
+        guard let root = customRuntimesRoot else { return true }
+        let path = root.standardizedFileURL.path
+        if path.hasPrefix("/Volumes/") {
+            let comps = path.split(separator: "/", omittingEmptySubsequences: true)
+            if comps.count >= 2 {
+                let volumePath = "/\(comps[0])/\(comps[1])"
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: volumePath, isDirectory: &isDir) && isDir.boolValue
+            }
+        }
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isDir) {
+            return isDir.boolValue
+        }
+        let parent = root.deletingLastPathComponent().path
+        return FileManager.default.fileExists(atPath: parent, isDirectory: &isDir) && isDir.boolValue
+    }
+
     public var runtimesDirectory: URL {
-        applicationSupportRoot.appendingPathComponent("Runtimes", isDirectory: true)
+        if let customRuntimesRoot {
+            return customRuntimesRoot.appendingPathComponent("Runtimes", isDirectory: true)
+        }
+        return applicationSupportRoot.appendingPathComponent("Runtimes", isDirectory: true)
+    }
+
+    /// Managed RetroArch cores directory: `<customRuntimesRoot>/Cores` when portable mode is active,
+    /// otherwise `~/Library/Application Support/RetroArch/cores`.
+    public var retroArchCoresDirectory: URL {
+        if let customRuntimesRoot {
+            return customRuntimesRoot.appendingPathComponent("Cores", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
     }
 
     public var prefixesDirectory: URL {

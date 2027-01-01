@@ -337,6 +337,100 @@ public actor ArtworkManager {
         return nil
     }
 
+    public enum CoverHydrationOutcome: Sendable, Equatable {
+        case updated
+        case definitiveNotFound
+        case transientFailure
+    }
+
+    /// Fast single-slot cover hydration for startup scans: fetches ONLY `.cover`, stops on the
+    /// first working provider candidate (skipping hero/logo/icon until Game Details is opened),
+    /// and distinguishes definitive not-found from transient network/HTTP errors so offline launches
+    /// NEVER permanently suppress cover hydration.
+    public func scrapeCoverOnly(
+        for game: LibraryGame,
+        configs: [ArtworkProviderConfig]
+    ) async -> CoverHydrationOutcome {
+        if let existing = game.artwork[.cover] {
+            if existing.isUserOverride { return .definitiveNotFound }
+            if let rel = existing.localCachePath, !rel.isEmpty {
+                let abs = cache.rootDirectory.appendingPathComponent(rel).path
+                if FileManager.default.fileExists(atPath: abs) {
+                    return .definitiveNotFound
+                }
+            }
+            if let src = existing.sourceURL, src.hasPrefix("/"),
+               FileManager.default.fileExists(atPath: src) {
+                return .definitiveNotFound
+            }
+        }
+
+        let ordered = ArtworkProviderConfig.reconciled(configs)
+            .filter(\.isEnabled)
+
+        var sawTransientError = false
+
+        for cfg in ordered {
+            guard let provider = providersByID[cfg.providerID],
+                  provider.isAvailable(secrets: secrets)
+            else { continue }
+
+            // Fast path for Steam CDN covers: stop on the very first reachable variant.
+            if cfg.providerID == .steamCDN, let appID = game.game.steamAppID {
+                let base = "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/\(appID)"
+                for (path, label, w, h) in [
+                    ("library_600x900_2x.jpg", "Vertical Cover (2x)", 600, 900),
+                    ("library_capsule.jpg", "Library Capsule", 600, 900),
+                    ("header.jpg", "Header Banner", 460, 215),
+                ] {
+                    guard let url = URL(string: "\(base)/\(path)") else { continue }
+                    let candidate = ArtworkCandidate(
+                        providerID: .steamCDN,
+                        slot: .cover,
+                        source: .remoteURL(url),
+                        previewURL: url,
+                        label: label,
+                        width: w,
+                        height: h
+                    )
+                    do {
+                        _ = try await applyCandidate(candidate, for: game, isUserOverride: false)
+                        return .updated
+                    } catch let ArtworkHTTPError.httpStatus(code, _) where code == 404 || code == 410 {
+                        continue
+                    } catch {
+                        sawTransientError = true
+                    }
+                }
+                continue
+            }
+
+            do {
+                let candidates = try await provider.candidates(
+                    for: game,
+                    slot: .cover,
+                    secrets: secrets,
+                    httpClient: httpClient
+                )
+                for candidate in candidates {
+                    do {
+                        _ = try await applyCandidate(candidate, for: game, isUserOverride: false)
+                        return .updated
+                    } catch let ArtworkHTTPError.httpStatus(code, _) where code == 404 || code == 410 {
+                        continue
+                    } catch {
+                        sawTransientError = true
+                    }
+                }
+            } catch let ArtworkHTTPError.httpStatus(code, _) where code == 404 || code == 410 {
+                continue
+            } catch {
+                sawTransientError = true
+            }
+        }
+        return sawTransientError ? .transientFailure : .definitiveNotFound
+    }
+
     /// Scrapes all four artwork slots (`cover`, `hero`, `logo`, `icon`) for a game using enabled providers
     /// in priority order. Always preserves `is_user_override = true` slots.
     public func scrapeAllSlots(
