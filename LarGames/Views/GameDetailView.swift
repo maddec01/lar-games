@@ -773,11 +773,33 @@ struct GameDetailView: View {
                 }
                 .padding(.bottom, 16)
 
+                let vaultSummary = appState.saveSnapshotCountsByGameID[libraryGame.id]
+                let vaultValue: String = {
+                    guard let s = vaultSummary, s.count > 0 else { return "Ready" }
+                    return s.count == 1 ? "1 Snapshot" : "\(s.count) Snapshots"
+                }()
+                let vaultCaption: String = {
+                    if let latest = vaultSummary?.latestAt {
+                        return "Latest \(latest.formatted(date: .abbreviated, time: .shortened))"
+                    }
+                    return "Auto-snapshots on exit"
+                }()
                 detailMetric(
                     label: "SAVE VAULT",
-                    value: "Not Configured",
-                    caption: "Automatic snapshots coming soon"
+                    value: vaultValue,
+                    caption: vaultCaption
                 )
+
+                if let achSummary = appState.achievementSummariesByGameID[libraryGame.id], achSummary.totalCount > 0 {
+                    detailMetric(
+                        label: "ACHIEVEMENTS",
+                        value: "\(achSummary.unlockedCount) / \(achSummary.totalCount)",
+                        caption: achSummary.hardcoreCount > 0
+                            ? "\(achSummary.hardcoreCount) Hardcore"
+                            : "\(Int((achSummary.completionFraction * 100).rounded()))% complete"
+                    )
+                }
+
                 detailMetric(
                     label: "SOURCE",
                     value: sourceMetricValue,

@@ -6,6 +6,7 @@ import LarGamesCore
 final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Sendable {
     private let lock = NSLock()
     private var tokens: [NSObjectProtocol] = []
+    private var volumeMountToken: NSObjectProtocol?
 
     deinit {
         let center = NSWorkspace.shared.notificationCenter
@@ -14,6 +15,10 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
                 center.removeObserver(token)
             }
             tokens.removeAll()
+            if let volumeMountToken {
+                center.removeObserver(volumeMountToken)
+                self.volumeMountToken = nil
+            }
         }
     }
 
@@ -91,6 +96,25 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
                     center.removeObserver(existing)
                 }
                 tokens = [launchToken, termToken, sleepToken, wakeToken]
+            }
+        }
+    }
+
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async {
+        await MainActor.run {
+            let center = NSWorkspace.shared.notificationCenter
+            let mountToken = center.addObserver(
+                forName: NSWorkspace.didMountNotification,
+                object: nil,
+                queue: nil
+            ) { _ in
+                onVolumeMounted()
+            }
+            lock.withLock {
+                if let existing = volumeMountToken {
+                    center.removeObserver(existing)
+                }
+                volumeMountToken = mountToken
             }
         }
     }

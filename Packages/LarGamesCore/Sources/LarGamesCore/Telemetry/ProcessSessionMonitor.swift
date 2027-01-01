@@ -14,6 +14,11 @@ public protocol WorkspaceSessionBridge: Sendable {
         onSystemWillSleep: @escaping @Sendable (_ at: Date) -> Void,
         onSystemDidWake: @escaping @Sendable (_ at: Date) -> Void
     ) async
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async
+}
+
+public extension WorkspaceSessionBridge {
+    func installVolumeMountObserver(onVolumeMounted: @escaping @Sendable () -> Void) async {}
 }
 
 /// No-op headless workspace bridge used in pure Core unit tests.
@@ -160,6 +165,7 @@ public actor ProcessSessionMonitor {
     private let workspace: any WorkspaceSessionBridge
     private let nowProvider: @Sendable () -> Date
     private let onSessionChange: (@Sendable () -> Void)?
+    private let onSessionFinished: (@Sendable (PlaySessionRecord) -> Void)?
 
     private struct TrackedSession {
         var record: PlaySessionRecord
@@ -167,17 +173,28 @@ public actor ProcessSessionMonitor {
         var exitSource: (any DispatchSourceProcess)?
         var ephemeralDir: URL?
         var wineserverPath: String?
+        var lockedCanonicalRoots: [String] = []
         var uiDismissedLaunchBanner: Bool = false
         var sleepStartedAt: Date?
+    }
+
+    private struct ExternalLockRecord {
+        let ownerID: String
+        let gameID: String
+        let canonicalRoots: [String]
+        let isPendingRecovery: Bool
     }
 
     private var activeSessions: [String: TrackedSession] = [:] // keyed by sessionID
     private var gameLocks: [String: String] = [:] // gameID -> sessionID
     private var saveContainerLocks: [String: Set<String>] = [:] // canonicalSaveRoot -> set of sessionIDs
+    private var externalLocks: [String: ExternalLockRecord] = [:] // ownerID -> external Save Vault / recovery lock
+    private var globalVaultRecoveryBarrierReason: String?
     private var observersInstalled = false
     private var lastWakeTimestamp: Date?
     private var startupReconcileState: ReconcileState = .notStarted
     private var reconcileWaiters: [CheckedContinuation<Void, Never>] = []
+    private var preLaunchRecoveryHook: (@Sendable () async -> Void)?
 
     private enum ReconcileState {
         case notStarted
@@ -191,7 +208,8 @@ public actor ProcessSessionMonitor {
         paths: LarGamesPaths = .defaultLocal(),
         workspace: any WorkspaceSessionBridge = HeadlessWorkspaceBridge(),
         nowProvider: @escaping @Sendable () -> Date = { Date() },
-        onSessionChange: (@Sendable () -> Void)? = nil
+        onSessionChange: (@Sendable () -> Void)? = nil,
+        onSessionFinished: (@Sendable (PlaySessionRecord) -> Void)? = nil
     ) {
         self.repository = repository
         self.runtimeManager = runtimeManager
@@ -199,6 +217,7 @@ public actor ProcessSessionMonitor {
         self.workspace = workspace
         self.nowProvider = nowProvider
         self.onSessionChange = onSessionChange
+        self.onSessionFinished = onSessionFinished
     }
 
     /// Installs event-driven `NSWorkspace` observers (app launch/terminate + system sleep/wake)
@@ -275,15 +294,16 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
+                    let lockedRoots = acquireLocks(for: updated)
                     let tracked = TrackedSession(
                         record: updated,
                         process: nil,
                         exitSource: nil,
                         ephemeralDir: ephemeralDirIfExists(sessionID: session.id),
-                        wineserverPath: resolvedWS
+                        wineserverPath: resolvedWS,
+                        lockedCanonicalRoots: lockedRoots
                     )
                     activeSessions[session.id] = tracked
-                    acquireLocks(for: updated)
                     if let pinned = updated.pinnedRuntimePath {
                         await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
                     }
@@ -333,14 +353,15 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
+                    let lockedRoots = acquireLocks(for: updated)
                     let tracked = TrackedSession(
                         record: updated,
                         process: nil,
                         exitSource: nil,
-                        ephemeralDir: ephemeralDirIfExists(sessionID: session.id)
+                        ephemeralDir: ephemeralDirIfExists(sessionID: session.id),
+                        lockedCanonicalRoots: lockedRoots
                     )
                     activeSessions[session.id] = tracked
-                    acquireLocks(for: updated)
                     if let pinned = updated.pinnedRuntimePath {
                         await runtimeManager.pinRuntimePath(pinned, sessionID: updated.id)
                     }
@@ -364,14 +385,18 @@ public actor ProcessSessionMonitor {
                         pidStartTime: updated.trackedPIDStartTime,
                         now: nowProvider()
                     )
-                    activeSessions[updated.id] = TrackedSession(record: updated)
-                    acquireLocks(for: updated)
+                    let lockedRoots = acquireLocks(for: updated)
+                    activeSessions[updated.id] = TrackedSession(record: updated, lockedCanonicalRoots: lockedRoots)
                 } else if session.launchStrategy == .steamHandoff && session.status == .launching {
                     // Ambiguous steam:// handoff after restart (cold Steam start may still launch game):
                     // keep save-protection locks until app launches+exits OR user explicitly confirms cancel!
                     aliveSessionIDs.insert(session.id)
-                    activeSessions[session.id] = TrackedSession(record: session, uiDismissedLaunchBanner: true)
-                    acquireLocks(for: session)
+                    let lockedRoots = acquireLocks(for: session)
+                    activeSessions[session.id] = TrackedSession(
+                        record: session,
+                        lockedCanonicalRoots: lockedRoots,
+                        uiDismissedLaunchBanner: true
+                    )
                 } else {
                     await finalizeDeadSessionOnStartup(session)
                 }
@@ -415,10 +440,12 @@ public actor ProcessSessionMonitor {
     }
 
     public func isGameLocked(_ gameID: String) -> Bool {
-        gameLocks[gameID] != nil
+        if gameLocks[gameID] != nil { return true }
+        return externalLocks.values.contains { $0.gameID == gameID }
     }
 
-    /// Symlink-resolved, ancestor/descendant-aware save container lock check.
+    /// Symlink-resolved, ancestor/descendant-aware save container lock check covering both active sessions
+    /// and Save Vault / crash-recovery external locks.
     public func isSaveContainerLocked(_ path: String) -> Bool {
         let candidate = Self.canonicalLockPath(path)
         for (lockedRoot, owners) in saveContainerLocks where !owners.isEmpty {
@@ -426,20 +453,116 @@ public actor ProcessSessionMonitor {
                 return true
             }
         }
+        for ext in externalLocks.values {
+            for lockedRoot in ext.canonicalRoots where Self.pathsOverlap(candidate, lockedRoot) {
+                return true
+            }
+        }
         return false
+    }
+
+    /// Acquires an exclusive Save Vault or deferred crash-recovery lock on `gameID` and every canonical
+    /// save root path, guaranteeing mutual exclusion with active game launches and sibling shared containers.
+    public func acquireExternalLock(
+        ownerID: String,
+        gameID: String,
+        protectedSaveRoots: [String],
+        isPendingRecovery: Bool = false
+    ) async throws {
+        if startupReconcileState != .completed {
+            await startupReconcile()
+        }
+        if externalLocks[ownerID] != nil {
+            return
+        }
+        if !isPendingRecovery, let barrier = globalVaultRecoveryBarrierReason {
+            throw RunnerError.saveContainerLocked(path: barrier)
+        }
+        if isGameLocked(gameID) {
+            throw RunnerError.gameAlreadyRunning(gameID: gameID)
+        }
+        let canonical = protectedSaveRoots.map(Self.canonicalLockPath)
+        for root in canonical {
+            if isSaveContainerLocked(root) {
+                throw RunnerError.saveContainerLocked(path: root)
+            }
+        }
+        externalLocks[ownerID] = ExternalLockRecord(
+            ownerID: ownerID,
+            gameID: gameID,
+            canonicalRoots: canonical,
+            isPendingRecovery: isPendingRecovery
+        )
+        onSessionChange?()
+    }
+
+    public func setPreLaunchRecoveryHook(_ hook: (@Sendable () async -> Void)?) {
+        self.preLaunchRecoveryHook = hook
+    }
+
+    public func releaseExternalLock(ownerID: String) {
+        if externalLocks.removeValue(forKey: ownerID) != nil {
+            onSessionChange?()
+        }
+    }
+
+    /// Atomically upgrades an existing external lock reservation into a persistent pending-recovery lock
+    /// in a single actor turn (ZERO unlocked gap where a competing launch or vault op could slip in!).
+    public func upgradeExternalLockToPendingRecovery(
+        fromOwnerID: String,
+        toOwnerID: String,
+        gameID: String,
+        protectedSaveRoots: [String]
+    ) {
+        externalLocks.removeValue(forKey: fromOwnerID)
+        externalLocks[toOwnerID] = ExternalLockRecord(
+            ownerID: toOwnerID,
+            gameID: gameID,
+            canonicalRoots: protectedSaveRoots.map(Self.canonicalLockPath),
+            isPendingRecovery: true
+        )
+        onSessionChange?()
+    }
+
+    public func pendingRecoveryLockedGameIDs() -> Set<String> {
+        Set(externalLocks.values.filter(\.isPendingRecovery).map(\.gameID))
+    }
+
+    public func pendingRecoveryLockOwners() -> Set<String> {
+        Set(externalLocks.values.filter(\.isPendingRecovery).map(\.ownerID))
+    }
+
+    /// Sets or clears a global vault-recovery barrier (e.g. when a corrupted `.applying` journal
+    /// cannot even identify its target `gameID`, pausing all launches and vault mutations safely).
+    public func setGlobalVaultRecoveryBarrier(_ reason: String?) {
+        if globalVaultRecoveryBarrierReason != reason {
+            globalVaultRecoveryBarrierReason = reason
+            onSessionChange?()
+        }
+    }
+
+    public func globalVaultRecoveryBarrier() -> String? {
+        globalVaultRecoveryBarrierReason
     }
 
     /// Executes a `LaunchPlan` with startup-reconcile gating, synchronous lock reservation before any `await`,
     /// pre-dispatch SQLite persistence, reference-counted runtime pinning, and zero-polling exit monitoring.
     @discardableResult
     public func launch(plan: LaunchPlan) async throws -> ActiveSessionState {
-        // Gate all launches on startup reconciliation so orphan cleanup can never race a fresh launch!
+        // Gate all launches on startup reconciliation AND Save Vault crash recovery!
         if startupReconcileState != .completed {
             await startupReconcile()
         }
+        if let preLaunchRecoveryHook {
+            await preLaunchRecoveryHook()
+        }
 
         // Check locks synchronously BEFORE the first `await` (prevents actor reentrancy race!).
-        if gameLocks[plan.gameID] != nil {
+        if let barrier = globalVaultRecoveryBarrierReason {
+            cleanupEphemeralDir(plan.ephemeralSessionDirectory)
+            throw RunnerError.saveContainerLocked(path: barrier)
+        }
+        if isGameLocked(plan.gameID) {
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
             throw RunnerError.gameAlreadyRunning(gameID: plan.gameID)
         }
@@ -476,19 +599,20 @@ public actor ProcessSessionMonitor {
         }
 
         // Reserve locks & activeSessions SYNCHRONOUSLY before the first `await`!
+        let lockedRoots = acquireLocks(for: record)
         activeSessions[plan.sessionID] = TrackedSession(
             record: record,
             ephemeralDir: plan.ephemeralSessionDirectory,
-            wineserverPath: wineserverPath
+            wineserverPath: wineserverPath,
+            lockedCanonicalRoots: lockedRoots
         )
-        acquireLocks(for: record)
 
         // 1. Persist pre-dispatch intent (`status = launching`) BEFORE spawning any process or URL!
         do {
             try await repository.insertPlaySession(record)
         } catch {
             activeSessions.removeValue(forKey: plan.sessionID)
-            releaseLocks(for: record)
+            releaseLocks(for: record, lockedCanonicalRoots: lockedRoots)
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
             throw error
         }
@@ -501,6 +625,9 @@ public actor ProcessSessionMonitor {
         do {
             switch plan.action {
             case let .spawnProcess(executableURL, arguments, workingDirectory, environment):
+                if arguments.contains(where: { $0.utf8.contains(0) }) {
+                    throw RunnerError.configPreparationFailed("Launch arguments contain an invalid NUL byte.")
+                }
                 let proc = Process()
                 proc.executableURL = executableURL
                 proc.arguments = arguments
@@ -861,7 +988,7 @@ public actor ProcessSessionMonitor {
     private func finishSession(sessionID: String, exitCode: Int?, status: PlaySessionStatus) async {
         guard let tracked = activeSessions.removeValue(forKey: sessionID) else { return }
         tracked.exitSource?.cancel()
-        releaseLocks(for: tracked.record)
+        releaseLocks(for: tracked.record, lockedCanonicalRoots: tracked.lockedCanonicalRoots)
 
         if let pinned = tracked.record.pinnedRuntimePath {
             await runtimeManager.unpinRuntimePath(pinned, sessionID: sessionID)
@@ -886,7 +1013,17 @@ public actor ProcessSessionMonitor {
             exitCode: exitCode,
             now: endedAt
         )
+        var finalizedRecord = tracked.record
+        finalizedRecord.status = status
+        finalizedRecord.endedAt = endedAt
+        finalizedRecord.sleepExcludedSeconds = sleepExcluded
+        finalizedRecord.durationSeconds = duration
+        finalizedRecord.exitCode = exitCode
+        finalizedRecord.updatedAt = endedAt
         onSessionChange?()
+        if status == .completed {
+            onSessionFinished?(finalizedRecord)
+        }
     }
 
     /// Finalizes a session that exited while Lar Games was closed without inflating playtime
@@ -913,20 +1050,23 @@ public actor ProcessSessionMonitor {
         )
     }
 
-    private func acquireLocks(for record: PlaySessionRecord) {
+    @discardableResult
+    private func acquireLocks(for record: PlaySessionRecord) -> [String] {
         gameLocks[record.gameID] = record.id
+        var acquired: [String] = []
         for root in record.protectedSaveRoots {
             let norm = Self.canonicalLockPath(root)
             saveContainerLocks[norm, default: []].insert(record.id)
+            acquired.append(norm)
         }
+        return acquired
     }
 
-    private func releaseLocks(for record: PlaySessionRecord) {
+    private func releaseLocks(for record: PlaySessionRecord, lockedCanonicalRoots: [String]) {
         if gameLocks[record.gameID] == record.id {
             gameLocks.removeValue(forKey: record.gameID)
         }
-        for root in record.protectedSaveRoots {
-            let norm = Self.canonicalLockPath(root)
+        for norm in lockedCanonicalRoots {
             saveContainerLocks[norm]?.remove(record.id)
             if saveContainerLocks[norm]?.isEmpty == true {
                 saveContainerLocks.removeValue(forKey: norm)

@@ -562,3 +562,390 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
         totalPlaytimeSeconds + (game.steamPlaytimeSeconds ?? 0)
     }
 }
+
+// MARK: - Unified Achievements Models
+
+public enum AchievementProvider: String, Codable, CaseIterable, Sendable, Identifiable {
+    case steam
+    case retroAchievements = "retroachievements"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .steam: return "Steam"
+        case .retroAchievements: return "RetroAchievements"
+        }
+    }
+}
+
+public struct AchievementRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let syncID: String
+    public let gameID: String
+    public let provider: AchievementProvider
+    public let accountID: String
+    public let externalID: String
+    public var title: String
+    public var description: String?
+    public var iconURL: String?
+    public var points: Int
+    public var unlockedAt: Date?
+    public var hardcoreUnlockedAt: Date?
+    public var updatedAt: Date
+    public var deletedAt: Date?
+    public var revision: Int
+    public var deviceID: String
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        syncID: String? = nil,
+        gameSyncID: String? = nil,
+        gameID: String,
+        provider: AchievementProvider,
+        accountID: String,
+        externalID: String,
+        title: String,
+        description: String? = nil,
+        iconURL: String? = nil,
+        points: Int = 0,
+        unlockedAt: Date? = nil,
+        hardcoreUnlockedAt: Date? = nil,
+        updatedAt: Date = Date(),
+        deletedAt: Date? = nil,
+        revision: Int = 1,
+        deviceID: String = "local"
+    ) {
+        self.id = id
+        let stableGameKey = gameSyncID ?? gameID
+        self.syncID = syncID ?? SyncIDGenerator.uuidV5(for: "ach:\(stableGameKey):\(provider.rawValue):\(accountID):\(externalID)")
+        self.gameID = gameID
+        self.provider = provider
+        self.accountID = accountID
+        self.externalID = externalID
+        self.title = title
+        self.description = description
+        self.iconURL = iconURL
+        self.points = points
+        self.unlockedAt = unlockedAt
+        self.hardcoreUnlockedAt = hardcoreUnlockedAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+        self.revision = revision
+        self.deviceID = deviceID
+    }
+
+    public var isUnlocked: Bool {
+        unlockedAt != nil || hardcoreUnlockedAt != nil
+    }
+
+    public var isHardcoreUnlocked: Bool {
+        hardcoreUnlockedAt != nil
+    }
+
+    public var latestUnlockDate: Date? {
+        switch (unlockedAt, hardcoreUnlockedAt) {
+        case let (a?, b?): return max(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+}
+
+public struct AchievementSummary: Sendable, Equatable {
+    public let unlockedCount: Int
+    public let hardcoreCount: Int
+    public let totalCount: Int
+    public let earnedPoints: Int
+    public let totalPoints: Int
+
+    public init(unlockedCount: Int, hardcoreCount: Int, totalCount: Int, earnedPoints: Int, totalPoints: Int) {
+        self.unlockedCount = unlockedCount
+        self.hardcoreCount = hardcoreCount
+        self.totalCount = totalCount
+        self.earnedPoints = earnedPoints
+        self.totalPoints = totalPoints
+    }
+
+    public var completionFraction: Double {
+        guard totalCount > 0 else { return 0 }
+        return Double(unlockedCount) / Double(totalCount)
+    }
+}
+
+public struct AchievementKPIs: Sendable, Equatable {
+    public let totalTracked: Int
+    public let unlockedCount: Int
+    public let hardcoreCount: Int
+    public let earnedPoints: Int
+
+    public init(totalTracked: Int = 0, unlockedCount: Int = 0, hardcoreCount: Int = 0, earnedPoints: Int = 0) {
+        self.totalTracked = totalTracked
+        self.unlockedCount = unlockedCount
+        self.hardcoreCount = hardcoreCount
+        self.earnedPoints = earnedPoints
+    }
+}
+
+public struct UnifiedAchievementFeedItem: Sendable, Equatable, Identifiable {
+    public var id: String { achievement.id }
+    public let achievement: AchievementRecord
+    public let gameTitle: String
+    public let platformSystem: PlatformSystem
+
+    public init(achievement: AchievementRecord, gameTitle: String, platformSystem: PlatformSystem) {
+        self.achievement = achievement
+        self.gameTitle = gameTitle
+        self.platformSystem = platformSystem
+    }
+}
+
+// MARK: - Safe Unified Save Vault Models
+
+public enum SaveSnapshotTrigger: String, Codable, Sendable, CaseIterable {
+    case postExit = "post_exit"
+    case manual
+    case preRestore = "pre_restore"
+    case undo
+
+    public var displayName: String {
+        switch self {
+        case .postExit: return "Post-Exit"
+        case .manual: return "Manual"
+        case .preRestore: return "Pre-Restore Safety"
+        case .undo: return "Undo Restore"
+        }
+    }
+}
+
+public enum SaveRootStatus: String, Codable, Sendable {
+    case captured
+    case unavailable
+    case empty
+}
+
+public struct SaveManifestFileEntry: Codable, Sendable, Equatable {
+    public let rootID: String
+    public let relativePath: String
+    public let blobSHA256: String
+    public let byteSize: Int64
+    public let modifiedAt: Double
+    public let posixPermissions: UInt16?
+    /// When stored inside `SaveUndoWriteSet.overwrittenPaths`, records the SHA-256 that the restore
+    /// wrote to disk so Undo can detect if the user modified the file after restoring.
+    public let restoredSHA256: String?
+
+    public init(
+        rootID: String,
+        relativePath: String,
+        blobSHA256: String,
+        byteSize: Int64,
+        modifiedAt: Double,
+        posixPermissions: UInt16? = nil,
+        restoredSHA256: String? = nil
+    ) {
+        self.rootID = rootID
+        self.relativePath = relativePath
+        self.blobSHA256 = blobSHA256
+        self.byteSize = byteSize
+        self.modifiedAt = modifiedAt
+        self.posixPermissions = posixPermissions
+        self.restoredSHA256 = restoredSHA256
+    }
+}
+
+public struct SaveManifestRootEntry: Codable, Sendable, Equatable {
+    public let rootID: String
+    public let canonicalPath: String
+    public let isolation: SaveIsolationMode
+    public let status: SaveRootStatus
+    public let fileCount: Int
+    public let totalBytes: Int64
+    public let globPatterns: [String]
+
+    public init(
+        rootID: String,
+        canonicalPath: String,
+        isolation: SaveIsolationMode,
+        status: SaveRootStatus,
+        fileCount: Int,
+        totalBytes: Int64,
+        globPatterns: [String] = []
+    ) {
+        self.rootID = rootID
+        self.canonicalPath = canonicalPath
+        self.isolation = isolation
+        self.status = status
+        self.fileCount = fileCount
+        self.totalBytes = totalBytes
+        self.globPatterns = globPatterns
+    }
+}
+
+public struct SaveCreatedFileRecord: Codable, Sendable, Equatable {
+    public let rootID: String
+    public let relativePath: String
+    public let restoredSHA256: String
+
+    public init(rootID: String, relativePath: String, restoredSHA256: String) {
+        self.rootID = rootID
+        self.relativePath = relativePath
+        self.restoredSHA256 = restoredSHA256
+    }
+}
+
+public struct SaveUndoRootInfo: Codable, Sendable, Equatable {
+    public let rootID: String
+    public let canonicalPath: String
+    public let volumeUUID: String?
+    public let rootInode: UInt64?
+    public let isolation: SaveIsolationMode
+    public let hadPreExistingFiles: Bool
+
+    public init(
+        rootID: String,
+        canonicalPath: String,
+        volumeUUID: String? = nil,
+        rootInode: UInt64? = nil,
+        isolation: SaveIsolationMode,
+        hadPreExistingFiles: Bool
+    ) {
+        self.rootID = rootID
+        self.canonicalPath = canonicalPath
+        self.volumeUUID = volumeUUID
+        self.rootInode = rootInode
+        self.isolation = isolation
+        self.hadPreExistingFiles = hadPreExistingFiles
+    }
+}
+
+/// Exact inverse write-set persisted in `preRestore` snapshots & local recovery manifests
+/// so one-click Undo Restore never overwrites unrelated files in `.sharedDirectory` containers
+/// and always removes newly created files even when a shared root was empty before restore.
+public struct SaveUndoWriteSet: Codable, Sendable, Equatable {
+    public let sourceRestoreID: String
+    public let restoredFromSnapshotID: String
+    public let roots: [SaveUndoRootInfo]
+    public let overwrittenPaths: [SaveManifestFileEntry]
+    public let prunedPaths: [SaveManifestFileEntry]
+    public let createdPaths: [SaveCreatedFileRecord]
+
+    public init(
+        sourceRestoreID: String,
+        restoredFromSnapshotID: String,
+        roots: [SaveUndoRootInfo],
+        overwrittenPaths: [SaveManifestFileEntry],
+        prunedPaths: [SaveManifestFileEntry],
+        createdPaths: [SaveCreatedFileRecord]
+    ) {
+        self.sourceRestoreID = sourceRestoreID
+        self.restoredFromSnapshotID = restoredFromSnapshotID
+        self.roots = roots
+        self.overwrittenPaths = overwrittenPaths
+        self.prunedPaths = prunedPaths
+        self.createdPaths = createdPaths
+    }
+}
+
+public struct SaveSnapshotManifest: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let gameID: String
+    public let createdAt: Date
+    public let trigger: SaveSnapshotTrigger
+    public let roots: [SaveManifestRootEntry]
+    public let files: [SaveManifestFileEntry]
+    public let unsupportedRegistryPaths: [String]
+    public let usesSteamCloud: Bool
+    public let undoWriteSet: SaveUndoWriteSet?
+    /// For `.undo` snapshots: records the `sourceRestoreID` that was durably consumed by this Undo.
+    public let undidRestoreID: String?
+
+    public init(
+        schemaVersion: Int = 1,
+        gameID: String,
+        createdAt: Date = Date(),
+        trigger: SaveSnapshotTrigger,
+        roots: [SaveManifestRootEntry],
+        files: [SaveManifestFileEntry],
+        unsupportedRegistryPaths: [String] = [],
+        usesSteamCloud: Bool = false,
+        undoWriteSet: SaveUndoWriteSet? = nil,
+        undidRestoreID: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.gameID = gameID
+        self.createdAt = createdAt
+        self.trigger = trigger
+        self.roots = roots
+        self.files = files
+        self.unsupportedRegistryPaths = unsupportedRegistryPaths
+        self.usesSteamCloud = usesSteamCloud
+        self.undoWriteSet = undoWriteSet
+        self.undidRestoreID = undidRestoreID
+    }
+}
+
+public struct SaveSnapshotRecord: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let syncID: String
+    public let gameID: String
+    public let deviceID: String
+    public let createdAt: Date
+    public let trigger: SaveSnapshotTrigger
+    public let contentHash: String
+    public let fileCount: Int
+    public let totalBytes: Int64
+    public let manifestJSON: String
+    public let note: String?
+    public let updatedAt: Date
+    public let deletedAt: Date?
+    public let revision: Int
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        syncID: String = UUID().uuidString.lowercased(),
+        gameID: String,
+        deviceID: String = "local",
+        createdAt: Date = Date(),
+        trigger: SaveSnapshotTrigger,
+        contentHash: String,
+        fileCount: Int,
+        totalBytes: Int64,
+        manifestJSON: String,
+        note: String? = nil,
+        updatedAt: Date = Date(),
+        deletedAt: Date? = nil,
+        revision: Int = 1
+    ) {
+        self.id = id
+        self.syncID = syncID
+        self.gameID = gameID
+        self.deviceID = deviceID
+        self.createdAt = createdAt
+        self.trigger = trigger
+        self.contentHash = contentHash
+        self.fileCount = fileCount
+        self.totalBytes = totalBytes
+        self.manifestJSON = manifestJSON
+        self.note = note
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+        self.revision = revision
+    }
+
+    public var decodedManifest: SaveSnapshotManifest? {
+        guard let data = manifestJSON.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(SaveSnapshotManifest.self, from: data)
+    }
+}
+
+public struct SaveSnapshotCountSummary: Sendable, Equatable {
+    public let count: Int
+    public let latestAt: Date?
+
+    public init(count: Int, latestAt: Date?) {
+        self.count = count
+        self.latestAt = latestAt
+    }
+}
