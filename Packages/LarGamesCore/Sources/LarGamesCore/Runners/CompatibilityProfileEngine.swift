@@ -345,6 +345,144 @@ public struct CompatibilityProfileStore: Sendable {
             ],
             notes: "Windows ARM64 Proton/FEX runtime with HIDAPI controller input."
         ),
+        CompatibilityProfile(
+            id: "steam-1086940-baldurs-gate-3",
+            canonicalKey: "steam:1086940",
+            steamAppID: 1086940,
+            title: "Baldur's Gate 3",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon Metal build. Add --skip-launcher in Steam launch options to bypass the Larian launcher."
+        ),
+        CompatibilityProfile(
+            id: "steam-1145350-hades-2",
+            canonicalKey: "steam:1145350",
+            steamAppID: 1145350,
+            title: "Hades II",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon Metal build."
+        ),
+        CompatibilityProfile(
+            id: "steam-588650-dead-cells",
+            canonicalKey: "steam:588650",
+            steamAppID: 588650,
+            title: "Dead Cells",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native macOS build with full gamepad support."
+        ),
+        CompatibilityProfile(
+            id: "steam-646570-slay-the-spire",
+            canonicalKey: "steam:646570",
+            steamAppID: 646570,
+            title: "Slay the Spire",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native macOS build."
+        ),
+        CompatibilityProfile(
+            id: "steam-427520-factorio",
+            canonicalKey: "steam:427520",
+            steamAppID: 427520,
+            title: "Factorio",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon Metal build."
+        ),
+        CompatibilityProfile(
+            id: "steam-632470-disco-elysium",
+            canonicalKey: "steam:632470",
+            steamAppID: 632470,
+            title: "Disco Elysium",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon Unity Metal build."
+        ),
+        CompatibilityProfile(
+            id: "steam-1868140-dave-the-diver",
+            canonicalKey: "steam:1868140",
+            steamAppID: 1868140,
+            title: "DAVE THE DIVER",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native macOS build with controller support."
+        ),
+        CompatibilityProfile(
+            id: "steam-553420-tunic",
+            canonicalKey: "steam:553420",
+            steamAppID: 553420,
+            title: "TUNIC",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native macOS build."
+        ),
+        CompatibilityProfile(
+            id: "steam-264710-subnautica",
+            canonicalKey: "steam:264710",
+            steamAppID: 264710,
+            title: "Subnautica",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native macOS Metal build."
+        ),
+        CompatibilityProfile(
+            id: "steam-275850-no-mans-sky",
+            canonicalKey: "steam:275850",
+            steamAppID: 275850,
+            title: "No Man's Sky",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon MetalFX build."
+        ),
+        CompatibilityProfile(
+            id: "steam-1627720-lies-of-p",
+            canonicalKey: "steam:1627720",
+            steamAppID: 1627720,
+            title: "Lies of P",
+            preferredBuild: .macOS,
+            runnerID: .nativeMacOS,
+            notes: "Native Apple silicon Metal build."
+        ),
+        CompatibilityProfile(
+            id: "steam-292030-witcher-3",
+            canonicalKey: "steam:292030",
+            steamAppID: 292030,
+            title: "The Witcher 3: Wild Hunt",
+            preferredBuild: .windows,
+            runnerID: .windowsProton,
+            launchArgs: ["--launcher-skip"],
+            envVars: [
+                "WINEMSYNC": "1",
+            ],
+            notes: "Windows ARM64 Proton/FEX runtime; skips REDlauncher."
+        ),
+        CompatibilityProfile(
+            id: "steam-814380-sekiro",
+            canonicalKey: "steam:814380",
+            steamAppID: 814380,
+            title: "Sekiro: Shadows Die Twice",
+            preferredBuild: .windows,
+            runnerID: .windowsProton,
+            envVars: [
+                "WINEMSYNC": "1",
+                "SDL_JOYSTICK_HIDAPI": "1",
+            ],
+            notes: "Windows ARM64 Proton/FEX + DXMT runtime profile."
+        ),
+        CompatibilityProfile(
+            id: "steam-1593500-god-of-war",
+            canonicalKey: "steam:1593500",
+            steamAppID: 1593500,
+            title: "God of War",
+            preferredBuild: .windows,
+            runnerID: .windowsProton,
+            envVars: [
+                "WINEMSYNC": "1",
+                "SDL_JOYSTICK_HIDAPI": "1",
+            ],
+            notes: "Windows ARM64 Proton/FEX + DXMT runtime profile."
+        ),
     ]
 
     public func loadUserProfilesWithError() -> (profiles: [CompatibilityProfile], error: String?) {

@@ -2,9 +2,7 @@
 
 All your games, native on Mac.
 
-> **Status:** Lar Games is under active development (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.md](docs/SPEC.md) for the milestone roadmap).
-
-Lar Games is a native Apple silicon Mac app for playing your entire Steam library (macOS and Windows) alongside your console and handheld emulators in one consistent interface — with unified playtime, Steam and RetroAchievements, automatic save backups, and a single display policy across everything you play.
+Lar Games is a pure native Apple silicon Mac app (SwiftUI + AppKit, zero Electron/webviews, zero idle polling) for playing your entire Steam library (macOS and Windows) alongside your console and handheld emulators in one consistent interface — with unified playtime, Steam and RetroAchievements, crash-safe journaled save backups, and a single display policy across everything you play.
 
 Install one app, point at your libraries or sign in to Steam, and press Play.
 
@@ -76,8 +74,26 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
    - Native macOS games and emulators require macOS 15+.
    - Windows Steam games via the native ARM64 FEX runtime require macOS 27+.
 2. Open Lar Games — your existing local Steam libraries and emulators are detected automatically, or add your ROM folders and connect Steam / RetroAchievements in Settings.
-3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**).
+3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) and grid layout (**Adaptive Shelf** or **Uniform 2:3 Posters**).
 4. Pick a game and click **Install** or **Play**.
+
+## Building & testing from source
+
+Requires Xcode 16+ on Apple silicon macOS 15+ (Swift 6).
+
+```bash
+# Run the core SwiftPM test suite (persistence, discovery, artwork, runners, achievements, Save Vault)
+swift test --package-path Packages/LarGamesCore
+
+# Build an unsigned arm64 macOS release bundle (.app, .dmg, .zip, SHA256SUMS)
+bash scripts/build-release.sh --unsigned
+
+# Run CI governance & release script tests
+node --test .github/scripts/*.test.cjs
+bash scripts/release-secrets.test.sh
+```
+
+See [docs/SPEC.md](docs/SPEC.md) for the product specification and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the system architecture.
 
 ## Contributing
 
