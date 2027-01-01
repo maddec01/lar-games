@@ -87,6 +87,9 @@ public actor AchievementsService {
         guard !trimmedUser.isEmpty, !password.isEmpty else {
             throw AchievementsError.missingCredentials("Enter both your RetroAchievements username and password.")
         }
+        if trimmedUser.contains("@") {
+            throw AchievementsError.authenticationFailed("Use your RetroAchievements username, not your email address.")
+        }
 
         guard let endpoint = URL(string: "https://retroachievements.org/dorequest.php") else {
             throw AchievementsError.invalidResponse("Invalid RetroAchievements endpoint URL.")
@@ -99,7 +102,7 @@ public actor AchievementsService {
 
         let encodedUser = Self.formEncode(trimmedUser)
         let encodedPass = Self.formEncode(password)
-        req.httpBody = Data("r=login&u=\(encodedUser)&p=\(encodedPass)".utf8)
+        req.httpBody = Data("r=login2&u=\(encodedUser)&p=\(encodedPass)".utf8)
 
         let resp: ArtworkHTTPResponse
         do {

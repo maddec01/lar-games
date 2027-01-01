@@ -981,9 +981,14 @@ final class AppState {
 
     func moveArtworkProvider(_ id: ArtworkProviderID, offset: Int) {
         var next = artworkProviderConfigs
-        guard let idx = next.firstIndex(where: { $0.providerID == id }) else { return }
-        let dest = min(max(idx + offset, 0), next.count - 1)
-        guard dest != idx else { return }
+        guard let idx = next.firstIndex(where: { $0.providerID == id }), offset != 0 else { return }
+        let showScreenScraper = hasBundledScreenScraperDevCreds || screenScraperUsername != nil
+        let step = offset > 0 ? 1 : -1
+        var dest = idx + step
+        while next.indices.contains(dest) && next[dest].providerID == .screenScraper && !showScreenScraper {
+            dest += step
+        }
+        guard next.indices.contains(dest), dest != idx else { return }
         let item = next.remove(at: idx)
         next.insert(item, at: dest)
         artworkProviderConfigs = next
@@ -1233,7 +1238,7 @@ final class AppState {
         case .invalidCredentials:
             return "ScreenScraper rejected that username or password."
         case .missingDeveloperCredentials:
-            return "ScreenScraper sign-in is only available in official Lar Games releases."
+            return "ScreenScraper isn't enabled in this build yet."
         case let .unreachable(reason):
             return reason
         }

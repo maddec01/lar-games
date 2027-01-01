@@ -2287,7 +2287,9 @@ struct ExecutionEngineTests {
         final class FakeKeychainBackend: KeychainBackend, @unchecked Sendable {
             private let lock = NSLock()
             var dataProtection: Bool
+            var failDataProtectionWritesWithMissingEntitlement = false
             var items: [String: String] = [:]
+            var loginItems: [String: String] = [:]
             var lockedAccounts: Set<String> = []
             var writeCount: Int = 0
             var deleteCount: Int = 0
@@ -2303,26 +2305,38 @@ struct ExecutionEngineTests {
                     if lockedAccounts.contains(account) {
                         throw KeychainStoreError.unreadableVault(errSecInteractionNotAllowed)
                     }
-                    return items[account]
+                    return useDataProtection ? items[account] : (loginItems[account] ?? items[account])
                 }
             }
 
             func writeRawItem(_ data: Data, service: String, account: String, useDataProtection: Bool) throws {
                 try lock.withLock {
+                    if useDataProtection && failDataProtectionWritesWithMissingEntitlement {
+                        throw KeychainStoreError.unexpectedStatus(errSecMissingEntitlement)
+                    }
                     if lockedAccounts.contains(account) {
                         throw KeychainStoreError.unreadableVault(errSecInteractionNotAllowed)
                     }
                     guard let s = String(data: data, encoding: .utf8) else {
                         throw KeychainStoreError.invalidUTF8Data
                     }
-                    items[account] = s
+                    if useDataProtection {
+                        items[account] = s
+                    } else {
+                        loginItems[account] = s
+                    }
                     writeCount += 1
                 }
             }
 
             func deleteRawItem(service: String, account: String, useDataProtection: Bool) throws {
                 lock.withLock {
-                    items.removeValue(forKey: account)
+                    if useDataProtection {
+                        items.removeValue(forKey: account)
+                    } else {
+                        loginItems.removeValue(forKey: account)
+                        items.removeValue(forKey: account)
+                    }
                     deleteCount += 1
                 }
             }
@@ -2388,6 +2402,24 @@ struct ExecutionEngineTests {
             }
             #expect(backend.writeCount == 0)
             #expect(backend.items[KeychainStore.vaultAccount] == "{not-valid-json")
+        }
+
+        // Case 4: Developer ID binary where `SecItemCopyMatching` returned -25300 (so DP looked available)
+        // but `SecItemAdd` fails with `errSecMissingEntitlement` (-34018) MUST downgrade to Login Keychain!
+        do {
+            let backend = FakeKeychainBackend(dataProtection: true)
+            backend.failDataProtectionWritesWithMissingEntitlement = true
+            let store = KeychainStore(service: "works.lar.games.test", backend: backend)
+
+            try store.setSecret("76561198000000777", forAccount: KeychainAccount.steamID64)
+            #expect(try store.secret(forAccount: KeychainAccount.steamID64) == "76561198000000777")
+            #expect(backend.items[KeychainStore.vaultAccount] == nil)
+            #expect(backend.loginItems[KeychainStore.vaultAccount] != nil)
+            #expect(backend.writeCount == 1)
+
+            // Fresh store reading from Login Keychain tier finds the saved secret.
+            let reloaded = KeychainStore(service: "works.lar.games.test", backend: backend)
+            #expect(try reloaded.secret(forAccount: KeychainAccount.steamID64) == "76561198000000777")
         }
     }
 

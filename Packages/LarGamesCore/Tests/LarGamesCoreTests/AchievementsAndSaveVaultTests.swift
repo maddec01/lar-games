@@ -249,7 +249,7 @@ struct AchievementsAndSaveVaultTests {
             let urlStr = req.url?.absoluteString ?? ""
             if urlStr.contains("dorequest.php") && req.httpMethod == "POST" {
                 let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
-                #expect(body.contains("r=login"))
+                #expect(body.contains("r=login2"))
                 #expect(body.contains("p=MySuperSecretPass%21"))
                 #expect(!urlStr.contains("MySuperSecretPass"))
                 return ArtworkHTTPResponse(
@@ -300,7 +300,15 @@ struct AchievementsAndSaveVaultTests {
 
         let service = AchievementsService(httpClient: mockHTTP, secretStore: secrets, repository: repo)
 
-        // 1. One-time password-to-token exchange
+        // 1. Email address rejected with actionable guidance before hitting RetroAchievements
+        do {
+            _ = try await service.loginRetroAchievements(username: "player@example.com", password: "MySuperSecretPass!")
+            Issue.record("Expected email login to fail with username guidance")
+        } catch let AchievementsError.authenticationFailed(msg) {
+            #expect(msg.lowercased().contains("username"))
+        }
+
+        // 2. One-time password-to-token exchange
         let sessionInfo = try await service.loginRetroAchievements(
             username: "RetroHero",
             password: "MySuperSecretPass!",

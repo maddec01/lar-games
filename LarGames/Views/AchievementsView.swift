@@ -785,6 +785,13 @@ struct RetroAchievementsSignInSheet: View {
                         .font(.subheadline.weight(.medium))
                     TextField("RetroAchievements username", text: $username)
                         .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled(true)
+                        .textContentType(.username)
+                    if username.contains("@") {
+                        Text("Use your RetroAchievements username, not your email address.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -792,6 +799,12 @@ struct RetroAchievementsSignInSheet: View {
                         .font(.subheadline.weight(.medium))
                     SecureField("Password", text: $password)
                         .textFieldStyle(.roundedBorder)
+                        .textContentType(.password)
+                        .onSubmit {
+                            if !isSubmitting && !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty {
+                                submit()
+                            }
+                        }
                 }
 
                 DisclosureGroup("Advanced: Web API Key (Optional)", isExpanded: $showingAdvancedKey) {
@@ -874,11 +887,11 @@ struct RetroAchievementsSignInSheet: View {
     private func submit() {
         isSubmitting = true
         errorMessage = nil
+        let submittedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawPass = password
-        password = ""
         Task {
             let err = await appState.loginRetroAchievements(
-                username: username,
+                username: submittedUser,
                 password: rawPass,
                 webAPIKey: webAPIKey.isEmpty ? nil : webAPIKey
             )
@@ -886,6 +899,7 @@ struct RetroAchievementsSignInSheet: View {
             if let err {
                 errorMessage = err
             } else {
+                password = ""
                 onDismiss()
             }
         }
