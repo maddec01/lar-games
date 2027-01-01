@@ -98,10 +98,10 @@ struct MainWindowView: View {
             return count == 1 ? "1 game" : "\(count) games"
         case .steamLibrary:
             let count = appState.visibleSteamLibraryGames.count
-            return count == 1 ? "1 Steam title" : "\(count) Steam titles"
+            return count == 1 ? "1 game" : "\(count) games"
         case .systems:
             let count = appState.discoveredPlatforms.count
-            return count == 1 ? "1 active system" : "\(count) active systems"
+            return count == 1 ? "1 system" : "\(count) systems"
         case .home, .achievements, .saveVault, .runtimes:
             return ""
         }
@@ -150,7 +150,7 @@ struct MainWindowView: View {
                         } label: {
                             HStack(spacing: 5) {
                                 ProgressView().controlSize(.mini)
-                                Text("Installing Runtime…")
+                                Text("Installing…")
                                     .font(.caption.weight(.medium))
                             }
                         }
@@ -176,7 +176,7 @@ struct MainWindowView: View {
                         Label("Setup", systemImage: "wand.and.stars")
                             .labelStyle(.titleAndIcon)
                     }
-                    .help("Open Guided Setup Assistant")
+                    .help("Open Setup Assistant")
 
                     Button {
                         couchDetailGameID = nil
@@ -415,19 +415,19 @@ struct MainWindowView: View {
             Button {
                 Task { await appState.scanLibrary() }
             } label: {
-                Label(appState.isScanning ? "Refreshing Library…" : "Refresh Library", systemImage: "arrow.clockwise")
+                Label(appState.isScanning ? "Rescanning…" : "Rescan Library", systemImage: "arrow.clockwise")
             }
             .disabled(appState.isScanning)
         } label: {
             Label("View", systemImage: "line.3.horizontal.decrease.circle")
                 .labelStyle(.titleAndIcon)
         }
-        .help("Layout, filter, sort, and refresh library")
+        .help("Layout, filter, sort, and rescan library")
     }
 
     private var displayModeToolbarMenu: some View {
         Menu {
-            Section("Global Default Display Mode") {
+            Section("Default Display Mode") {
                 ForEach(DisplayPolicy.allCases) { policy in
                     Button {
                         appState.globalDisplayPolicy = policy
@@ -444,7 +444,7 @@ struct MainWindowView: View {
             Label(appState.globalDisplayPolicy.title, systemImage: "macwindow")
                 .labelStyle(.titleAndIcon)
         }
-        .help("Global default display mode for all games (individual titles can override in Game Details)")
+        .help("Default display mode for all games. Override per game in Game Options.")
     }
 
     private func errorBanner(_ message: String) -> some View {
@@ -877,9 +877,9 @@ private struct CouchModeOverlayView: View {
                     couchCarouselContent(visibleGames: visibleGames, focusedGame: focusedGame)
                 } else {
                     ContentUnavailableView(
-                        "No Games in Section",
+                        "No Games Here",
                         systemImage: "gamecontroller",
-                        description: Text("Switch sections with LB / RB or exit Couch Mode to add a library folder.")
+                        description: Text("Switch sections with LB / RB, or exit Couch Mode to add a library folder.")
                     )
                     .environment(\.colorScheme, .dark)
                     .padding(.horizontal, 40)
@@ -959,14 +959,14 @@ private struct CouchModeOverlayView: View {
                         if pendingReleaseConfirmGameID == game.id {
                             pendingReleaseConfirmGameID = nil
                             await appState.cancelLaunch(game.id, confirmAbort: true)
-                            couchLaunchNote = "Save lock released."
+                            couchLaunchNote = "Saves unlocked."
                         } else {
                             pendingReleaseConfirmGameID = game.id
-                            couchLaunchNote = "Press again to confirm Steam aborted and release the save lock."
+                            couchLaunchNote = "If the game didn't start, press again to unlock saves."
                         }
                     } else {
                         await appState.cancelLaunch(game.id, confirmAbort: false)
-                        couchLaunchNote = "Dismissed launch banner (save locks stay active until game exits)."
+                        couchLaunchNote = "Waiting for the game to start. Saves stay protected until it closes."
                     }
                 } else {
                     await appState.stopGame(game.id)
@@ -1007,7 +1007,7 @@ private struct CouchModeOverlayView: View {
                 Text(AppState.formatPlaytime(seconds: focusedGame.combinedPlaytimeSeconds))
                 if let active = appState.activeSession(for: focusedGame.id) {
                     Text("·")
-                    Text(active.status == .running ? "Running" : "Save Lock Active")
+                    Text(active.status == .running ? "Playing" : "Starting…")
                 } else if focusedGame.isInstalled {
                     Text("·")
                     Text("Ready to Play")
@@ -1159,7 +1159,7 @@ private struct CouchModeOverlayView: View {
                             if activeSession.status == .launching {
                                 if activeSession.uiDismissedLaunchBanner {
                                     Label(
-                                        pendingReleaseConfirmGameID == game.id ? "Confirm Release Lock" : "Release Save Lock",
+                                        pendingReleaseConfirmGameID == game.id ? "Confirm Unlock" : "Unlock Saves",
                                         systemImage: "lock.open"
                                     )
                                     .font(.headline)

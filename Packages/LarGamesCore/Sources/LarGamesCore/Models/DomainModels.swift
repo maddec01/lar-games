@@ -16,9 +16,9 @@ public enum PreferredBuild: String, Codable, CaseIterable, Sendable, Identifiabl
 
     public var title: String {
         switch self {
-        case .auto: return "Automatic (Mac native first)"
-        case .macOS: return "macOS Native"
-        case .windows: return "Windows (ARM64 Runtime)"
+        case .auto: return "Automatic (Mac First)"
+        case .macOS: return "Mac"
+        case .windows: return "Windows"
         }
     }
 }
@@ -36,7 +36,7 @@ public enum RunnerID: String, Codable, CaseIterable, Sendable, Identifiable {
     public var displayName: String {
         switch self {
         case .nativeMacOS: return "Native macOS"
-        case .windowsProton: return "Windows Proton / FEX"
+        case .windowsProton: return "Windows Runtime"
         case .retroArch: return "RetroArch"
         case .ppsspp: return "PPSSPP"
         case .dolphin: return "Dolphin"
@@ -791,10 +791,10 @@ public enum SaveSnapshotTrigger: String, Codable, Sendable, CaseIterable {
 
     public var displayName: String {
         switch self {
-        case .postExit: return "Post-Exit"
+        case .postExit: return "After Exit"
         case .manual: return "Manual"
-        case .preRestore: return "Pre-Restore Safety"
-        case .undo: return "Undo Restore"
+        case .preRestore: return "Before Restore"
+        case .undo: return "Undo Backup"
         }
     }
 }

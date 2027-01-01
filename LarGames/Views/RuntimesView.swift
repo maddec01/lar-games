@@ -58,10 +58,10 @@ struct RuntimesView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("Game Runners & Emulators")
+                        Text("Runners & Emulators")
                             .font(.title3.weight(.semibold))
                         Spacer()
-                        Toggle("Auto-install missing runtimes & cores", isOn: $appState.autoInstallMissingRuntimes)
+                        Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .font(.callout)
@@ -81,7 +81,7 @@ struct RuntimesView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("Installation Tools & Compatibility Profiles")
+                    Text("Tools & Compatibility")
                         .font(.title3.weight(.semibold))
 
                     VStack(spacing: 0) {
@@ -96,14 +96,14 @@ struct RuntimesView: View {
 
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 8) {
-                                    Text("Bundled Compatibility Profiles")
+                                    Text("Compatibility Profiles")
                                         .font(.subheadline.weight(.semibold))
                                     statusPill(
-                                        text: "\(CompatibilityProfileStore.defaultBundledProfiles.count) Titles",
+                                        text: "\(CompatibilityProfileStore.defaultBundledProfiles.count) Games",
                                         tone: .neutral
                                     )
                                 }
-                                Text("Curated launch profiles active for known games. Your Steam configuration is never modified.")
+                                Text("Preconfigured launch settings for supported games.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -137,7 +137,7 @@ struct RuntimesView: View {
             titleVisibility: .visible
         ) {
             if let target = pendingUninstallTarget {
-                Button("Uninstall Lar-Managed Copy", role: .destructive) {
+                Button("Uninstall", role: .destructive) {
                     pendingUninstallTarget = nil
                     Task {
                         feedbackMessage = await appState.uninstallRuntime(id: target.id)
@@ -149,8 +149,8 @@ struct RuntimesView: View {
             }
         } message: {
             Text(appState.paths.isUsingCustomRuntimesRoot
-                 ? "Removes only the Lar-managed copy inside your portable runtime folder. System apps in /Applications, ROMs, and saves are never touched."
-                 : "Removes only the Lar-managed copy inside Application Support/Lar Games/Runtimes. System apps in /Applications, ROMs, and saves are never touched.")
+                 ? "Removes only the copy managed by Lar Games in your chosen runtime location. Apps in /Applications, ROMs, and saves aren't affected."
+                 : "Removes only the copy managed by Lar Games. Apps in /Applications, ROMs, and saves aren't affected.")
         }
         .confirmationDialog(
             "Reinstall \(pendingReinstallTarget?.name ?? "Runtime")?",
@@ -172,39 +172,39 @@ struct RuntimesView: View {
                 pendingReinstallTarget = nil
             }
         } message: {
-            Text("Downloads and verifies a fresh copy before replacing the current managed installation. If the download fails or you are offline, your existing runtime stays untouched.")
+            Text("Downloads and verifies a fresh copy before replacing the current one. If the download fails, your existing runtime stays untouched.")
         }
     }
 
     private var runtimeStorageCard: some View {
-        let isPortable = appState.paths.isUsingCustomRuntimesRoot
-        let isMounted = appState.paths.isCustomRuntimesRootAvailable
+        let isCustomLocation = appState.paths.isUsingCustomRuntimesRoot
+        let isAvailable = appState.paths.isCustomRuntimesRootAvailable
         let activePath = appState.paths.customRuntimesRoot?.path ?? appState.paths.runtimesDirectory.path
 
         return HStack(spacing: 14) {
             ZStack {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill((isPortable ? accent : Color.secondary).opacity(colorScheme == .dark ? 0.22 : 0.12))
+                    .fill((isCustomLocation ? accent : Color.secondary).opacity(colorScheme == .dark ? 0.22 : 0.12))
                     .frame(width: 44, height: 44)
-                Image(systemName: isPortable ? "externaldrive.fill" : "internaldrive.fill")
+                Image(systemName: isCustomLocation ? "folder.fill" : "internaldrive.fill")
                     .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(isPortable ? accent : .secondary)
+                    .foregroundStyle(isCustomLocation ? accent : .secondary)
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text("Runtime & Core Storage")
+                    Text("Runtime Location")
                         .font(.headline)
                     statusPill(
-                        text: isPortable ? (isMounted ? "Portable Drive" : "Drive Disconnected") : "This Mac",
-                        tone: isPortable ? (isMounted ? .ready : .warning) : .neutral
+                        text: isCustomLocation ? (isAvailable ? "Custom Location" : "Location Unavailable") : "This Mac",
+                        tone: isCustomLocation ? (isAvailable ? .ready : .warning) : .neutral
                     )
                 }
-                Text(isPortable
-                     ? (isMounted
-                        ? "Managed emulators and RetroArch cores live on this folder so you can plug this drive into another Mac and play immediately."
-                        : "Reconnect your portable drive to access your installed emulators and cores.")
-                     : "Stored in Application Support on this Mac. Choose a portable drive folder to carry your emulators and cores between Macs.")
+                Text(isCustomLocation
+                     ? (isAvailable
+                        ? "New emulators and cores are installed here. Emulators in the previous location aren't moved and won't be used."
+                        : "This location isn't available. Reconnect the drive or switch back to This Mac.")
+                     : "Managed emulators and cores are stored on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text(activePath)
@@ -217,12 +217,12 @@ struct RuntimesView: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 8) {
-                Button(isPortable ? "Change Folder…" : "Choose Portable Drive…") {
+                Button(isCustomLocation ? "Change Location…" : "Choose Location…") {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = true
                     panel.canChooseFiles = false
                     panel.canCreateDirectories = true
-                    panel.prompt = "Use Folder"
+                    panel.prompt = "Choose Location"
                     if panel.runModal() == .OK, let url = panel.url {
                         Task {
                             if let err = await appState.setCustomRuntimesRoot(url.path) {
@@ -237,13 +237,13 @@ struct RuntimesView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                if isPortable {
+                if isCustomLocation {
                     Button("Use This Mac") {
                         Task {
                             if let err = await appState.setCustomRuntimesRoot(nil) {
                                 feedbackMessage = err
                             } else {
-                                feedbackMessage = "Switched runtime storage back to This Mac."
+                                feedbackMessage = "Switched runtime location back to This Mac."
                             }
                         }
                     }
@@ -299,7 +299,7 @@ struct RuntimesView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Check installed vs. latest versions for Lar Games, emulators, and installation tools.")
+                    Text("Manage installed emulators, tools, and app updates.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -308,11 +308,11 @@ struct RuntimesView: View {
             Button {
                 Task {
                     await appState.checkAllRuntimeAndAppUpdates()
-                    feedbackMessage = "Checked latest versions for Lar Games and all runtimes."
+                    feedbackMessage = "Checked for updates."
                 }
             } label: {
                 Label(
-                    appState.isCheckingRuntimeUpdates ? "Checking Updates…" : "Check for Updates",
+                    appState.isCheckingRuntimeUpdates ? "Checking…" : "Check for Updates",
                     systemImage: "arrow.triangle.2.circlepath"
                 )
             }
@@ -377,7 +377,7 @@ struct RuntimesView: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(hostCaps.isAppleSilicon ? "Apple Silicon" : "Unsupported CPU")
+                        Text(hostCaps.isAppleSilicon ? "Apple Silicon" : "Unsupported Mac")
                             .font(.subheadline.weight(.semibold))
                         Text("·")
                             .foregroundStyle(.secondary)
@@ -392,7 +392,7 @@ struct RuntimesView: View {
                             tone: nativeReady ? .ready : .warning
                         )
                         statusPill(
-                            text: windowsReady ? "ARM64 Windows Runtime Supported" : "Windows Runtime Requires macOS 27+",
+                            text: windowsReady ? "Windows Runtime Supported" : "Windows Runtime Requires macOS 27+",
                             tone: windowsReady ? .ready : .warning
                         )
                     }
@@ -435,17 +435,17 @@ struct RuntimesView: View {
 
     private func appUpdateCaption(_ info: RuntimeUpdateInfo?) -> String {
         guard let info else {
-            return "Click Check for Updates to compare your build against the latest GitHub release."
+            return "Check for updates to see if a newer version is available."
         }
         switch info.state {
         case let .upToDate(latest):
-            return "You are running the latest available version (\(latest))."
+            return "You're running the latest version (\(latest))."
         case let .updateAvailable(latest, _, _, _):
             return "Version \(latest) is available on GitHub Releases."
         case let .checkFailed(reason):
             return reason
         default:
-            return "Automatic Sparkle 2 updates are active in signed releases."
+            return "Check for updates to see if a newer version is available."
         }
     }
 
@@ -522,21 +522,27 @@ struct RuntimesView: View {
                         .controlSize(.small)
 
                     case let .manualRecommendation(latestVer, pageURL, _):
-                        let isOutdatedInstalled: Bool = {
-                            guard let inst = updateInfo.installedVersion, let latestVer else { return false }
-                            return RuntimeUpdateService.isNewerVersion(latestVer, than: inst)
+                        let isUnsupportedHost: Bool = {
+                            if case .unsupportedHost = summary.status { return true }
+                            return false
                         }()
-                        let label: String = {
-                            if summary.runnerID == .switchMetal {
-                                return isOutdatedInstalled ? "Update MacGlantine…" : "Get MacGlantine…"
+                        if !isUnsupportedHost {
+                            let isOutdatedInstalled: Bool = {
+                                guard let inst = updateInfo.installedVersion, let latestVer else { return false }
+                                return RuntimeUpdateService.isNewerVersion(latestVer, than: inst)
+                            }()
+                            let label: String = {
+                                if summary.runnerID == .switchMetal {
+                                    return isOutdatedInstalled ? "Update MacGlantine…" : "Download MacGlantine…"
+                                }
+                                return isOutdatedInstalled ? "Update…" : "Download…"
+                            }()
+                            Button(label) {
+                                NSWorkspace.shared.open(pageURL)
                             }
-                            return isOutdatedInstalled ? "Update…" : "Download…"
-                        }()
-                        Button(label) {
-                            NSWorkspace.shared.open(pageURL)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
 
                     default:
                         EmptyView()
@@ -593,7 +599,7 @@ struct RuntimesView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("Windows Steam Game Downloader")
+                    Text("Windows Steam Downloader")
                         .font(.subheadline.weight(.semibold))
                     statusBadge(for: appState.depotDownloaderStatus)
                     if case let .ready(ver, _, _, _) = appState.depotDownloaderStatus {
@@ -660,13 +666,13 @@ struct RuntimesView: View {
 
                 if activeProgress == nil && isManagedDepot {
                     Button("Reinstall") {
-                        pendingReinstallTarget = (id: id, name: "Windows Steam Game Downloader")
+                        pendingReinstallTarget = (id: id, name: "Windows Steam Downloader")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
                     Button("Uninstall", role: .destructive) {
-                        pendingUninstallTarget = (id: id, name: "DepotDownloader (ARM64)")
+                        pendingUninstallTarget = (id: id, name: "Windows Steam Downloader")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -717,9 +723,9 @@ struct RuntimesView: View {
     private var depotDetailText: String {
         switch appState.depotDownloaderStatus {
         case .ready:
-            return "Ready for direct Windows Steam downloads with QR / Steam Guard sign-in."
+            return "Ready to download Windows Steam games directly inside Lar Games."
         case .missing:
-            return "Installs automatically in the background when needed for Windows Steam game downloads."
+            return "Installs automatically when you download a Windows Steam game."
         case let .invalidSignature(detail):
             return detail
         case let .unsupportedHost(reason):
@@ -750,9 +756,9 @@ struct RuntimesView: View {
         case .missing:
             return statusPill(text: "Not Installed", tone: .warning)
         case .invalidSignature:
-            return statusPill(text: "Signature Invalid", tone: .error)
+            return statusPill(text: "Verification Failed", tone: .error)
         case .unsupportedHost:
-            return statusPill(text: "Unsupported macOS", tone: .warning)
+            return statusPill(text: "Unsupported on This Mac", tone: .warning)
         }
     }
 
@@ -786,11 +792,13 @@ struct RuntimesView: View {
     }
 
     private func sourceLabel(_ source: RuntimeSource, version: String) -> String {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = trimmed.isEmpty ? "" : " · \(trimmed)"
         switch source {
-        case .externalProtium: return "Protium (Verified)"
-        case .managed: return appState.paths.isUsingCustomRuntimesRoot ? "Portable · \(version)" : "Managed · \(version)"
-        case .systemApplication: return "/Applications · \(version)"
-        case .builtin: return version
+        case .externalProtium: return trimmed.isEmpty ? "Protium" : "Protium · \(trimmed)"
+        case .managed: return (appState.paths.isUsingCustomRuntimesRoot ? "Custom Location" : "Managed") + suffix
+        case .systemApplication: return "/Applications" + suffix
+        case .builtin: return trimmed.isEmpty ? "Built-in" : trimmed
         }
     }
 

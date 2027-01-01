@@ -25,12 +25,12 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .steam: return "Native macOS & Windows Steam titles via QR sign-in."
-        case .retroConsoles: return "NES, SNES, N64, GBA, GB/GBC, DS, PS1, Sega, Arcade."
-        case .gameCubeWii: return "Disc titles via Dolphin (installed automatically)."
-        case .psp: return "PSP ISOs via PPSSPP (installed automatically)."
-        case .nintendoSwitch: return "Suggested emulator: MacGlantine (native Apple silicon)."
-        case .standaloneMac: return "DRM-free .app games outside Steam."
+        case .steam: return "Mac and Windows Steam games via QR sign-in."
+        case .retroConsoles: return "NES, SNES, N64, Game Boy, GBA, DS, PlayStation, Sega, and Arcade."
+        case .gameCubeWii: return "Play GameCube and Wii games with Dolphin."
+        case .psp: return "Play PSP games with PPSSPP."
+        case .nintendoSwitch: return "Works with MacGlantine, Ryujinx, Eden, or Sudachi."
+        case .standaloneMac: return "Mac .app games outside Steam."
         }
     }
 
@@ -154,7 +154,7 @@ struct SetupAssistantSheet: View {
                     .keyboardShortcut(.defaultAction)
                     .disabled(selectedCategories.isEmpty)
                 } else {
-                    Button(appState.autoInstallMissingRuntimes ? "Finish & Set Up Runtimes" : "Finish") {
+                    Button(appState.autoInstallMissingRuntimes ? "Finish & Install Runtimes" : "Finish") {
                         finishSetup()
                     }
                     .buttonStyle(.borderedProminent)
@@ -182,15 +182,15 @@ struct SetupAssistantSheet: View {
         switch step {
         case 0: return "What do you want to play?"
         case 1: return "Connect Your Libraries"
-        default: return "Display Mode & Automatic Setup"
+        default: return "Display & Storage"
         }
     }
 
     private var stepSubtitle: String {
         switch step {
-        case 0: return "Select the platforms you care about so Lar Games only sets up what you need."
-        case 1: return "Simple sign-in — no developer API keys required."
-        default: return "Choose how games open. Missing emulators and tools install automatically in the background."
+        case 0: return "Select the platforms you play so Lar Games only sets up what you need."
+        case 1: return "Sign in to your accounts and add any local game folders."
+        default: return "Choose your default display mode and where managed emulators are stored."
         }
     }
 
@@ -259,7 +259,7 @@ struct SetupAssistantSheet: View {
                     icon: "qrcode.viewfinder",
                     title: "Steam Library & Achievements",
                     badge: appState.isSteamConnected ? "Connected (\(appState.steamAccountName ?? "Steam"))" : nil,
-                    description: "Scan a QR code in the Steam Mobile App to browse your owned games, sync playtime, and track Steam Achievements."
+                    description: "Scan a QR code with the Steam Mobile App to browse your games, sync playtime, and track achievements."
                 ) {
                     if appState.isSteamConnected {
                         Button("Sync Now") {
@@ -284,7 +284,7 @@ struct SetupAssistantSheet: View {
                     icon: "folder.badge.plus",
                     title: "ROMs Folder",
                     badge: romFolders.isEmpty ? nil : "\(romFolders.count) folder\(romFolders.count == 1 ? "" : "s") added",
-                    description: "Point Lar Games at your ROMs directory (it auto-detects console subfolders like gba, snes, psx, gc, psp, switch)."
+                    description: "Choose your ROMs folder. Console subfolders like gba, snes, psx, gc, psp, and switch are detected automatically."
                 ) {
                     Button("Add ROMs Folder…") {
                         pickFolder(kind: .roms)
@@ -297,8 +297,8 @@ struct SetupAssistantSheet: View {
                 setupCard(
                     icon: "trophy.fill",
                     title: "RetroAchievements (Optional)",
-                    badge: appState.raSession.map { "Signed in as \($0.username)" },
-                    description: "Sign in with just your username and password to earn and track classic console achievements."
+                    badge: appState.raSession.map { $0.hasToken ? "Signed in as \($0.username)" : "API key connected (\($0.username))" },
+                    description: "Sign in to earn and track classic console achievements."
                 ) {
                     Button(appState.raSession == nil ? "Sign In…" : "Manage…") {
                         showingRASheet = true
@@ -312,7 +312,7 @@ struct SetupAssistantSheet: View {
                         HStack {
                             Image(systemName: "photo.stack")
                                 .foregroundStyle(accent)
-                            Text("ScreenScraper Retro Box Art (Optional)")
+                            Text("ScreenScraper Box Art (Optional)")
                                 .font(.subheadline.weight(.semibold))
                             Spacer()
                             if let user = appState.screenScraperUsername {
@@ -321,7 +321,7 @@ struct SetupAssistantSheet: View {
                                     .foregroundStyle(.green)
                             }
                         }
-                        Text("Sign in with just your ScreenScraper username and password for rich retro box art and fanart.")
+                        Text("Sign in with your ScreenScraper account for retro box art and fanart.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 8) {
@@ -362,27 +362,35 @@ struct SetupAssistantSheet: View {
             }
 
             if selectedCategories.contains(.nintendoSwitch) {
-                let switchReady = appState.runtimeSummaries.first(where: { $0.runnerID == .switchMetal })?.status.isReady ?? false
+                let switchSummary = appState.runtimeSummaries.first(where: { $0.runnerID == .switchMetal })
+                let switchReady = switchSummary?.status.isReady ?? false
+                let detectedName: String? = switchSummary?.status.resolvedPath.map {
+                    URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
+                }
                 setupCard(
                     icon: "rectangle.on.rectangle.angled",
-                    title: "Nintendo Switch (1 & 2) — MacGlantine Recommended",
-                    badge: switchReady ? "Detected in /Applications" : "Manual Install",
-                    description: "Lar Games never auto-downloads Switch emulators. We recommend MacGlantine — a native Apple silicon SwiftUI emulator that runs Switch 1 & 2 smoothly."
+                    title: "Nintendo Switch (1 & 2)",
+                    badge: switchReady ? "Detected in /Applications" : "Install Separately",
+                    description: switchReady
+                        ? "\(detectedName ?? "A Switch emulator") is installed in /Applications and ready to use."
+                        : "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Download and place it in /Applications to launch Switch games."
                 ) {
-                    Button("Download MacGlantine…") {
-                        NSWorkspace.shared.open(RuntimeUpdateService.macGlantineReleasesURL)
+                    if !switchReady {
+                        Button("Download MacGlantine…") {
+                            NSWorkspace.shared.open(RuntimeUpdateService.macGlantineReleasesURL)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
             }
 
             if selectedCategories.contains(.standaloneMac) {
                 setupCard(
                     icon: "desktopcomputer",
-                    title: "Standalone macOS Games Folder",
+                    title: "Standalone macOS Games",
                     badge: nil,
-                    description: "Add any folder containing DRM-free macOS .app games."
+                    description: "Add a folder containing macOS .app games."
                 ) {
                     Button("Add Folder…") {
                         pickFolder(kind: .standaloneApps)
@@ -399,7 +407,7 @@ struct SetupAssistantSheet: View {
     private var displayAndFinishStep: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Default Display Policy")
+                Text("Default Display Mode")
                     .font(.headline)
                 Text("You can change this anytime in Settings or per game.")
                     .font(.caption)
@@ -421,15 +429,15 @@ struct SetupAssistantSheet: View {
             .fixedSize(horizontal: false, vertical: true)
 
             VStack(alignment: .leading, spacing: 10) {
-                let isPortablePending = pendingCustomRuntimesPath != nil && !(pendingCustomRuntimesPath?.isEmpty ?? true)
+                let isCustomLocation = pendingCustomRuntimesPath != nil && !(pendingCustomRuntimesPath?.isEmpty ?? true)
                 HStack {
-                    Image(systemName: isPortablePending ? "externaldrive.fill" : "internaldrive.fill")
+                    Image(systemName: isCustomLocation ? "folder.fill" : "internaldrive.fill")
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(accent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Where Should Runtimes & Cores Be Stored?")
+                        Text("Runtime Location")
                             .font(.subheadline.weight(.semibold))
-                        Text("Keep them on this Mac, or pick a portable drive so you can plug into any Mac and play immediately.")
+                        Text("Store managed emulators and cores on this Mac, or choose another folder such as an external drive.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -437,7 +445,7 @@ struct SetupAssistantSheet: View {
                 }
 
                 HStack(spacing: 10) {
-                    if !isPortablePending {
+                    if !isCustomLocation {
                         Button {
                             pendingCustomRuntimesPath = nil
                             portableScanSummary = nil
@@ -445,7 +453,7 @@ struct SetupAssistantSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "checkmark.circle.fill")
-                                Text("This Mac (Standard)")
+                                Text("This Mac (Default)")
                             }
                             .font(.callout.weight(.medium))
                         }
@@ -456,8 +464,8 @@ struct SetupAssistantSheet: View {
                             pickPortableRuntimesFolder()
                         } label: {
                             HStack(spacing: 6) {
-                                Image(systemName: "externaldrive.badge.plus")
-                                Text("Choose Portable Drive…")
+                                Image(systemName: "folder.badge.plus")
+                                Text("Choose Location…")
                             }
                             .font(.callout.weight(.medium))
                         }
@@ -470,7 +478,7 @@ struct SetupAssistantSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "internaldrive")
-                                Text("This Mac (Standard)")
+                                Text("This Mac (Default)")
                             }
                             .font(.callout.weight(.medium))
                         }
@@ -481,7 +489,7 @@ struct SetupAssistantSheet: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "checkmark.circle.fill")
-                                Text("Change Portable Folder…")
+                                Text("Change Location…")
                             }
                             .font(.callout.weight(.medium))
                         }
@@ -496,7 +504,7 @@ struct SetupAssistantSheet: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Toggle("Also store Save Vault on this portable drive", isOn: $alsoMoveSaveVaultToPortable)
+                    Toggle("Also store Save Vault in this location", isOn: $alsoMoveSaveVaultToPortable)
                         .font(.caption)
                 }
                 if let portableScanSummary {
@@ -529,9 +537,9 @@ struct SetupAssistantSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Automatically install missing emulators, cores & game tools in the background", isOn: $appState.autoInstallMissingRuntimes)
+                Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
                     .toggleStyle(.switch)
-                Text("Lar Games will silently download only what is missing for your chosen systems — with zero popups (Switch emulators remain suggestion-only).")
+                Text("Downloads only what's needed for the systems you selected.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -597,7 +605,7 @@ struct SetupAssistantSheet: View {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Use Portable Folder"
+        panel.prompt = "Choose Location"
         if panel.runModal() == .OK, let url = panel.url {
             pendingCustomRuntimesPath = url.path
             let inspection = appState.inspectPortableFolder(at: url)
@@ -605,7 +613,7 @@ struct SetupAssistantSheet: View {
             let supportsSymlinks = (try? url.resourceValues(forKeys: [.volumeSupportsSymbolicLinksKey]).volumeSupportsSymbolicLinks) ?? true
             portableVolumeWarning = supportsSymlinks
                 ? nil
-                : "This volume reports limited symlink support. An APFS-formatted portable drive is recommended for portable emulators."
+                : "Some emulators may not work on this drive. For best results, choose a folder on your Mac or an APFS-formatted drive."
         }
     }
 

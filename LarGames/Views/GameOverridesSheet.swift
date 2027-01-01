@@ -103,9 +103,9 @@ struct GameOverridesSheet: View {
             }
 
             Form {
-                Section("Build & Runner") {
+                Section("Version & Runner") {
                     if !libraryGame.game.platformSystem.isEmulated {
-                        Picker("Build Preference", selection: $preferredBuild) {
+                        Picker("Preferred Version", selection: $preferredBuild) {
                             ForEach(PreferredBuild.allCases) { build in
                                 Text(build.title).tag(build)
                             }
@@ -117,7 +117,7 @@ struct GameOverridesSheet: View {
                         }
                     }
 
-                    Toggle("Override Runner", isOn: $useCustomRunner)
+                    Toggle("Use Custom Runner", isOn: $useCustomRunner)
                     if useCustomRunner {
                         Picker("Runner", selection: $runnerID) {
                             ForEach(RunnerID.allCases) { runner in
@@ -127,11 +127,11 @@ struct GameOverridesSheet: View {
                     }
                 }
 
-                Section("Display Policy") {
+                Section("Display Mode") {
                     Toggle(isOn: $useCustomDisplayPolicy) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Override Global Display Mode")
-                            Text("Global default: \(globalDisplayPolicy.title)")
+                            Text("Use Custom Display Mode")
+                            Text("Default: \(globalDisplayPolicy.title)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -181,11 +181,12 @@ struct GameOverridesSheet: View {
                     }
                 }
 
-                Section("Save Vault Paths") {
+                Section("Save Locations") {
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("Custom Save Paths — one per line")
+                        Text("Custom Save Locations — one folder per line. Use folders dedicated to this game; restoring a snapshot can remove files added later.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         TextEditor(text: $customSavePathsText)
                             .font(.system(.caption, design: .monospaced))
                             .scrollContentBackground(.hidden)
@@ -201,7 +202,7 @@ struct GameOverridesSheet: View {
                 }
 
                 if let target = targetInstallation {
-                    Section("Local Paths (This Mac Only — \(target.buildVariant.rawValue.uppercased()))") {
+                    Section("Local Paths (This Mac Only)") {
                         TextField("Custom Executable Path", text: $customExecutablePath)
                         if target.buildVariant == .windows {
                             TextField("Custom Wine Prefix Path", text: $winePrefixPath)
@@ -222,7 +223,7 @@ struct GameOverridesSheet: View {
                 Button("Cancel") { dismiss() }
                     .disabled(isSaving)
                     .keyboardShortcut(.cancelAction)
-                Button("Save Options") {
+                Button("Save") {
                     Task { await performSave() }
                 }
                 .buttonStyle(.borderedProminent)

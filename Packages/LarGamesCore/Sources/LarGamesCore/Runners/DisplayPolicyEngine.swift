@@ -90,22 +90,22 @@ public enum DisplayPolicyEngine: Sendable {
             note = nil
         case (.dolphin, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Approximate: opens a sized desktop window filling the screen below the macOS menu bar so Control Center and menus stay reachable."
+            note = "Opens a desktop window sized to fill the screen below the macOS menu bar."
         case (.ppsspp, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Approximate: opens a sized desktop window below the macOS menu bar via per-session config so the menu bar stays reachable."
+            note = "Opens a desktop window sized to fill the screen below the macOS menu bar."
         case (.windowsProton, _):
             effective = requested
-            note = "Approximate: Windows games manage their own windowing and fullscreen mode inside the ARM64 runtime; configure borderless windowed or fullscreen in-game."
+            note = "Windows games manage their own display mode. Adjust windowed or fullscreen settings in-game if needed."
         case (.nativeMacOS, _):
             effective = requested
-            note = "Approximate: native macOS games control their own windowing and fullscreen mode; toggle in-game if needed."
+            note = "Native macOS games manage their own display mode. Adjust window or fullscreen settings in-game if needed."
         case (.switchMetal, .desktopWindow):
             effective = .desktopWindow
-            note = "Approximate: launches without --fullscreen; MacGlantine / Switch emulator uses its windowed mode."
+            note = "Opens in the Switch emulator's windowed mode."
         case (.switchMetal, .fullscreenWithMenuBar):
             effective = .desktopWindow
-            note = "Approximate: Switch emulators expose windowed or edge-to-edge fullscreen; launching windowed so the macOS menu bar stays reachable."
+            note = "Switch emulators support windowed or fullscreen modes; launching windowed so the macOS menu bar stays reachable."
         default:
             effective = requested
             note = nil

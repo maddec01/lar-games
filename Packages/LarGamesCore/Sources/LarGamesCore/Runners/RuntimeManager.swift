@@ -72,6 +72,7 @@ public enum RuntimeManagerError: Error, LocalizedError, Sendable, Equatable {
     case hashMismatch(expected: String, actual: String)
     case unsafeArchiveEntry(String)
     case extractionFailed(String)
+    case downloadFailed(String)
     case codeSignatureInvalid(String)
     case runtimeInUse(String)
     case noPreviousVersion(String)
@@ -80,22 +81,20 @@ public enum RuntimeManagerError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case let .hashMismatch(expected, actual):
-            return "SHA-256 verification failed (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
-        case let .unsafeArchiveEntry(entry):
-            return "Blocked unsafe archive path '\(entry)' (zip-slip protection)."
-        case let .extractionFailed(msg):
-            return "Archive extraction failed: \(msg)"
-        case let .codeSignatureInvalid(msg):
-            return "Code signature verification failed: \(msg)"
-        case let .runtimeInUse(id):
-            return "Cannot modify runtime '\(id)' while an active game session is using it."
-        case let .noPreviousVersion(id):
-            return "No previous managed version available to roll back for '\(id)'."
-        case let .invalidDownloadURL(url):
-            return "Blocked non-HTTPS runtime download URL: \(url)"
-        case let .invalidIdentifier(value):
-            return "Invalid runtime identifier or version: '\(value)'."
+        case .hashMismatch, .codeSignatureInvalid, .invalidDownloadURL:
+            return "The download couldn't be verified, so it wasn't installed."
+        case .unsafeArchiveEntry:
+            return "This file path isn't safe, so the action was cancelled."
+        case .extractionFailed:
+            return "Couldn't unpack the downloaded runtime. Try again."
+        case let .downloadFailed(msg):
+            return msg
+        case .runtimeInUse:
+            return "Close any running game using this runtime before making changes."
+        case .noPreviousVersion:
+            return "No previous version is available to roll back to."
+        case .invalidIdentifier:
+            return "That runtime version isn't valid."
         }
     }
 }
@@ -404,26 +403,26 @@ public actor RuntimeManager {
         RuntimeCatalogEntry(
             id: "proton-arm64",
             version: "protium-signed",
-            displayName: "ARM64 Proton / FEX + Metal",
+            displayName: "Windows Runtime",
             requiredCodeSignBinaries: [
                 RequiredCodeSignBinary(path: "bin/wine", requiredEntitlements: protiumRequiredEntitlements),
                 RequiredCodeSignBinary(path: "bin/wineserver", requiredEntitlements: []),
                 RequiredCodeSignBinary(path: "lib/wine/aarch64-unix/lsteamclient.so", requiredEntitlements: []),
             ],
             expectedTeamID: protiumExpectedTeamID,
-            notes: "Intact signed ARM64 Wine + FEX + Metal runtime (never re-signed; requires macOS 27+ Apple silicon)."
+            notes: "Signed Windows compatibility runtime for Apple silicon (requires macOS 27+)."
         ),
         RuntimeCatalogEntry(
             id: "depotdownloader-arm64",
             version: "3.4.0",
-            displayName: "DepotDownloader (ARM64)",
-            notes: "ARM64 DepotDownloader for Windows Steam depot downloads with QR / Steam Guard (install via Homebrew or managed archive)."
+            displayName: "Windows Steam Downloader",
+            notes: "Downloads Windows Steam games directly inside Lar Games."
         ),
         RuntimeCatalogEntry(
             id: "retroarch",
             version: "local",
-            displayName: "RetroArch + libretro Cores",
-            notes: "Multi-console emulator with isolated per-session configs."
+            displayName: "RetroArch",
+            notes: "Multi-console emulator for classic systems."
         ),
         RuntimeCatalogEntry(
             id: "ppsspp",
@@ -573,7 +572,7 @@ public actor RuntimeManager {
             ("retroarch", "RetroArch"),
             ("ppsspp", "PPSSPP"),
             ("dolphin", "Dolphin"),
-            ("depotdownloader-arm64", "Steam Download Helper"),
+            ("depotdownloader-arm64", "Windows Steam Downloader"),
         ] {
             let current = runtimesDir.appendingPathComponent("\(id)/current", isDirectory: true)
             if fm.fileExists(atPath: current.path) {
@@ -629,7 +628,7 @@ public actor RuntimeManager {
     public func resolveWindowsProtonRuntime() async -> RuntimeStatus {
         guard hostCapabilities.supportsWindowsARM64Runtime else {
             return .unsupportedHost(
-                reason: "Native ARM64 Windows runtime requires Apple silicon and macOS 27+ (current: macOS \(hostCapabilities.macOSMajorVersion).\(hostCapabilities.macOSMinorVersion))."
+                reason: "Windows runtime requires Apple silicon and macOS 27 or later (current: macOS \(hostCapabilities.macOSMajorVersion).\(hostCapabilities.macOSMinorVersion))."
             )
         }
 
@@ -637,9 +636,17 @@ public actor RuntimeManager {
             .appendingPathComponent("proton-arm64/current", isDirectory: true)
         let protiumPath = protiumRuntimeOverridePath ?? Self.protiumRuntimeDefaultPath
 
+        let protiumVersion: String = {
+            let appURL = URL(fileURLWithPath: protiumPath)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+            return Self.bundleShortVersion(at: appURL) ?? ""
+        }()
+
         let candidates: [(path: String, source: RuntimeSource, version: String)] = [
-            (managedCurrent.path, .managed, "managed"),
-            (protiumPath, .externalProtium, "Protium Signed"),
+            (managedCurrent.path, .managed, ""),
+            (protiumPath, .externalProtium, protiumVersion),
         ]
 
         var lastSignatureFailure: String?
@@ -694,7 +701,7 @@ public actor RuntimeManager {
             return .invalidSignature(detail: failure)
         }
         return .missing(
-            guidance: "Install Protium.app or a signed ARM64 Proton/FEX runtime to play Windows Steam games natively on Apple silicon."
+            guidance: "Install Protium to play Windows Steam games on Apple silicon."
         )
     }
 
@@ -734,9 +741,9 @@ public actor RuntimeManager {
         }
 
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return .missing(guidance: "Portable drive is disconnected. Reconnect your drive to use your portable \(names.first ?? managedID) runtime.")
+            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
         }
-        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications or let Lar Games install it automatically.")
+        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications, or let Lar Games install it automatically.")
     }
 
     public func resolveDepotDownloaderBinary() -> RuntimeStatus {
@@ -766,9 +773,9 @@ public actor RuntimeManager {
             }
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return .missing(guidance: "Portable drive is disconnected. Reconnect your drive to access the Windows game downloader.")
+            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
         }
-        return .missing(guidance: "Lar Games can install the Windows Steam game downloader automatically in the background.")
+        return .missing(guidance: "Installs automatically when you download a Windows Steam game.")
     }
 
     public func installedRetroArchCoreNames() -> [String] {
@@ -816,11 +823,11 @@ public actor RuntimeManager {
                 runnerID: .nativeMacOS,
                 displayName: "Native macOS",
                 status: nativeStatus,
-                detail: "Direct macOS .app and Steam macOS build execution."
+                detail: "Runs native macOS apps and Steam Mac builds directly."
             ),
             DetectedRuntimeSummary(
                 runnerID: .windowsProton,
-                displayName: "ARM64 Windows Proton / FEX + Metal",
+                displayName: "Windows Runtime",
                 status: protonStatus,
                 detail: protonDetail(for: protonStatus),
                 canRollback: canRollbackManaged(protonStatus, runtimeID: "proton-arm64")
@@ -830,22 +837,22 @@ public actor RuntimeManager {
                 displayName: "RetroArch",
                 status: retroArchStatus,
                 detail: retroArchStatus.isReady
-                    ? "\(coreCount) libretro core\(coreCount == 1 ? "" : "s") detected; isolated per-session configs enabled."
-                    : "Install RetroArch.app to play Nintendo, Sega, PlayStation, Arcade, and handheld ROMs.",
+                    ? "\(coreCount) emulator \(coreCount == 1 ? "core" : "cores") installed."
+                    : "Plays Nintendo, Sega, PlayStation, Arcade, and handheld ROMs.",
                 canRollback: canRollbackManaged(retroArchStatus, runtimeID: "retroarch")
             ),
             DetectedRuntimeSummary(
                 runnerID: .ppsspp,
                 displayName: "PPSSPP",
                 status: ppssppStatus,
-                detail: "PlayStation Portable native Apple silicon emulator.",
+                detail: "PlayStation Portable emulator for Apple silicon.",
                 canRollback: canRollbackManaged(ppssppStatus, runtimeID: "ppsspp")
             ),
             DetectedRuntimeSummary(
                 runnerID: .dolphin,
                 displayName: "Dolphin",
                 status: dolphinStatus,
-                detail: "GameCube and Wii native Apple silicon emulator.",
+                detail: "GameCube and Wii emulator for Apple silicon.",
                 canRollback: canRollbackManaged(dolphinStatus, runtimeID: "dolphin")
             ),
             DetectedRuntimeSummary(
@@ -864,29 +871,29 @@ public actor RuntimeManager {
                 return "\(name) (Switch)"
             }
         }
-        return "Switch Emulator (Suggested: MacGlantine)"
+        return "Switch Emulator"
     }
 
     private func switchDetail(for status: RuntimeStatus) -> String {
         if let path = status.resolvedPath {
             let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             if name.lowercased().contains("glantine") {
-                return "Detected MacGlantine (Apple silicon native Switch 1 & 2 emulator). Lar Games never downloads Switch emulators, keys, or firmware."
+                return "MacGlantine detected in /Applications (Switch 1 & 2)."
             }
-            return "Detected \(name) in /Applications. Lar Games never downloads Switch emulators, keys, or firmware."
+            return "\(name) detected in /Applications."
         }
-        return "Detection only — never auto-downloaded. Recommended: MacGlantine (runs Switch 1 & 2 natively on Apple silicon), or Ryujinx / Eden / Sudachi."
+        return "Install separately — we recommend MacGlantine for Switch 1 & 2, or use Ryujinx, Eden, or Sudachi."
     }
 
     private func protonDetail(for status: RuntimeStatus) -> String {
         switch status {
         case let .ready(_, _, source, _):
             if source == .externalProtium {
-                return "Verified Apple silicon Windows compatibility runtime (Protium)."
+                return "Verified Windows compatibility runtime (Protium)."
             }
-            return "Verified Apple silicon Windows compatibility runtime."
-        case let .invalidSignature(detail):
-            return "Signature verification failed: \(detail)"
+            return "Verified Windows compatibility runtime."
+        case .invalidSignature:
+            return "This copy couldn't be verified. Reinstall Protium."
         case let .unsupportedHost(reason):
             return reason
         case let .missing(guidance):

@@ -574,7 +574,7 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
             ("sspassword", password),
         ])
         guard let url = comps?.url else {
-            return .unreachable("Could not construct ScreenScraper verification URL.")
+            return .unreachable("Couldn't verify your ScreenScraper account right now. Try again later.")
         }
         do {
             let resp = try await httpClient.send(URLRequest(url: url), maxBytes: 256 * 1024)
@@ -582,7 +582,7 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
                 return .invalidCredentials
             }
             guard (200..<300).contains(resp.statusCode) else {
-                return .unreachable("ScreenScraper returned HTTP \(resp.statusCode).")
+                return .unreachable("Couldn't verify your ScreenScraper account right now. Try again later.")
             }
             guard let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
                   let responseObj = json["response"] as? [String: Any],
@@ -661,7 +661,8 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
                   let mediaURL = URL(string: rawURL),
                   mediaURL.scheme?.lowercased() == "https"
             else { return nil }
-            let region = (media["region"] as? String)?.uppercased() ?? "WORLD"
+            let region = Self.friendlyRegionLabel((media["region"] as? String)?.uppercased() ?? "WOR")
+            let typeLabel = Self.friendlyMediaTypeLabel(type)
             let safeID = "screenscraper:\(slot.rawValue):\(ArtworkCandidate.sanitizedRemoteReference(mediaURL))"
             return ArtworkCandidate(
                 id: safeID,
@@ -669,8 +670,31 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
                 slot: slot,
                 source: .remoteURL(mediaURL),
                 previewURL: mediaURL,
-                label: "\(type) (\(region))"
+                label: "\(typeLabel) (\(region))"
             )
+        }
+    }
+
+    private static func friendlyMediaTypeLabel(_ type: String) -> String {
+        switch type.lowercased() {
+        case "box-2d": return "Box Art"
+        case "box-3d": return "3D Box Art"
+        case "fanart": return "Backdrop"
+        case "wheel-hd", "wheel": return "Logo"
+        case "screenmarquee", "marquees": return "Marquee"
+        case "sstitle": return "Title Screen"
+        case "ss": return "Screenshot"
+        default: return type
+        }
+    }
+
+    private static func friendlyRegionLabel(_ region: String) -> String {
+        switch region.uppercased() {
+        case "WOR", "WORLD": return "World"
+        case "US", "USA": return "US"
+        case "EU", "EUR": return "Europe"
+        case "JP", "JPN": return "Japan"
+        default: return region
         }
     }
 

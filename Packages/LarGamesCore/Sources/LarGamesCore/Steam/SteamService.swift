@@ -124,7 +124,7 @@ public actor SteamWebAPIClient {
     /// Starts a first-party Steam Mobile App QR login session via Valve's `IAuthenticationService/BeginAuthSessionViaQR/v1/`.
     public func beginQRAuthSession(deviceName: String = "Lar Games (macOS)") async throws -> SteamQRChallenge {
         guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/") else {
-            throw SteamAuthError.invalidResponse("Invalid Steam authentication endpoint.")
+            throw SteamAuthError.invalidResponse("Couldn't connect to Steam. Try again later.")
         }
         // Request `k_EAuthTokenPlatformType_MobileApp` (3) so Valve permits silent access-token refresh via
         // `IAuthenticationService/GenerateAccessTokenForApp/v1/` (WebBrowser tokens return AccessDenied on refresh).
@@ -143,7 +143,7 @@ public actor SteamWebAPIClient {
 
         let resp = try await httpClient.send(req, maxBytes: 256 * 1024)
         guard (200..<300).contains(resp.statusCode) else {
-            throw SteamAuthError.rejected("Steam authentication returned HTTP \(resp.statusCode).")
+            throw SteamAuthError.rejected("Couldn't connect to Steam. Try again later.")
         }
         guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
               let body = root["response"] as? [String: Any],
@@ -151,7 +151,7 @@ public actor SteamWebAPIClient {
               let requestID = body["request_id"] as? String, !requestID.isEmpty,
               let challengeURL = body["challenge_url"] as? String, !challengeURL.isEmpty
         else {
-            throw SteamAuthError.invalidResponse("Steam did not return a valid QR challenge.")
+            throw SteamAuthError.invalidResponse("Couldn't create a Steam QR code. Try again.")
         }
         let interval = (body["interval"] as? Double) ?? Double((body["interval"] as? Int) ?? 5)
         return SteamQRChallenge(
@@ -165,7 +165,7 @@ public actor SteamWebAPIClient {
     /// Polls `IAuthenticationService/PollAuthSessionStatus/v1/` once while the QR sign-in sheet is open.
     public func pollQRAuthSession(challenge: SteamQRChallenge) async throws -> SteamQRPollOutcome {
         guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/") else {
-            throw SteamAuthError.invalidResponse("Invalid Steam poll endpoint.")
+            throw SteamAuthError.invalidResponse("Couldn't connect to Steam. Try again later.")
         }
         // Proto3 JSON encodes `uint64` (`client_id`) strictly as a string. Sending it as a JSON number
         // overflows signed 64-bit parsing on Valve's server whenever bit 63 is set (~50% of all QR codes),
@@ -188,7 +188,7 @@ public actor SteamWebAPIClient {
             return .expired
         }
         guard (200..<300).contains(resp.statusCode) else {
-            throw SteamAuthError.rejected("Steam status check returned HTTP \(resp.statusCode).")
+            throw SteamAuthError.rejected("Couldn't check Steam sign-in status. Try again.")
         }
         // Check Valve's `X-eresult` header for explicit expired/invalid challenge codes (8=InvalidParam, 9=FileNotFound, 27=Expired, 42=NoMatch).
         if let eResult = Self.parseEResult(from: resp.headers),
@@ -198,7 +198,7 @@ public actor SteamWebAPIClient {
         guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
               let body = root["response"] as? [String: Any]
         else {
-            throw SteamAuthError.invalidResponse("Unexpected Steam auth status response.")
+            throw SteamAuthError.invalidResponse("Couldn't read Steam's sign-in response. Try again.")
         }
 
         if let refreshToken = body["refresh_token"] as? String, !refreshToken.isEmpty {
@@ -207,7 +207,7 @@ public actor SteamWebAPIClient {
                 ?? directAccess.flatMap(Self.parseSteamID64FromJWT)
                 ?? ""
             guard !steamID.isEmpty else {
-                throw SteamAuthError.invalidResponse("Could not determine SteamID64 from authenticated token.")
+                throw SteamAuthError.invalidResponse("Couldn't complete Steam sign-in. Try again.")
             }
             let effectiveAccessToken: String
             let effectiveRefreshToken: String
@@ -251,7 +251,7 @@ public actor SteamWebAPIClient {
     /// Exchanges a stored Steam `refresh_token` for a fresh short-lived `access_token` via Valve's official API.
     public func refreshAccessToken(steamID64: String, refreshToken: String) async throws -> (accessToken: String, rotatedRefreshToken: String?) {
         guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/") else {
-            throw SteamAuthError.invalidResponse("Invalid Steam token refresh URL.")
+            throw SteamAuthError.invalidResponse("Couldn't connect to Steam. Try again later.")
         }
         // Proto3 JSON encodes `fixed64` (`steamid`) strictly as a string.
         let payload: [String: Any] = [
@@ -269,8 +269,11 @@ public actor SteamWebAPIClient {
         req.httpBody = Data(ScreenScraperArtworkProvider.formEncode([("input_json", jsonString)]).utf8)
 
         let resp = try await httpClient.send(req, maxBytes: 256 * 1024)
+        if resp.statusCode == 401 || resp.statusCode == 403 {
+            throw SteamAuthError.expired
+        }
         guard (200..<300).contains(resp.statusCode) else {
-            throw SteamAuthError.rejected("Steam token refresh failed (HTTP \(resp.statusCode)).")
+            throw SteamAuthError.rejected("Couldn't refresh your Steam session right now. Try again shortly.")
         }
         guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
               let body = root["response"] as? [String: Any],
@@ -278,7 +281,7 @@ public actor SteamWebAPIClient {
         else {
             if let eresult = Self.parseEResult(from: resp.headers),
                [16, 20, 35, 48, 84, 105].contains(eresult) {
-                throw SteamAuthError.rejected("Steam temporarily unavailable (EResult \(eresult)).")
+                throw SteamAuthError.rejected("Steam is temporarily unavailable. Try again shortly.")
             }
             throw SteamAuthError.expired
         }
@@ -393,16 +396,14 @@ public actor SteamWebAPIClient {
         let resp: ArtworkHTTPResponse
         do {
             resp = try await httpClient.send(URLRequest(url: url), maxBytes: 12 * 1024 * 1024)
-        } catch let urlErr as URLError {
-            throw SteamAuthError.rejected("Steam owned-games request failed (network error \(urlErr.code.rawValue)).")
         } catch {
-            throw SteamAuthError.rejected("Steam owned-games request failed.")
+            throw SteamAuthError.rejected("Couldn't connect to Steam. Check your internet connection and try again.")
         }
         guard (200..<300).contains(resp.statusCode) else {
             if resp.statusCode == 401 || resp.statusCode == 403 {
                 throw SteamAuthError.expired
             }
-            throw SteamAuthError.rejected("Steam owned-games request returned HTTP \(resp.statusCode).")
+            throw SteamAuthError.rejected("Couldn't load your Steam library right now. Try again later.")
         }
         guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
               let response = root["response"] as? [String: Any],
@@ -534,7 +535,7 @@ public struct DepotDownloaderInstaller: Sendable {
         try Task.checkCancellation()
         let spec = try prepareProcessSpec(appID: appID, buildVariant: buildVariant)
         guard FileManager.default.isExecutableFile(atPath: spec.executableURL.path) else {
-            throw RunnerError.runtimeUnavailable("DepotDownloader binary not found at \(spec.executableURL.path).")
+            throw RunnerError.runtimeUnavailable("Windows Steam Downloader is missing. Reinstall it in Runtimes & Updates.")
         }
 
         let proc = Process()
@@ -583,7 +584,7 @@ public struct DepotDownloaderInstaller: Sendable {
                 if DepotQRParser.isQRLine(cleaned) {
                     displayMessage = "Waiting for Steam Mobile App QR confirmation…"
                 } else if summary.isEmpty {
-                    displayMessage = "Installing Steam #\(appID)…"
+                    displayMessage = "Downloading \(title)…"
                 } else {
                     displayMessage = summary
                 }
@@ -643,7 +644,7 @@ public struct DepotDownloaderInstaller: Sendable {
                     if cancelledDuringRun && proc.isRunning {
                         proc.terminate()
                     } else {
-                        progress(InstallProgress(fractionCompleted: nil, message: "Starting DepotDownloader for Steam #\(appID)…"))
+                        progress(InstallProgress(fractionCompleted: nil, message: "Starting download for \(title)…"))
                     }
                 } catch {
                     outPipe.fileHandleForReading.readabilityHandler = nil
@@ -671,7 +672,7 @@ public struct DepotDownloaderInstaller: Sendable {
             return .cancelled
         }
         guard exitStatus == 0 else {
-            throw RunnerError.launchFailed("DepotDownloader exited with status \(exitStatus).")
+            throw RunnerError.installFailed("The download didn't finish. Try again, or check Technical Details.")
         }
 
         let ranked = ExecutableResolver.rankedCandidates(

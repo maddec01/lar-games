@@ -121,7 +121,7 @@ struct SystemsOverviewView: View {
                     overviewKPI(
                         label: "TOTAL PLAYTIME",
                         value: totalPlaytime > 0 ? AppState.formatPlaytime(seconds: totalPlaytime) : "0h",
-                        caption: "Unified across all systems",
+                        caption: "Across all systems",
                         icon: "clock.fill"
                     )
                     overviewKPI(
@@ -173,9 +173,9 @@ struct SystemsOverviewView: View {
     private var headerRow: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Systems Overview")
+                Text("Systems")
                     .font(.largeTitle.weight(.bold))
-                Text("All your native Mac, Windows, console, and handheld platforms at a glance.")
+                Text("Your Mac, Windows, console, and handheld libraries at a glance.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -191,7 +191,7 @@ struct SystemsOverviewView: View {
             Button {
                 appState.showingSetupAssistant = true
             } label: {
-                Label("Setup Guide…", systemImage: "wand.and.stars")
+                Label("Setup Assistant…", systemImage: "wand.and.stars")
             }
             .buttonStyle(.bordered)
         }
@@ -324,17 +324,21 @@ struct SystemsOverviewView: View {
                     let missingCore = isRetroArchCoreMissing(for: item)
                     if !item.runtimeStatus.isReady {
                         if item.system == .nintendoSwitch {
-                            Button("Get MacGlantine…") {
+                            Button("Download MacGlantine…") {
                                 NSWorkspace.shared.open(RuntimeUpdateService.macGlantineReleasesURL)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         } else if item.runnerID == .windowsProton {
-                            Button("Get Protium…") {
-                                NSWorkspace.shared.open(RuntimeUpdateService.protiumReleasesURL)
+                            if case .unsupportedHost = item.runtimeStatus {
+                                EmptyView()
+                            } else {
+                                Button("Download Protium…") {
+                                    NSWorkspace.shared.open(RuntimeUpdateService.protiumReleasesURL)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         } else if item.runnerID != .nativeMacOS {
                             Button("Install Runtime") {
                                 Task {
@@ -402,8 +406,22 @@ struct SystemsOverviewView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Capsule().fill(successTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+        } else if case .unsupportedHost = item.runtimeStatus {
+            Text("Unsupported on This Mac")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(warningTint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(warningTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+        } else if case .invalidSignature = item.runtimeStatus {
+            Text("Verification Failed")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(warningTint)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(warningTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
         } else if item.system == .nintendoSwitch {
-            Text("Suggest: MacGlantine")
+            Text("Install Separately")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(warningTint)
                 .padding(.horizontal, 8)
@@ -420,28 +438,41 @@ struct SystemsOverviewView: View {
     }
 
     private var emptySystemsState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "square.grid.3x3.square")
+        let isSearching = !appState.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 14) {
+            Image(systemName: isSearching ? "magnifyingglass" : "square.grid.3x3.square")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary.opacity(0.6))
-            Text("No Systems Configured Yet")
+            Text(isSearching ? "No Matching Systems" : "No Systems Yet")
                 .font(.title3.weight(.semibold))
-            Text("Use the guided Setup Assistant to pick the games and consoles you want to play — Lar Games will set up runtimes automatically.")
+            Text(
+                isSearching
+                    ? "Try a different search or clear your search term."
+                    : "Open the Setup Assistant to choose the platforms you play and add your libraries."
+            )
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 440)
             HStack(spacing: 10) {
-                Button("Open Setup Guide…") {
-                    appState.showingSetupAssistant = true
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(LarTheme.brandFill)
+                if isSearching {
+                    Button("Clear Search") {
+                        appState.searchText = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LarTheme.brandFill)
+                } else {
+                    Button("Open Setup Assistant…") {
+                        appState.showingSetupAssistant = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LarTheme.brandFill)
 
-                Button("Show All Supported Systems") {
-                    showAllSupportedSystems = true
+                    Button("Show All Supported Systems") {
+                        showAllSupportedSystems = true
+                    }
+                    .buttonStyle(.bordered)
                 }
-                .buttonStyle(.bordered)
             }
         }
         .frame(maxWidth: .infinity)
