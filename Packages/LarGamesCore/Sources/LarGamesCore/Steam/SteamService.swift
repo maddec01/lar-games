@@ -56,6 +56,7 @@ public struct SteamAuthTokens: Sendable, Equatable {
 
 public enum SteamQRPollOutcome: Sendable, Equatable {
     case pending(updatedChallenge: SteamQRChallenge?)
+    case scannedAwaitingApproval(updatedChallenge: SteamQRChallenge?)
     case completed(SteamAuthTokens)
     case expired
 }
@@ -166,15 +167,14 @@ public actor SteamWebAPIClient {
         guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/") else {
             throw SteamAuthError.invalidResponse("Invalid Steam poll endpoint.")
         }
-        var payload: [String: Any] = [
+        // Proto3 JSON encodes `uint64` (`client_id`) strictly as a string. Sending it as a JSON number
+        // overflows signed 64-bit parsing on Valve's server whenever bit 63 is set (~50% of all QR codes),
+        // causing `x-eresult=9` (FileNotFound / instant expiration) on the very first poll!
+        let payload: [String: Any] = [
+            "client_id": challenge.clientID,
             "request_id": challenge.requestID,
         ]
-        if let numericID = UInt64(challenge.clientID) {
-            payload["client_id"] = numericID
-        } else {
-            payload["client_id"] = challenge.clientID
-        }
-        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
         let jsonString = String(decoding: jsonData, as: UTF8.self)
 
         var req = URLRequest(url: url)
@@ -229,19 +229,23 @@ public actor SteamWebAPIClient {
             ))
         }
 
+        let hadRemoteInteraction = (body["had_remote_interaction"] as? Bool) ?? false
         let newClientID = Self.stringifiedID(body["new_client_id"])
         let newChallengeURL = (body["new_challenge_url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-        if newClientID != nil || newChallengeURL != nil {
-            return .pending(updatedChallenge: SteamQRChallenge(
+        let updatedChallenge: SteamQRChallenge? = (newClientID != nil || newChallengeURL != nil)
+            ? SteamQRChallenge(
                 clientID: newClientID ?? challenge.clientID,
                 requestID: challenge.requestID,
                 challengeURL: newChallengeURL ?? challenge.challengeURL,
                 pollIntervalSeconds: challenge.pollIntervalSeconds
-            ))
-        }
+            )
+            : nil
 
+        if hadRemoteInteraction {
+            return .scannedAwaitingApproval(updatedChallenge: updatedChallenge)
+        }
         // An empty `response: {}` on HTTP 200 means the user has not confirmed the QR code yet.
-        return .pending(updatedChallenge: nil)
+        return .pending(updatedChallenge: updatedChallenge)
     }
 
     /// Exchanges a stored Steam `refresh_token` for a fresh short-lived `access_token` via Valve's official API.
@@ -249,16 +253,13 @@ public actor SteamWebAPIClient {
         guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/") else {
             throw SteamAuthError.invalidResponse("Invalid Steam token refresh URL.")
         }
-        var payload: [String: Any] = [
+        // Proto3 JSON encodes `fixed64` (`steamid`) strictly as a string.
+        let payload: [String: Any] = [
             "refresh_token": refreshToken,
+            "steamid": steamID64,
             "renewal_type": 1,
         ]
-        if let numericID = UInt64(steamID64) {
-            payload["steamid"] = numericID
-        } else {
-            payload["steamid"] = steamID64
-        }
-        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
         let jsonString = String(decoding: jsonData, as: UTF8.self)
 
         var req = URLRequest(url: url)

@@ -319,6 +319,7 @@ struct SteamQRSignInSheet: View {
 
                 // Poll ONLY while this sheet is open — cancelled immediately on dismiss or completion (zero idle polling!).
                 var consecutivePollErrors = 0
+                var autoRenewalsRemaining = 5
                 while !Task.isCancelled {
                     try await Task.sleep(for: .seconds(currentChallenge.pollIntervalSeconds))
                     guard !Task.isCancelled else { return }
@@ -347,6 +348,13 @@ struct SteamQRSignInSheet: View {
                             self.challenge = updated
                             self.qrImage = CoreImageQRRenderer.render(text: updated.challengeURL)
                         }
+                    case let .scannedAwaitingApproval(updated):
+                        self.statusText = "QR code scanned! Tap Sign In in the Steam app on your phone…"
+                        if let updated {
+                            currentChallenge = updated
+                            self.challenge = updated
+                            self.qrImage = CoreImageQRRenderer.render(text: updated.challengeURL)
+                        }
                     case let .completed(tokens):
                         if let persistError = await appState.completeSteamQRLogin(tokens: tokens) {
                             self.errorMessage = persistError
@@ -358,6 +366,16 @@ struct SteamQRSignInSheet: View {
                         self.statusText = "Signed in!"
                         return
                     case .expired:
+                        if autoRenewalsRemaining > 0 {
+                            autoRenewalsRemaining -= 1
+                            self.statusText = "Refreshing QR code…"
+                            currentChallenge = try await appState.beginSteamQRLogin()
+                            guard !Task.isCancelled else { return }
+                            self.challenge = currentChallenge
+                            self.qrImage = CoreImageQRRenderer.render(text: currentChallenge.challengeURL)
+                            self.statusText = "QR code refreshed — waiting for confirmation on your phone…"
+                            continue
+                        }
                         self.qrImage = nil
                         self.errorMessage = "QR code expired. Click “New QR Code” to try again."
                         return

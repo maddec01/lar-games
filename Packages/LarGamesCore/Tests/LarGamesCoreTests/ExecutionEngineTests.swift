@@ -1465,24 +1465,32 @@ struct ExecutionEngineTests {
             let bodyText = req.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
             if url.contains("BeginAuthSessionViaQR") {
                 #expect(bodyText.contains("platform_type%22%3A3") || bodyText.contains("\"platform_type\":3"))
+                // Use a high-bit uint64 (> Int64.max) just like ~50% of real Valve Steam QR sessions!
                 let json = """
-                {"response":{"client_id":"100","challenge_url":"https://s.team/q/1/100","request_id":"req==","interval":5}}
+                {"response":{"client_id":"13964569031132167823","challenge_url":"https://s.team/q/1/13964569031132167823","request_id":"req/123==","interval":5}}
                 """
                 return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
             } else if url.contains("PollAuthSessionStatus") {
+                let decodedBody = bodyText.removingPercentEncoding ?? bodyText
                 let step = seq.nextPoll()
                 switch step {
                 case 1:
+                    // MUST send 64-bit `client_id` strictly as a JSON string (never unquoted int!) and preserve `/`!
+                    #expect(decodedBody.contains("\"client_id\":\"13964569031132167823\""))
+                    #expect(decodedBody.contains("\"request_id\":\"req/123==\""))
                     // Empty response {} on HTTP 200 MUST be pending, NOT expired!
                     return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{}}".utf8))
                 case 2:
                     // client_id rotation even without new_challenge_url!
-                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{\"new_client_id\":\"200\"}}".utf8))
+                    return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{\"new_client_id\":\"14964569031132167899\"}}".utf8))
                 default:
+                    #expect(decodedBody.contains("\"client_id\":\"14964569031132167899\""))
                     // Refresh-only completion (no access_token in poll body -> client must call GenerateAccessTokenForApp!)
                     return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{\"refresh_token\":\"\(freshJWT)\",\"account_name\":\"larplayer\"}}".utf8))
                 }
             } else if url.contains("GenerateAccessTokenForApp") {
+                let decodedBody = bodyText.removingPercentEncoding ?? bodyText
+                #expect(decodedBody.contains("\"steamid\":\"76561198012345678\""))
                 let n = seq.recordRefresh()
                 if n <= 2 {
                     return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"response\":{\"access_token\":\"\(freshJWT)\"}}".utf8))
@@ -1500,7 +1508,7 @@ struct ExecutionEngineTests {
 
         let steam = SteamWebAPIClient(httpClient: mockClient)
         var challenge = try await steam.beginQRAuthSession()
-        #expect(challenge.clientID == "100")
+        #expect(challenge.clientID == "13964569031132167823")
 
         // Poll 1: empty {} -> pending(nil)
         let poll1 = try await steam.pollQRAuthSession(challenge: challenge)
@@ -1509,8 +1517,8 @@ struct ExecutionEngineTests {
         // Poll 2: client_id rotation without new_challenge_url
         let poll2 = try await steam.pollQRAuthSession(challenge: challenge)
         if case let .pending(updated?) = poll2 {
-            #expect(updated.clientID == "200")
-            #expect(updated.challengeURL == "https://s.team/q/1/100")
+            #expect(updated.clientID == "14964569031132167899")
+            #expect(updated.challengeURL == "https://s.team/q/1/13964569031132167823")
             challenge = updated
         } else {
             Issue.record("Expected client_id rotation")
