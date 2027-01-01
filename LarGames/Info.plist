@@ -32,6 +32,8 @@
 	<string>Copyright © 2026 Lar. MIT License.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Lar Games accesses games, ROMs, and optional portable runtimes or saves on external drives you add to your library.</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>

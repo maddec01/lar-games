@@ -370,16 +370,19 @@ final class AppState {
         }
     }
 
-    init(paths: LarGamesPaths? = nil, secretStore: any SecretStore = KeychainStore()) {
+    init(paths: LarGamesPaths? = nil, secretStore: (any SecretStore)? = nil) {
         let savedCustomRuntimesPath = UserDefaults.standard.string(forKey: Self.customRuntimesPathKey)
         let customRuntimesURL: URL? = savedCustomRuntimesPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(customRuntimesRoot: customRuntimesURL)
+        let resolvedSecretStore: any SecretStore = secretStore ?? LocalEncryptedSecretStore(
+            directory: resolvedPaths.applicationSupportRoot.appendingPathComponent("Auth", isDirectory: true)
+        )
         self.paths = resolvedPaths
         self.customRuntimesPath = savedCustomRuntimesPath
         self.artworkCheckedSignatureByGameID = (UserDefaults.standard.dictionary(forKey: Self.artworkCheckedSignaturesKey) as? [String: String]) ?? [:]
         self.hostCapabilities = .current
-        self.secretStore = secretStore
-        self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: secretStore)
+        self.secretStore = resolvedSecretStore
+        self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: resolvedSecretStore)
         self.workspaceBridge = WorkspaceSessionBridgeImpl()
         self.profileStore = CompatibilityProfileStore(userOverridesURL: resolvedPaths.compatibilityOverridesURL)
         self.steamClient = SteamWebAPIClient()
@@ -395,7 +398,7 @@ final class AppState {
         }()
         let savedConsoleArt = UserDefaults.standard.string(forKey: Self.customConsoleArtFolderKey)
         let savedSteamID = UserDefaults.standard.string(forKey: Self.steamID64Key)
-            ?? (try? secretStore.secret(forAccount: KeychainAccount.steamID64))
+            ?? (try? resolvedSecretStore.secret(forAccount: KeychainAccount.steamID64))
             ?? ""
         let savedRAHardcore = UserDefaults.standard.bool(forKey: Self.raHardcoreKey)
         let savedVaultPath = UserDefaults.standard.string(forKey: Self.saveVaultPathKey)
@@ -413,12 +416,12 @@ final class AppState {
         self.customSaveVaultPath = savedVaultPath
         self.autoInstallMissingRuntimes = savedAutoInstall
         self.hasCompletedOnboarding = savedOnboarding
-        self.providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
-        self.hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
-        self.hasSteamQRSession = secretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
-            || secretStore.hasSecret(forAccount: KeychainAccount.steamRefreshToken)
-        self.steamAccountName = try? secretStore.secret(forAccount: KeychainAccount.steamAccountName)
-        self.screenScraperUsername = try? secretStore.secret(forAccount: KeychainAccount.screenScraperUsername)
+        self.providerCredentialStatus = Self.computeCredentialStatus(using: resolvedSecretStore)
+        self.hasSteamWebAPIKey = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+        self.hasSteamQRSession = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
+            || resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamRefreshToken)
+        self.steamAccountName = try? resolvedSecretStore.secret(forAccount: KeychainAccount.steamAccountName)
+        self.screenScraperUsername = try? resolvedSecretStore.secret(forAccount: KeychainAccount.screenScraperUsername)
         self.localSteamUserHints = SteamWebAPIClient.detectLocalSteamUsers()
 
         let rtManager = RuntimeManager(paths: resolvedPaths, hostCapabilities: hostCapabilities)
@@ -448,7 +451,7 @@ final class AppState {
             self.repository = repo
             self.scanner = LibraryScannerCoordinator(repository: repo)
             let cache = ArtworkDiskCache(rootDirectory: resolvedPaths.artworkCacheDirectory)
-            self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: secretStore)
+            self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: resolvedSecretStore)
             let monitor = ProcessSessionMonitor(
                 repository: repo,
                 runtimeManager: rtManager,
@@ -468,7 +471,7 @@ final class AppState {
             )
             self.sessionMonitor = monitor
             self.achievementsService = AchievementsService(
-                secretStore: secretStore,
+                secretStore: resolvedSecretStore,
                 credentialCoordinator: steamCredentialCoordinator,
                 repository: repo
             )
@@ -1103,7 +1106,7 @@ final class AppState {
             )
         } catch {
             refreshCredentialState()
-            return "Couldn't save your Steam sign-in in Keychain. Try again."
+            return "Couldn't save your Steam sign-in. Try again."
         }
         let switchedAccount = !previousSteamID.isEmpty && previousSteamID != tokens.steamID64
         steamID64 = tokens.steamID64
@@ -1168,7 +1171,7 @@ final class AppState {
         do {
             try steamCredentialCoordinator.signOutSteam()
         } catch {
-            signOutErrorMessage = "Couldn't remove all Steam sign-in data from Keychain. Try signing out again."
+            signOutErrorMessage = "Couldn't remove all Steam sign-in data. Try signing out again."
         }
         refreshCredentialState()
         if let signOutErrorMessage {
@@ -1275,7 +1278,7 @@ final class AppState {
             || accounts.contains(KeychainAccount.steamRefreshToken) {
             Task { await refreshAchievementsFromDB() }
         }
-        return failed ? "Couldn't remove saved sign-in data from Keychain." : nil
+        return failed ? "Couldn't remove saved sign-in data." : nil
     }
 
     // MARK: - Execution Engine, Runtimes & Steam Sync

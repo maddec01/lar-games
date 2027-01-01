@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import IOKit
 import LocalAuthentication
 import Security
 
@@ -38,13 +40,13 @@ public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .unexpectedStatus:
-            return "Couldn't access macOS Keychain."
+            return "Couldn't access saved sign-in storage."
         case .invalidUTF8Data:
-            return "Couldn't read saved sign-in data from Keychain."
+            return "Couldn't read saved sign-in data."
         case .unreadableVault:
-            return "Your macOS Keychain is currently locked. Existing sign-ins were kept intact."
+            return "Saved sign-in storage is currently locked. Existing sign-ins were kept intact."
         case .corruptedVaultData:
-            return "Couldn't read saved sign-in data from Keychain. Existing sign-ins were kept intact."
+            return "Couldn't read saved sign-in data. Existing sign-ins were kept intact."
         }
     }
 }
@@ -569,6 +571,195 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             // Also clean up any stray legacy item in the active tier if present.
             let useDP = isDataProtectionAvailableLocked()
             try? backend.deleteRawItem(service: service, account: account, useDataProtection: useDP)
+        }
+    }
+
+    public func hasSecret(forAccount account: String) -> Bool {
+        lock.withLock {
+            guard let vault = try? loadVaultLocked(), let value = vault[account] else {
+                return false
+            }
+            return !value.isEmpty
+        }
+    }
+}
+
+/// App-private AES-256-GCM encrypted credential store inside `~/Library/Application Support/Lar Games/Auth/`
+/// (`0700` directory, `0600` files).
+///
+/// Deliberately avoids macOS's legacy Login Keychain (`SecItem*` without a Data Protection provisioning
+/// profile) so Developer ID builds and Sparkle updates NEVER trigger macOS Keychain password prompts
+/// (`SecurityAgent`), while still keeping all tokens encrypted at rest (bound to a per-install random key
+/// mixed with the Mac's hardware `IOPlatformUUID` via `HKDF<SHA256>`).
+public final class LocalEncryptedSecretStore: SecretStore, @unchecked Sendable {
+    public let directoryURL: URL
+    public let vaultURL: URL
+    public let keyURL: URL
+
+    private let lock = NSLock()
+    private var cachedVault: [String: String]?
+
+    public init(directory: URL) {
+        self.directoryURL = directory
+        self.vaultURL = directory.appendingPathComponent("vault.enc", isDirectory: false)
+        self.keyURL = directory.appendingPathComponent("device.key", isDirectory: false)
+    }
+
+    private static func machineUUIDData() -> Data {
+        let matching = IOServiceMatching("IOPlatformExpertDevice")
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        if service != 0 {
+            defer { IOObjectRelease(service) }
+            if let uuid = IORegistryEntryCreateCFProperty(
+                service,
+                kIOPlatformUUIDKey as CFString,
+                kCFAllocatorDefault,
+                0
+            )?.takeRetainedValue() as? String, !uuid.isEmpty {
+                return Data(uuid.utf8)
+            }
+        }
+        return Data("works.lar.games.fallback-host".utf8)
+    }
+
+    private func ensureDirectoryLocked() throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: directoryURL.path) {
+            try fm.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
+        }
+    }
+
+    private func loadOrCreateSymmetricKeyLocked(createIfMissing: Bool) throws -> SymmetricKey? {
+        let fm = FileManager.default
+        let rawKeyData: Data
+        if fm.fileExists(atPath: keyURL.path) {
+            rawKeyData = try Data(contentsOf: keyURL)
+            guard rawKeyData.count == 32 else {
+                throw KeychainStoreError.corruptedVaultData
+            }
+        } else {
+            guard createIfMissing else { return nil }
+            try ensureDirectoryLocked()
+            let generated = SymmetricKey(size: .bits256)
+            rawKeyData = generated.withUnsafeBytes { Data($0) }
+            try writeFile0600(rawKeyData, to: keyURL)
+        }
+
+        return HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: rawKeyData),
+            salt: Data("works.lar.games.local-vault.v1".utf8),
+            info: Self.machineUUIDData(),
+            outputByteCount: 32
+        )
+    }
+
+    private func writeFile0600(_ data: Data, to destination: URL) throws {
+        try ensureDirectoryLocked()
+        let tmpURL = directoryURL.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw KeychainStoreError.unexpectedStatus(OSStatus(errno))
+        }
+        var writeFailed = false
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    writeFailed = true
+                    break
+                }
+                offset += n
+            }
+        }
+        _ = fsync(fd)
+        _ = close(fd)
+        if writeFailed {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw KeychainStoreError.unexpectedStatus(OSStatus(errno))
+        }
+        _ = chmod(tmpURL.path, 0o600)
+        if rename(tmpURL.path, destination.path) != 0 {
+            let err = errno
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw KeychainStoreError.unexpectedStatus(OSStatus(err))
+        }
+    }
+
+    private func loadVaultLocked() throws -> [String: String] {
+        if let cachedVault {
+            return cachedVault
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: vaultURL.path) else {
+            cachedVault = [:]
+            return [:]
+        }
+        guard let key = try loadOrCreateSymmetricKeyLocked(createIfMissing: false) else {
+            throw KeychainStoreError.corruptedVaultData
+        }
+        let ciphertext = try Data(contentsOf: vaultURL)
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
+            let plaintext = try AES.GCM.open(sealedBox, using: key)
+            let decoded = try JSONDecoder().decode([String: String].self, from: plaintext)
+            cachedVault = decoded
+            return decoded
+        } catch {
+            throw KeychainStoreError.corruptedVaultData
+        }
+    }
+
+    private func saveVaultLocked(_ vault: [String: String]) throws {
+        let fm = FileManager.default
+        if vault.isEmpty {
+            if fm.fileExists(atPath: vaultURL.path) {
+                try fm.removeItem(at: vaultURL)
+            }
+            cachedVault = [:]
+            return
+        }
+        guard let key = try loadOrCreateSymmetricKeyLocked(createIfMissing: true) else {
+            throw KeychainStoreError.corruptedVaultData
+        }
+        let plaintext = try JSONEncoder().encode(vault)
+        let sealed = try AES.GCM.seal(plaintext, using: key)
+        guard let combined = sealed.combined else {
+            throw KeychainStoreError.corruptedVaultData
+        }
+        try writeFile0600(combined, to: vaultURL)
+        cachedVault = vault
+    }
+
+    public func setSecret(_ value: String, forAccount account: String) throws {
+        try lock.withLock {
+            var vault = try loadVaultLocked()
+            vault[account] = value
+            try saveVaultLocked(vault)
+        }
+    }
+
+    public func secret(forAccount account: String) throws -> String? {
+        try lock.withLock {
+            let vault = try loadVaultLocked()
+            return vault[account]
+        }
+    }
+
+    public func deleteSecret(forAccount account: String) throws {
+        try lock.withLock {
+            var vault = try loadVaultLocked()
+            if vault.removeValue(forKey: account) != nil {
+                try saveVaultLocked(vault)
+            }
         }
     }
 
