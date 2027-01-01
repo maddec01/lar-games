@@ -41,7 +41,7 @@ jobs:
     macos:
         name: macOS build and tests
         runs-on: macos-26
-        timeout-minutes: 25
+        timeout-minutes: 35
         steps:
             - name: Set git's default branch
               run: git config --global init.defaultBranch main
@@ -52,7 +52,7 @@ jobs:
                   persist-credentials: false
 
             - name: Core unit tests
-              run: swift test --package-path Packages/LarGamesCore
+              run: swift test --package-path Packages/LarGamesCore --no-parallel
 
             - name: Build arm64 unsigned app
               run: bash scripts/build-release.sh --unsigned --version 0.1.0-nightly.20260101.1 --output-dir release-assets

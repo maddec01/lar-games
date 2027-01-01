@@ -541,5 +541,13 @@ private enum SchemaMigrations {
         Migration(version: 3, sql: """
             ALTER TABLE game_artwork ADD COLUMN source_fingerprint TEXT;
         """),
+        // Version 4: persist Steam last-played timestamp, owning Steam account ID (for clean account isolation),
+        // and last Steam playtime sync timestamp (to prevent double-counting sessions Steam already recorded).
+        Migration(version: 4, sql: """
+            ALTER TABLE games ADD COLUMN steam_last_played_at REAL;
+            ALTER TABLE games ADD COLUMN steam_owner_account_id TEXT;
+            ALTER TABLE games ADD COLUMN steam_playtime_synced_at REAL;
+            CREATE INDEX idx_games_steam_owner ON games(steam_owner_account_id);
+        """),
     ]
 }

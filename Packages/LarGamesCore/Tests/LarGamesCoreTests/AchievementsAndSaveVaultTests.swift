@@ -345,6 +345,188 @@ struct AchievementsAndSaveVaultTests {
         let summariesNone = try await repo.fetchAchievementSummariesByGameID(steamAccountID: nil, raAccountID: nil)
         #expect(summariesNone.isEmpty)
 
+        // Verify token-only RetroAchievements sync (NO Web API key required — uses r=patch + r=unlocks)!
+        let tokenOnlySecrets = InMemorySecretStore(initial: [
+            KeychainAccount.retroAchievementsUsername: "TokenPlayer",
+            KeychainAccount.retroAchievementsToken: "TOKEN_ONLY_123",
+        ])
+        let tokenOnlyHTTP = MockAchievementsHTTPClient { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            if urlStr.contains("r=gameid") {
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"Success\":true,\"GameID\":555}".utf8))
+            } else if urlStr.contains("r=patch") {
+                let json = """
+                {"Success":true,"PatchData":{"Achievements":[
+                  {"ID":101000001,"Title":"Warning: Unknown Emulator","Description":"Synthetic RA warning","Points":0,"BadgeName":"00000","Flags":3},
+                  {"ID":10,"Title":"Token First","Description":"Beat stage 1","Points":10,"BadgeName":"100","Flags":3},
+                  {"ID":11,"Title":"Token Hardcore","Description":"No damage","Points":25,"BadgeName":"101","Flags":3},
+                  {"ID":12,"Title":"Token Locked","Description":"Final boss","Points":50,"BadgeName":"102","Flags":3}
+                ]}}
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            } else if urlStr.contains("r=unlocks") && urlStr.contains("h=1") {
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"Success\":true,\"UserUnlocks\":[11]}".utf8))
+            } else if urlStr.contains("r=unlocks") && urlStr.contains("h=0") {
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data("{\"Success\":true,\"UserUnlocks\":[101000001,10,11]}".utf8))
+            }
+            return ArtworkHTTPResponse(statusCode: 404, headers: [:], data: Data())
+        }
+        let tokenOnlySvc = AchievementsService(httpClient: tokenOnlyHTTP, secretStore: tokenOnlySecrets, repository: repo)
+        let refreshedGames = try await repo.fetchLibraryGames()
+        let snesGameID = try #require(refreshedGames.first { $0.game.source == .rom }?.id)
+
+        // Pre-seed a real earn timestamp (> 1000) for TokenPlayer ach 10 and verify token-only sync preserves it
+        // instead of overwriting it with the 1970-01-01 sentinel!
+        let realEarnDate = Date(timeIntervalSince1970: 1_710_000_000)
+        try await repo.upsertAchievements([
+            AchievementRecord(
+                gameID: snesGameID,
+                provider: .retroAchievements,
+                accountID: "TokenPlayer",
+                externalID: "555:10",
+                title: "Token First",
+                points: 10,
+                unlockedAt: realEarnDate
+            ),
+        ])
+
+        let tokenSummary = await tokenOnlySvc.syncAll(games: refreshedGames, steamID64: "")
+        #expect(tokenSummary.raGamesSynced == 1)
+        #expect(tokenSummary.totalAchievementsUpserted == 3)
+        let perGameAchs = try await repo.fetchAchievements(forGameID: snesGameID, steamAccountID: nil, raAccountID: "TokenPlayer")
+        #expect(perGameAchs.count == 3)
+        #expect(!perGameAchs.contains { $0.externalID.hasSuffix(":101000001") })
+        #expect(perGameAchs.filter(\.isUnlocked).count == 2)
+        #expect(perGameAchs.filter(\.isHardcoreUnlocked).count == 1)
+        let ach10 = try #require(perGameAchs.first { $0.externalID == "555:10" })
+        #expect(ach10.unlockedAt == realEarnDate)
+
+        // Verify Steam owned games persist lastPlayedAt, isolate accounts on switch/sign-out,
+        // protect custom artwork & Save Vault snapshots on sign-out, and never double-count OR drop
+        // local sessions recorded after Steam playtime sync!
+        let syncTime = Date(timeIntervalSince1970: 1_720_000_000)
+        let steamPlayedAt = Date(timeIntervalSince1970: 1_719_500_000)
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999111, title: "Account A Exclusive", playtimeSeconds: 36_000, lastPlayedAt: steamPlayedAt),
+            SteamOwnedGame(appID: 999112, title: "Account A With Snapshot", playtimeSeconds: 7200, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: syncTime)
+        let afterAccountA = try await repo.fetchLibraryGames()
+        let acctAGame = try #require(afterAccountA.first { $0.game.steamAppID == 999111 })
+        let snapGame = try #require(afterAccountA.first { $0.game.steamAppID == 999112 })
+        #expect(acctAGame.lastPlayedAt == steamPlayedAt)
+        #expect(acctAGame.combinedPlaytimeSeconds == 36_000)
+
+        // Attach a local 30-minute play session AFTER syncTime -> combined playtime MUST be 10h30m (37_800s).
+        let localSessionStart = syncTime.addingTimeInterval(300)
+        let localSessionEnd = localSessionStart.addingTimeInterval(1800)
+        let localSession = PlaySessionRecord(
+            gameID: acctAGame.id,
+            runnerID: .windowsProton,
+            deviceID: "test-dev",
+            startedAt: localSessionStart,
+            endedAt: localSessionEnd,
+            durationSeconds: 1800,
+            status: .completed,
+            launchStrategy: .winePrefix
+        )
+        try await repo.insertPlaySession(localSession)
+        let afterLocalSession = try await repo.fetchLibraryGames()
+        let gameAfterLocal = try #require(afterLocalSession.first { $0.id == acctAGame.id })
+        #expect(gameAfterLocal.combinedPlaytimeSeconds == 37_800)
+
+        // Re-sync Steam returning UNCHANGED 10h (36_000s) -> playtime MUST STAY 10h30m (37_800s), NEVER drop back to 10h!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999111, title: "Account A Exclusive", playtimeSeconds: 36_000, lastPlayedAt: steamPlayedAt),
+            SteamOwnedGame(appID: 999112, title: "Account A With Snapshot", playtimeSeconds: 7200, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: localSessionEnd.addingTimeInterval(600))
+        let afterUnchangedSync = try await repo.fetchLibraryGames()
+        let gameAfterUnchanged = try #require(afterUnchangedSync.first { $0.id == acctAGame.id })
+        #expect(gameAfterUnchanged.combinedPlaytimeSeconds == 37_800)
+
+        // Partial Steam catch-up (10h05m = 36_300s) -> MUST STAY 10h30m (37_800s), NEVER regress to 10h05m or double-count to 10h35m!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999111, title: "Account A Exclusive", playtimeSeconds: 36_300, lastPlayedAt: localSessionEnd),
+            SteamOwnedGame(appID: 999112, title: "Account A With Snapshot", playtimeSeconds: 7200, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: localSessionEnd.addingTimeInterval(900))
+        let afterPartialCatchUp = try await repo.fetchLibraryGames()
+        let gameAfterPartial = try #require(afterPartialCatchUp.first { $0.id == acctAGame.id })
+        #expect(gameAfterPartial.combinedPlaytimeSeconds == 37_800)
+
+        // When Steam later fully catches up to 10h30m (37_800s) -> playtime MUST NOT double-count to 11h!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999111, title: "Account A Exclusive", playtimeSeconds: 37_800, lastPlayedAt: localSessionEnd),
+            SteamOwnedGame(appID: 999112, title: "Account A With Snapshot", playtimeSeconds: 7200, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: localSessionEnd.addingTimeInterval(1200))
+        let afterCaughtUpSync = try await repo.fetchLibraryGames()
+        let gameAfterCaughtUp = try #require(afterCaughtUpSync.first { $0.id == acctAGame.id })
+        #expect(gameAfterCaughtUp.combinedPlaytimeSeconds == 37_800)
+
+        // Subsequent playtime recorded on another device (10h50m = 39_000s) -> cleanly advances to 39_000s!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999111, title: "Account A Exclusive", playtimeSeconds: 39_000, lastPlayedAt: localSessionEnd.addingTimeInterval(1500)),
+            SteamOwnedGame(appID: 999112, title: "Account A With Snapshot", playtimeSeconds: 7200, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: localSessionEnd.addingTimeInterval(1600))
+        let afterRemoteAdvance = try await repo.fetchLibraryGames()
+        let gameAfterRemoteAdvance = try #require(afterRemoteAdvance.first { $0.id == acctAGame.id })
+        #expect(gameAfterRemoteAdvance.combinedPlaytimeSeconds == 39_000)
+
+        // Protect custom user artwork AND Save Vault snapshots on uninstalled Steam titles during sign-out/switch!
+        try await repo.upsertArtwork(GameArtworkRecord(
+            gameID: snapGame.id,
+            slot: .cover,
+            providerID: ArtworkProviderID.userCustom.rawValue,
+            sourceURL: "/tmp/custom.png",
+            localCachePath: "custom/cover.png",
+            isUserOverride: true
+        ))
+        try await repo.insertSaveSnapshot(SaveSnapshotRecord(
+            gameID: snapGame.id,
+            deviceID: "test-dev",
+            createdAt: syncTime,
+            trigger: .manual,
+            contentHash: "abc123",
+            fileCount: 1,
+            totalBytes: 42,
+            manifestJSON: "{}"
+        ))
+
+        // Switching to Account B prunes clean Account A titles (add an extra clean title to confirm pruning),
+        // while preserving `snapGame` (custom art + snapshot) and wiping its old Steam account metadata!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999113, title: "Account A Ephemeral", playtimeSeconds: 300, lastPlayedAt: steamPlayedAt),
+        ], accountID: "76561198000000001", now: syncTime.addingTimeInterval(1300))
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999222, title: "Account B Exclusive", playtimeSeconds: 600, lastPlayedAt: nil),
+        ], accountID: "76561198000000002", now: syncTime.addingTimeInterval(1400))
+        let afterAccountB = try await repo.fetchLibraryGames()
+        #expect(!afterAccountB.contains { $0.game.steamAppID == 999113 })
+        #expect(afterAccountB.contains { $0.game.steamAppID == 999222 })
+        let preservedSnapGame = try #require(afterAccountB.first { $0.id == snapGame.id })
+        #expect(preservedSnapGame.artwork[.cover]?.isUserOverride == true)
+        #expect(preservedSnapGame.game.steamPlaytimeSeconds == nil)
+        #expect(preservedSnapGame.game.steamOwnerAccountID == nil)
+        let preservedSnaps = try await repo.fetchSaveSnapshots(gameID: snapGame.id)
+        #expect(preservedSnaps.count == 1)
+
+        // Signing out prunes ephemeral Account B catalog titles while keeping durable records & hidden tombstones intact!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999222, title: "Account B Exclusive", playtimeSeconds: 600, lastPlayedAt: nil),
+            SteamOwnedGame(appID: 999223, title: "Account B Hidden", playtimeSeconds: 0, lastPlayedAt: nil),
+        ], accountID: "76561198000000002", now: syncTime.addingTimeInterval(1450))
+        let hiddenTarget = try #require((try await repo.fetchLibraryGames()).first { $0.game.steamAppID == 999223 })
+        try await repo.hideGame(gameID: hiddenTarget.id)
+        try await repo.clearUninstalledOwnedSteamGames(forAccountID: "76561198000000002")
+        let afterSignOut = try await repo.fetchLibraryGames()
+        #expect(!afterSignOut.contains { $0.game.steamAppID == 999222 })
+        #expect(afterSignOut.contains { $0.id == snapGame.id })
+        // Re-signing in with Account B MUST keep the hidden game hidden (tombstone was not deleted on sign-out)!
+        try await repo.upsertOwnedSteamGames([
+            SteamOwnedGame(appID: 999223, title: "Account B Hidden", playtimeSeconds: 0, lastPlayedAt: nil),
+        ], accountID: "76561198000000002", now: syncTime.addingTimeInterval(1500))
+        let afterReSignIn = try await repo.fetchLibraryGames()
+        #expect(!afterReSignIn.contains { $0.game.steamAppID == 999223 })
+        try await repo.clearUninstalledOwnedSteamGames(forAccountID: "76561198000000002")
+
         // Verify transport error NEVER leaks Steam API key (`?key=STEAM_SECRET_999`)!
         let failingHTTP = MockAchievementsHTTPClient { req in
             throw URLError(.cannotConnectToHost, userInfo: [NSURLErrorFailingURLStringErrorKey: req.url?.absoluteString ?? ""])

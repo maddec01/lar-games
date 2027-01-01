@@ -307,6 +307,7 @@ struct GameCoverArtworkView: View {
     let width: CGFloat
     let height: CGFloat
     let isSelected: Bool
+    var achievementProgress: Double? = nil
     var cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
     var onOpenDetail: (() -> Void)? = nil
     var onToggleFavorite: (() -> Void)? = nil
@@ -441,6 +442,7 @@ struct GameCoverArtworkView: View {
                     hoverOverlay(cornerRadius: cornerRadius)
                 }
             }
+            .larArtworkProgress(achievementProgress, isHovered: isHovered)
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay {
                 if isSelected {
@@ -737,12 +739,18 @@ struct LibraryGridView: View {
     private func shelfCard(entry: ShelfRow.Entry, artworkHeight: CGFloat) -> some View {
         let item = entry.game
         let trailingMeta = trailingCaptionMeta(for: item)
+        let achSummary = appState.achievementSummariesByGameID[item.id]
+        let achProgress: Double? = {
+            guard let achSummary, achSummary.totalCount > 0, achSummary.unlockedCount > 0 else { return nil }
+            return achSummary.completionFraction
+        }()
         return VStack(alignment: .leading, spacing: 7) {
             GameCoverArtworkView(
                 libraryGame: item,
                 width: entry.width,
                 height: artworkHeight,
                 isSelected: appState.selectedGameID == item.id,
+                achievementProgress: achProgress,
                 cacheRoot: appState.paths.artworkCacheDirectory,
                 onOpenDetail: {
                     appState.selectedGameID = item.id

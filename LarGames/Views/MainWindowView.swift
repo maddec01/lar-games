@@ -96,7 +96,13 @@ struct MainWindowView: View {
         case .allGames, .recentlyPlayed, .favorites, .platform:
             let count = appState.filteredGames.count
             return count == 1 ? "1 game" : "\(count) games"
-        case .achievements, .saveVault, .runtimes:
+        case .steamLibrary:
+            let count = appState.visibleSteamLibraryGames.count
+            return count == 1 ? "1 Steam title" : "\(count) Steam titles"
+        case .systems:
+            let count = appState.discoveredPlatforms.count
+            return count == 1 ? "1 active system" : "\(count) active systems"
+        case .home, .achievements, .saveVault, .runtimes:
             return ""
         }
     }
@@ -137,6 +143,21 @@ struct MainWindowView: View {
 
             if !appState.isCouchModeActive {
                 ToolbarItemGroup(placement: .primaryAction) {
+                    if !appState.activeRuntimeInstalls.isEmpty {
+                        Button {
+                            appState.selectedSection = .runtimes
+                            detailGameID = nil
+                        } label: {
+                            HStack(spacing: 5) {
+                                ProgressView().controlSize(.mini)
+                                Text("Installing Runtime…")
+                                    .font(.caption.weight(.medium))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
                     if !gamepad.connectedControllerNames.isEmpty {
                         Label(gamepad.connectedControllerNames.first ?? "Controller", systemImage: "gamecontroller.fill")
                             .font(.caption.weight(.medium))
@@ -146,6 +167,16 @@ struct MainWindowView: View {
                     if detailGameID == nil && isLibrarySection(appState.selectedSection) {
                         viewOptionsMenu
                     }
+
+                    displayModeToolbarMenu
+
+                    Button {
+                        appState.showingSetupAssistant = true
+                    } label: {
+                        Label("Setup", systemImage: "wand.and.stars")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .help("Open Guided Setup Assistant")
 
                     Button {
                         couchDetailGameID = nil
@@ -296,6 +327,16 @@ struct MainWindowView: View {
                 }
             )
         }
+        .sheet(isPresented: $appState.showingSteamSignInSheet) {
+            SteamQRSignInSheet(appState: appState) {
+                appState.showingSteamSignInSheet = false
+            }
+        }
+        .sheet(isPresented: $appState.showingSetupAssistant) {
+            SetupAssistantSheet(appState: appState) {
+                appState.showingSetupAssistant = false
+            }
+        }
         .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .task {
             gamepad.onCommand = { command in
@@ -317,7 +358,7 @@ struct MainWindowView: View {
         switch section {
         case .allGames, .recentlyPlayed, .favorites, .platform:
             return true
-        case .achievements, .saveVault, .runtimes:
+        case .home, .systems, .steamLibrary, .achievements, .saveVault, .runtimes:
             return false
         }
     }
@@ -384,6 +425,28 @@ struct MainWindowView: View {
         .help("Layout, filter, sort, and refresh library")
     }
 
+    private var displayModeToolbarMenu: some View {
+        Menu {
+            Section("Global Default Display Mode") {
+                ForEach(DisplayPolicy.allCases) { policy in
+                    Button {
+                        appState.globalDisplayPolicy = policy
+                    } label: {
+                        if appState.globalDisplayPolicy == policy {
+                            Label(policy.title, systemImage: "checkmark")
+                        } else {
+                            Text(policy.title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(appState.globalDisplayPolicy.title, systemImage: "macwindow")
+                .labelStyle(.titleAndIcon)
+        }
+        .help("Global default display mode for all games (individual titles can override in Game Details)")
+    }
+
     private func errorBanner(_ message: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -424,9 +487,18 @@ struct MainWindowView: View {
             .listRowSeparator(.hidden)
 
             Section("Library") {
-                sidebarRow(.allGames, count: appState.games.count)
-                sidebarRow(.recentlyPlayed, count: appState.games.filter { $0.lastPlayedAt != nil }.count)
-                sidebarRow(.favorites, count: appState.games.filter { $0.game.isFavorite }.count)
+                sidebarRow(.home, count: nil)
+                sidebarRow(.systems, count: appState.discoveredPlatforms.count)
+                sidebarRow(.allGames, count: appState.visibleLibraryGames.count)
+                sidebarRow(.recentlyPlayed, count: appState.visibleLibraryGames.filter { $0.lastPlayedAt != nil }.count)
+                sidebarRow(.favorites, count: appState.visibleLibraryGames.filter { $0.game.isFavorite }.count)
+                sidebarRow(.steamLibrary, count: appState.visibleSteamLibraryGames.count)
+            }
+
+            Section("Tools") {
+                sidebarRow(.achievements, count: nil)
+                sidebarRow(.saveVault, count: nil)
+                sidebarRow(.runtimes, count: nil)
             }
 
             if !appState.discoveredPlatforms.isEmpty {
@@ -435,12 +507,6 @@ struct MainWindowView: View {
                         sidebarPlatformRow(entry.system, count: entry.count)
                     }
                 }
-            }
-
-            Section("Tools") {
-                sidebarRow(.achievements, count: nil)
-                sidebarRow(.saveVault, count: nil)
-                sidebarRow(.runtimes, count: nil)
             }
         }
         .listStyle(.sidebar)
@@ -502,6 +568,33 @@ struct MainWindowView: View {
             .onKeyPress(.escape) { handleGamepadCommand(.back); return .handled }
         } else {
             switch appState.selectedSection {
+            case .home:
+                HomeOverviewView(
+                    appState: appState,
+                    onOpenDetail: { selected in
+                        detailGameID = selected.id
+                    },
+                    onOpenSystem: { sys in
+                        appState.selectedSection = .platform(sys)
+                    },
+                    onOpenAllSystems: {
+                        appState.selectedSection = .systems
+                    },
+                    onOpenSteamLibrary: {
+                        appState.selectedSection = .steamLibrary
+                    },
+                    onChangeArtwork: { selected in
+                        artworkPickerGame = selected
+                    }
+                )
+            case .systems:
+                SystemsOverviewView(appState: appState) { sys in
+                    appState.selectedSection = .platform(sys)
+                }
+            case .steamLibrary:
+                SteamLibraryView(appState: appState) { selected in
+                    detailGameID = selected.id
+                }
             case .allGames, .recentlyPlayed, .favorites, .platform:
                 LibraryGridView(
                     appState: appState,
@@ -517,7 +610,9 @@ struct MainWindowView: View {
                 .focusEffectDisabled()
                 .focused($activeFocus, equals: .library)
             case .achievements:
-                AchievementsView(appState: appState)
+                AchievementsView(appState: appState) { selected in
+                    detailGameID = selected.id
+                }
             case .saveVault:
                 SaveVaultView(appState: appState)
             case .runtimes:
@@ -535,7 +630,7 @@ struct MainWindowView: View {
     }
 
     private func handleGamepadCommand(_ command: GamepadCommand) {
-        let visible = appState.filteredGames
+        let visible = appState.isCouchModeActive ? appState.couchModeGames : appState.filteredGames
 
         if appState.isCouchModeActive {
             if let activeDetailID = couchDetailGameID {
@@ -650,7 +745,7 @@ struct MainWindowView: View {
     }
 
     private func cycleSection(delta: Int) {
-        var sections: [SidebarSection] = [.allGames, .recentlyPlayed, .favorites]
+        var sections: [SidebarSection] = [.home, .systems, .allGames, .recentlyPlayed, .favorites, .steamLibrary]
         sections.append(contentsOf: appState.discoveredPlatforms.map { .platform($0.system) })
         sections.append(contentsOf: [.achievements, .saveVault, .runtimes])
         guard let idx = sections.firstIndex(of: appState.selectedSection) else { return }
@@ -682,7 +777,7 @@ private struct CouchModeOverlayView: View {
     private let darkAccent = LarTheme.accent(for: .dark)
 
     var body: some View {
-        let visibleGames = appState.filteredGames
+        let visibleGames = appState.couchModeGames
         let detailGame = couchDetailGameID.flatMap { id in appState.games.first { $0.id == id } }
         let focusedGame = detailGame ?? MainWindowView.resolvedCouchFocus(in: visibleGames, selectedGameID: appState.selectedGameID)
         let focusedHeroRecord = focusedGame?.artwork[.hero]
@@ -747,10 +842,14 @@ private struct CouchModeOverlayView: View {
                     Spacer()
                     Text(detailGame != nil ? "Game Details" : appState.selectedSection.title)
                         .font(.callout.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.84))
+                        .foregroundStyle(.white.opacity(0.92))
                         .padding(.horizontal, 13)
                         .padding(.vertical, 5)
-                        .background(Capsule().fill(.white.opacity(0.11)))
+                        .background(
+                            Capsule()
+                                .fill(Color.black.opacity(0.38))
+                                .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.75))
+                        )
                     Button {
                         onExit()
                     } label: {
@@ -906,7 +1005,10 @@ private struct CouchModeOverlayView: View {
 
             HStack(spacing: 12) {
                 Text(AppState.formatPlaytime(seconds: focusedGame.combinedPlaytimeSeconds))
-                if focusedGame.isInstalled {
+                if let active = appState.activeSession(for: focusedGame.id) {
+                    Text("·")
+                    Text(active.status == .running ? "Running" : "Save Lock Active")
+                } else if focusedGame.isInstalled {
                     Text("·")
                     Text("Ready to Play")
                 }

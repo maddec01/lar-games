@@ -4,11 +4,89 @@ public struct SteamOwnedGame: Sendable, Equatable {
     public let appID: Int
     public let title: String
     public let playtimeSeconds: Int
+    public let lastPlayedAt: Date?
 
-    public init(appID: Int, title: String, playtimeSeconds: Int) {
+    public init(appID: Int, title: String, playtimeSeconds: Int, lastPlayedAt: Date? = nil) {
         self.appID = appID
         self.title = title
         self.playtimeSeconds = playtimeSeconds
+        self.lastPlayedAt = lastPlayedAt
+    }
+}
+
+public enum SteamAuthCredential: Sendable, Equatable {
+    case accessToken(String)
+    case webAPIKey(String)
+
+    public var queryParameter: (name: String, value: String) {
+        switch self {
+        case let .accessToken(token): return ("access_token", token)
+        case let .webAPIKey(key): return ("key", key)
+        }
+    }
+}
+
+public struct SteamQRChallenge: Sendable, Equatable {
+    public let clientID: String
+    public let requestID: String
+    public let challengeURL: String
+    public let pollIntervalSeconds: Double
+
+    public init(clientID: String, requestID: String, challengeURL: String, pollIntervalSeconds: Double = 5.0) {
+        self.clientID = clientID
+        self.requestID = requestID
+        self.challengeURL = challengeURL
+        self.pollIntervalSeconds = max(2.0, pollIntervalSeconds)
+    }
+}
+
+public struct SteamAuthTokens: Sendable, Equatable {
+    public let steamID64: String
+    public let accountName: String
+    public let accessToken: String
+    public let refreshToken: String
+
+    public init(steamID64: String, accountName: String, accessToken: String, refreshToken: String) {
+        self.steamID64 = steamID64
+        self.accountName = accountName
+        self.accessToken = accessToken
+        self.refreshToken = refreshToken
+    }
+}
+
+public enum SteamQRPollOutcome: Sendable, Equatable {
+    case pending(updatedChallenge: SteamQRChallenge?)
+    case scannedAwaitingApproval(updatedChallenge: SteamQRChallenge?)
+    case completed(SteamAuthTokens)
+    case expired
+}
+
+public struct LocalSteamUserHint: Sendable, Equatable, Identifiable {
+    public var id: String { steamID64 }
+    public let steamID64: String
+    public let accountName: String
+    public let personaName: String
+    public let isMostRecent: Bool
+
+    public init(steamID64: String, accountName: String, personaName: String, isMostRecent: Bool) {
+        self.steamID64 = steamID64
+        self.accountName = accountName
+        self.personaName = personaName
+        self.isMostRecent = isMostRecent
+    }
+}
+
+public enum SteamAuthError: Error, LocalizedError, Sendable {
+    case invalidResponse(String)
+    case rejected(String)
+    case expired
+
+    public var errorDescription: String? {
+        switch self {
+        case let .invalidResponse(msg): return msg
+        case let .rejected(msg): return msg
+        case .expired: return "The Steam QR code expired. Request a new code to sign in."
+        }
     }
 }
 
@@ -29,7 +107,8 @@ public struct SteamPlatformSupport: Sendable, Equatable {
     }
 }
 
-/// First-party Valve Steam Web API & Store `appdetails` client (zero third-party proxies, zero `config.vdf` hacks).
+/// First-party Valve Steam Web API, Native QR Authentication (`IAuthenticationService`), & Store `appdetails` client
+/// (zero third-party proxies, zero `config.vdf` hacks).
 /// Uses the same guarded HTTPS client (`URLSessionArtworkHTTPClient` / `ArtworkHTTPClient`).
 public actor SteamWebAPIClient {
     private let httpClient: any ArtworkHTTPClient
@@ -40,25 +119,290 @@ public actor SteamWebAPIClient {
         self.httpClient = httpClient
     }
 
-    /// Queries `IPlayerService/GetOwnedGames/v1/` for owned titles + playtime baselines using Keychain-stored credentials.
-    public func fetchOwnedGames(steamID64: String, apiKey: String) async throws -> [SteamOwnedGame] {
+    // MARK: - Native Steam QR Code Authentication (Zero API Key Needed)
+
+    /// Starts a first-party Steam Mobile App QR login session via Valve's `IAuthenticationService/BeginAuthSessionViaQR/v1/`.
+    public func beginQRAuthSession(deviceName: String = "Lar Games (macOS)") async throws -> SteamQRChallenge {
+        guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/BeginAuthSessionViaQR/v1/") else {
+            throw SteamAuthError.invalidResponse("Invalid Steam authentication endpoint.")
+        }
+        // Request `k_EAuthTokenPlatformType_MobileApp` (3) so Valve permits silent access-token refresh via
+        // `IAuthenticationService/GenerateAccessTokenForApp/v1/` (WebBrowser tokens return AccessDenied on refresh).
+        let payload: [String: Any] = [
+            "device_friendly_name": deviceName,
+            "platform_type": 3,
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload)
+        let jsonString = String(decoding: jsonData, as: UTF8.self)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data(ScreenScraperArtworkProvider.formEncode([("input_json", jsonString)]).utf8)
+
+        let resp = try await httpClient.send(req, maxBytes: 256 * 1024)
+        guard (200..<300).contains(resp.statusCode) else {
+            throw SteamAuthError.rejected("Steam authentication returned HTTP \(resp.statusCode).")
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
+              let body = root["response"] as? [String: Any],
+              let clientID = Self.stringifiedID(body["client_id"]),
+              let requestID = body["request_id"] as? String, !requestID.isEmpty,
+              let challengeURL = body["challenge_url"] as? String, !challengeURL.isEmpty
+        else {
+            throw SteamAuthError.invalidResponse("Steam did not return a valid QR challenge.")
+        }
+        let interval = (body["interval"] as? Double) ?? Double((body["interval"] as? Int) ?? 5)
+        return SteamQRChallenge(
+            clientID: clientID,
+            requestID: requestID,
+            challengeURL: challengeURL,
+            pollIntervalSeconds: interval
+        )
+    }
+
+    /// Polls `IAuthenticationService/PollAuthSessionStatus/v1/` once while the QR sign-in sheet is open.
+    public func pollQRAuthSession(challenge: SteamQRChallenge) async throws -> SteamQRPollOutcome {
+        guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/PollAuthSessionStatus/v1/") else {
+            throw SteamAuthError.invalidResponse("Invalid Steam poll endpoint.")
+        }
+        // Proto3 JSON encodes `uint64` (`client_id`) strictly as a string. Sending it as a JSON number
+        // overflows signed 64-bit parsing on Valve's server whenever bit 63 is set (~50% of all QR codes),
+        // causing `x-eresult=9` (FileNotFound / instant expiration) on the very first poll!
+        let payload: [String: Any] = [
+            "client_id": challenge.clientID,
+            "request_id": challenge.requestID,
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
+        let jsonString = String(decoding: jsonData, as: UTF8.self)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data(ScreenScraperArtworkProvider.formEncode([("input_json", jsonString)]).utf8)
+
+        let resp = try await httpClient.send(req, maxBytes: 256 * 1024)
+        if resp.statusCode == 400 || resp.statusCode == 401 || resp.statusCode == 410 {
+            return .expired
+        }
+        guard (200..<300).contains(resp.statusCode) else {
+            throw SteamAuthError.rejected("Steam status check returned HTTP \(resp.statusCode).")
+        }
+        // Check Valve's `X-eresult` header for explicit expired/invalid challenge codes (8=InvalidParam, 9=FileNotFound, 27=Expired, 42=NoMatch).
+        if let eResult = Self.parseEResult(from: resp.headers),
+           [8, 9, 27, 42].contains(eResult) {
+            return .expired
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
+              let body = root["response"] as? [String: Any]
+        else {
+            throw SteamAuthError.invalidResponse("Unexpected Steam auth status response.")
+        }
+
+        if let refreshToken = body["refresh_token"] as? String, !refreshToken.isEmpty {
+            let directAccess = (body["access_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let steamID = Self.parseSteamID64FromJWT(refreshToken)
+                ?? directAccess.flatMap(Self.parseSteamID64FromJWT)
+                ?? ""
+            guard !steamID.isEmpty else {
+                throw SteamAuthError.invalidResponse("Could not determine SteamID64 from authenticated token.")
+            }
+            let effectiveAccessToken: String
+            let effectiveRefreshToken: String
+            if let directAccess {
+                effectiveAccessToken = directAccess
+                effectiveRefreshToken = refreshToken
+            } else {
+                // Steam sometimes returns only `refresh_token` on QR confirmation; immediately exchange it for `access_token`.
+                let refreshed = try await refreshAccessToken(steamID64: steamID, refreshToken: refreshToken)
+                effectiveAccessToken = refreshed.accessToken
+                effectiveRefreshToken = refreshed.rotatedRefreshToken ?? refreshToken
+            }
+            let accountName = (body["account_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Steam User"
+            return .completed(SteamAuthTokens(
+                steamID64: steamID,
+                accountName: accountName,
+                accessToken: effectiveAccessToken,
+                refreshToken: effectiveRefreshToken
+            ))
+        }
+
+        let hadRemoteInteraction = (body["had_remote_interaction"] as? Bool) ?? false
+        let newClientID = Self.stringifiedID(body["new_client_id"])
+        let newChallengeURL = (body["new_challenge_url"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let updatedChallenge: SteamQRChallenge? = (newClientID != nil || newChallengeURL != nil)
+            ? SteamQRChallenge(
+                clientID: newClientID ?? challenge.clientID,
+                requestID: challenge.requestID,
+                challengeURL: newChallengeURL ?? challenge.challengeURL,
+                pollIntervalSeconds: challenge.pollIntervalSeconds
+            )
+            : nil
+
+        if hadRemoteInteraction {
+            return .scannedAwaitingApproval(updatedChallenge: updatedChallenge)
+        }
+        // An empty `response: {}` on HTTP 200 means the user has not confirmed the QR code yet.
+        return .pending(updatedChallenge: updatedChallenge)
+    }
+
+    /// Exchanges a stored Steam `refresh_token` for a fresh short-lived `access_token` via Valve's official API.
+    public func refreshAccessToken(steamID64: String, refreshToken: String) async throws -> (accessToken: String, rotatedRefreshToken: String?) {
+        guard let url = URL(string: "https://api.steampowered.com/IAuthenticationService/GenerateAccessTokenForApp/v1/") else {
+            throw SteamAuthError.invalidResponse("Invalid Steam token refresh URL.")
+        }
+        // Proto3 JSON encodes `fixed64` (`steamid`) strictly as a string.
+        let payload: [String: Any] = [
+            "refresh_token": refreshToken,
+            "steamid": steamID64,
+            "renewal_type": 1,
+        ]
+        let jsonData = try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
+        let jsonString = String(decoding: jsonData, as: UTF8.self)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data(ScreenScraperArtworkProvider.formEncode([("input_json", jsonString)]).utf8)
+
+        let resp = try await httpClient.send(req, maxBytes: 256 * 1024)
+        guard (200..<300).contains(resp.statusCode) else {
+            throw SteamAuthError.rejected("Steam token refresh failed (HTTP \(resp.statusCode)).")
+        }
+        guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
+              let body = root["response"] as? [String: Any],
+              let accessToken = body["access_token"] as? String, !accessToken.isEmpty
+        else {
+            if let eresult = Self.parseEResult(from: resp.headers),
+               [16, 20, 35, 48, 84, 105].contains(eresult) {
+                throw SteamAuthError.rejected("Steam temporarily unavailable (EResult \(eresult)).")
+            }
+            throw SteamAuthError.expired
+        }
+        let rotated = (body["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return (accessToken, rotated)
+    }
+
+    private static func parseEResult(from headers: [String: String]) -> Int? {
+        guard let raw = headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value else {
+            return nil
+        }
+        return Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Extracts the 64-bit SteamID from the `sub` claim of a Steam JWT (`header.payload.signature`).
+    public nonisolated static func parseSteamID64FromJWT(_ jwt: String) -> String? {
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2 else { return nil }
+        var base64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = base64.count % 4
+        if rem > 0 {
+            base64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let data = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        if let sub = json["sub"] as? String, !sub.isEmpty {
+            return sub
+        }
+        if let subNum = json["sub"] as? NSNumber {
+            return subNum.stringValue
+        }
+        return nil
+    }
+
+    /// Checks whether a Steam JWT `exp` claim is expired (or within `leewaySeconds` of expiring).
+    /// Fails closed (`true`) when the token is malformed or lacks an `exp` claim so refresh is attempted.
+    public nonisolated static func isJWTExpired(_ jwt: String, leewaySeconds: TimeInterval = 120, now: Date = Date()) -> Bool {
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2 else { return true }
+        var base64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = base64.count % 4
+        if rem > 0 {
+            base64 += String(repeating: "=", count: 4 - rem)
+        }
+        guard let data = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let exp = (json["exp"] as? Double) ?? (json["exp"] as? Int).map(Double.init)
+        else { return true }
+        return Date(timeIntervalSince1970: exp) <= now.addingTimeInterval(leewaySeconds)
+    }
+
+    /// Read-only inspection of macOS Steam's `config/loginusers.vdf` (NEVER mutates any Steam file
+    /// and never touches `config.vdf`) to show a helpful local account hint during setup.
+    public nonisolated static func detectLocalSteamUsers(
+        steamRoot: URL = SteamLibraryScanner.standardSteamRoot()
+    ) -> [LocalSteamUserHint] {
+        let url = steamRoot.appendingPathComponent("config/loginusers.vdf", isDirectory: false)
+        guard let text = try? String(contentsOf: url, encoding: .utf8),
+              let parsed = try? VDFParser.parse(text),
+              let users = (parsed["users"] ?? parsed["Users"])?.objectValue
+        else { return [] }
+
+        var results: [LocalSteamUserHint] = []
+        for (steamID, node) in users {
+            guard steamID.allSatisfy(\.isNumber), steamID.count >= 16 else { continue }
+            let accountName = node["AccountName"]?.stringValue ?? ""
+            let personaName = node["PersonaName"]?.stringValue ?? accountName
+            let mostRecent = (node["MostRecent"]?.stringValue == "1")
+            results.append(LocalSteamUserHint(
+                steamID64: steamID,
+                accountName: accountName.isEmpty ? personaName : accountName,
+                personaName: personaName.isEmpty ? steamID : personaName,
+                isMostRecent: mostRecent
+            ))
+        }
+        return results.sorted { lhs, rhs in
+            if lhs.isMostRecent != rhs.isMostRecent { return lhs.isMostRecent }
+            return lhs.personaName.localizedCaseInsensitiveCompare(rhs.personaName) == .orderedAscending
+        }
+    }
+
+    private static func stringifiedID(_ value: Any?) -> String? {
+        if let s = value as? String, !s.isEmpty { return s }
+        if let n = value as? NSNumber { return n.stringValue }
+        return nil
+    }
+
+    /// Queries `IPlayerService/GetOwnedGames/v1/` for owned titles + playtime baselines using either
+    /// a QR-authenticated `access_token` or a Keychain-stored Steam Web API key.
+    public func fetchOwnedGames(steamID64: String, credential: SteamAuthCredential) async throws -> [SteamOwnedGame] {
         let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty, !trimmedKey.isEmpty else { return [] }
+        let authParam = credential.queryParameter
+        let trimmedSecret = authParam.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, !trimmedSecret.isEmpty else { return [] }
 
         var comps = URLComponents(string: "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/")
         comps?.percentEncodedQuery = ScreenScraperArtworkProvider.formEncode([
-            ("key", trimmedKey),
+            (authParam.name, trimmedSecret),
             ("steamid", trimmedID),
             ("include_appinfo", "1"),
             ("include_played_free_games", "1"),
+            ("include_free_sub", "1"),
             ("format", "json"),
         ])
         guard let url = comps?.url else { return [] }
 
-        let resp = try await httpClient.send(URLRequest(url: url), maxBytes: 8 * 1024 * 1024)
+        let resp: ArtworkHTTPResponse
+        do {
+            resp = try await httpClient.send(URLRequest(url: url), maxBytes: 12 * 1024 * 1024)
+        } catch let urlErr as URLError {
+            throw SteamAuthError.rejected("Steam owned-games request failed (network error \(urlErr.code.rawValue)).")
+        } catch {
+            throw SteamAuthError.rejected("Steam owned-games request failed.")
+        }
         guard (200..<300).contains(resp.statusCode) else {
-            throw ArtworkHTTPError.httpStatus(resp.statusCode, url)
+            if resp.statusCode == 401 || resp.statusCode == 403 {
+                throw SteamAuthError.expired
+            }
+            throw SteamAuthError.rejected("Steam owned-games request returned HTTP \(resp.statusCode).")
         }
         guard let root = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
               let response = root["response"] as? [String: Any],
@@ -71,8 +415,20 @@ public actor SteamWebAPIClient {
                   !name.isEmpty
             else { return nil }
             let minutes = (entry["playtime_forever"] as? Int) ?? 0
-            return SteamOwnedGame(appID: appID, title: name, playtimeSeconds: max(0, minutes * 60))
+            let lastPlayedEpoch = (entry["rtime_last_played"] as? Int) ?? 0
+            let lastPlayed = lastPlayedEpoch > 0 ? Date(timeIntervalSince1970: TimeInterval(lastPlayedEpoch)) : nil
+            return SteamOwnedGame(
+                appID: appID,
+                title: name,
+                playtimeSeconds: max(0, minutes * 60),
+                lastPlayedAt: lastPlayed
+            )
         }
+    }
+
+    /// Backwards-compatible overload using a Steam Web API key.
+    public func fetchOwnedGames(steamID64: String, apiKey: String) async throws -> [SteamOwnedGame] {
+        try await fetchOwnedGames(steamID64: steamID64, credential: .webAPIKey(apiKey))
     }
 
     /// Lazily fetches single-app platform availability (`mac` vs `windows`) from Valve's first-party Store API

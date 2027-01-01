@@ -81,6 +81,78 @@ public enum DarwinProcessInspector: Sendable {
         return Double(info.pbi_start_tvsec) + Double(info.pbi_start_tvusec) / 1_000_000.0
     }
 
+    /// Returns the kernel executable path for a live PID via `proc_pidpath`, or `nil` if dead/inaccessible.
+    public static func processExecutablePath(pid: Int32) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let len = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard len > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(len)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// Returns `true` when `launchedPath` is the tracked executable or another binary inside the same
+    /// Steam game install directory (for games whose Steam launch spawns a launcher before the game binary).
+    public static func matchesTrackedExecutablePath(launchedPath: String, trackedPath: String) -> Bool {
+        let canonicalLaunched = URL(fileURLWithPath: launchedPath).resolvingSymlinksInPath().standardizedFileURL.path
+        let canonicalTracked = URL(fileURLWithPath: trackedPath).resolvingSymlinksInPath().standardizedFileURL.path
+        if canonicalLaunched == canonicalTracked || canonicalLaunched.hasPrefix(canonicalTracked + "/") {
+            return true
+        }
+        let parentDir = URL(fileURLWithPath: canonicalTracked).deletingLastPathComponent().path
+        if parentDir.contains("/steamapps/common/") && canonicalLaunched.hasPrefix(parentDir + "/") {
+            return true
+        }
+        return false
+    }
+
+    /// Scans live processes via `proc_listallpids` + `proc_pidpath` for a process matching `trackedExecutablePath`
+    /// (excluding `excludingPID`), returning a live PID started at or after `notBefore - 2.0`.
+    public static func findLiveProcess(
+        matchingTrackedExecutablePath trackedPath: String,
+        excludingPID: Int32? = nil,
+        notBefore: Date? = nil
+    ) -> Int32? {
+        guard !trackedPath.isEmpty else { return nil }
+        let pids = enumerateAllLivePIDs()
+        guard !pids.isEmpty else { return nil }
+
+        let currentPID = getpid()
+        for pid in pids {
+            guard pid > 1, pid != currentPID, pid != excludingPID else { continue }
+            guard let execPath = processExecutablePath(pid: pid),
+                  matchesTrackedExecutablePath(launchedPath: execPath, trackedPath: trackedPath)
+            else { continue }
+            if let notBefore,
+               let start = processStartTime(pid: pid),
+               start < notBefore.timeIntervalSince1970 - 2.0 {
+                continue
+            }
+            return pid
+        }
+        return nil
+    }
+
+    /// Enumerates all live PIDs on macOS using `proc_listallpids`.
+    /// Note: `proc_listallpids(nil, 0)` returns a PID **count** (not byte count), while the second
+    /// parameter expects a buffer size in **bytes**. Retries boundedly if new processes spawn mid-call.
+    public static func enumerateAllLivePIDs() -> [Int32] {
+        var capacity = max(256, Int(proc_listallpids(nil, 0)) + 128)
+        for _ in 0..<3 {
+            var pids = [Int32](repeating: 0, count: capacity)
+            let byteCapacity = Int32(pids.count * MemoryLayout<Int32>.stride)
+            let actualCount = pids.withUnsafeMutableBytes { raw -> Int32 in
+                proc_listallpids(raw.baseAddress, byteCapacity)
+            }
+            guard actualCount > 0 else { return [] }
+            let countInt = Int(actualCount)
+            if countInt < capacity {
+                return Array(pids.prefix(countInt))
+            }
+            capacity = countInt + 256
+        }
+        return []
+    }
+
     /// Returns `true` only if `pid` is alive AND its kernel start time matches `expectedStartTime` within 1.5s.
     public static func isSameLiveProcess(pid: Int32, expectedStartTime: Double?) -> Bool {
         guard let actualStart = processStartTime(pid: pid) else { return false }
@@ -371,8 +443,22 @@ public actor ProcessSessionMonitor {
                 }
 
             case .appBundle, .steamHandoff:
+                let resolvedPID: Int32?
                 if let bundleID = session.trackedBundleID,
                    let pid = await workspace.runningApplicationPID(bundleIdentifier: bundleID) {
+                    resolvedPID = pid
+                } else if let execPath = session.trackedExecutablePath,
+                          let pid = DarwinProcessInspector.findLiveProcess(
+                              matchingTrackedExecutablePath: execPath,
+                              excludingPID: nil,
+                              notBefore: session.startedAt
+                          ) {
+                    resolvedPID = pid
+                } else {
+                    resolvedPID = nil
+                }
+
+                if let pid = resolvedPID {
                     aliveSessionIDs.insert(session.id)
                     var updated = session
                     updated.status = .running
@@ -387,6 +473,7 @@ public actor ProcessSessionMonitor {
                     )
                     let lockedRoots = acquireLocks(for: updated)
                     activeSessions[updated.id] = TrackedSession(record: updated, lockedCanonicalRoots: lockedRoots)
+                    attachExitDispatchSource(sessionID: updated.id, pid: pid)
                 } else if session.launchStrategy == .steamHandoff && session.status == .launching {
                     // Ambiguous steam:// handoff after restart (cold Steam start may still launch game):
                     // keep save-protection locks until app launches+exits OR user explicitly confirms cancel!
@@ -892,11 +979,12 @@ public actor ProcessSessionMonitor {
     }
 
     private func attachExitDispatchSource(sessionID: String, pid: Int32) {
+        activeSessions[sessionID]?.exitSource?.cancel()
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .utility))
         source.setEventHandler { [weak self] in
             source.cancel()
             Task {
-                await self?.finishSession(sessionID: sessionID, exitCode: nil, status: .completed)
+                await self?.handleTrackedProcessExited(sessionID: sessionID, exitedPID: pid, exitCode: nil)
             }
         }
         activeSessions[sessionID]?.exitSource = source
@@ -905,17 +993,85 @@ public actor ProcessSessionMonitor {
         // Guard race where PID exited just before `resume()`.
         if DarwinProcessInspector.processStartTime(pid: pid) == nil {
             source.cancel()
-            Task { await finishSession(sessionID: sessionID, exitCode: nil, status: .completed) }
+            Task { await handleTrackedProcessExited(sessionID: sessionID, exitedPID: pid, exitCode: nil) }
         }
     }
 
+    private func handleTrackedProcessExited(sessionID: String, exitedPID: Int32, exitCode: Int?) async {
+        guard let tracked = activeSessions[sessionID] else { return }
+        // Ignore stale exit callbacks if we already re-attached to a newer game PID.
+        if let currentPID = tracked.record.trackedPID, currentPID != exitedPID {
+            return
+        }
+
+        // For Steam handoff games that use an intermediate launcher/bootstrapper, check if the real
+        // game process inside the same Steam install directory is still running (or spawns right as
+        // the launcher exits) before finalizing playtime and releasing save locks!
+        if tracked.record.launchStrategy == .steamHandoff,
+           let trackedPath = tracked.record.trackedExecutablePath,
+           !trackedPath.isEmpty {
+            var replacementPID = DarwinProcessInspector.findLiveProcess(
+                matchingTrackedExecutablePath: trackedPath,
+                excludingPID: exitedPID,
+                notBefore: tracked.record.startedAt
+            )
+            if replacementPID == nil {
+                try? await Task.sleep(for: .milliseconds(400))
+                guard activeSessions[sessionID]?.record.trackedPID == exitedPID else { return }
+                replacementPID = DarwinProcessInspector.findLiveProcess(
+                    matchingTrackedExecutablePath: trackedPath,
+                    excludingPID: exitedPID,
+                    notBefore: tracked.record.startedAt
+                )
+            }
+            if let nextPID = replacementPID, var current = activeSessions[sessionID] {
+                let now = nowProvider()
+                let startTime = DarwinProcessInspector.processStartTime(pid: nextPID)
+                current.record.trackedPID = nextPID
+                current.record.trackedPIDStartTime = startTime
+                current.record.updatedAt = now
+                activeSessions[sessionID] = current
+                try? await repository.updatePlaySessionProcess(
+                    sessionID: sessionID,
+                    status: .running,
+                    pid: nextPID,
+                    pidStartTime: startTime,
+                    now: now
+                )
+                attachExitDispatchSource(sessionID: sessionID, pid: nextPID)
+                onSessionChange?()
+                return
+            }
+        }
+
+        await finishSession(sessionID: sessionID, exitCode: exitCode, status: .completed)
+    }
+
     private func handleWorkspaceAppLaunched(bundleID: String?, pid: Int32) async {
-        guard let bundleID, !bundleID.isEmpty else { return }
+        let launchedPath = DarwinProcessInspector.processExecutablePath(pid: pid)
+            .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path }
+
         for (sessionID, var tracked) in activeSessions {
             guard (tracked.record.launchStrategy == .steamHandoff || tracked.record.launchStrategy == .appBundle),
-                  tracked.record.trackedBundleID == bundleID,
                   tracked.record.status == .launching
             else { continue }
+
+            let bundleMatches = bundleID.flatMap { bid -> Bool? in
+                guard !bid.isEmpty, let expected = tracked.record.trackedBundleID, !expected.isEmpty else { return nil }
+                return bid == expected
+            } ?? false
+
+            let pathMatches: Bool = {
+                guard let launchedPath, let trackedPath = tracked.record.trackedExecutablePath, !trackedPath.isEmpty else {
+                    return false
+                }
+                return DarwinProcessInspector.matchesTrackedExecutablePath(
+                    launchedPath: launchedPath,
+                    trackedPath: trackedPath
+                )
+            }()
+
+            guard bundleMatches || pathMatches else { continue }
 
             let now = nowProvider()
             let startTime = DarwinProcessInspector.processStartTime(pid: pid)
@@ -933,6 +1089,9 @@ public actor ProcessSessionMonitor {
                 pidStartTime: startTime,
                 now: now
             )
+            // Attach kernel exit watcher in addition to NSWorkspace termination so non-bundle binaries
+            // or apps that crash/exit abruptly ALWAYS finalize playtime cleanly!
+            attachExitDispatchSource(sessionID: sessionID, pid: pid)
             onSessionChange?()
         }
     }
@@ -943,7 +1102,7 @@ public actor ProcessSessionMonitor {
                 // When we know the exact tracked PID, require an exact PID match so another instance
                 // with the same bundle ID cannot prematurely terminate this session.
                 if pid == trackedPID {
-                    await finishSession(sessionID: sessionID, exitCode: 0, status: .completed)
+                    await handleTrackedProcessExited(sessionID: sessionID, exitedPID: pid, exitCode: 0)
                 }
             } else if let bundleID,
                       tracked.record.trackedBundleID == bundleID,

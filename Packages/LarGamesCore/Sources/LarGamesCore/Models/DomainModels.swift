@@ -179,6 +179,9 @@ public struct GameRecord: Codable, Sendable, Equatable, Identifiable {
     public var isFavorite: Bool
     public var preferredBuild: PreferredBuild
     public var steamPlaytimeSeconds: Int?
+    public var steamLastPlayedAt: Date?
+    public var steamOwnerAccountID: String?
+    public var steamPlaytimeSyncedAt: Date?
     public var updatedAt: Date
     public var deletedAt: Date?
     public var revision: Int
@@ -196,6 +199,9 @@ public struct GameRecord: Codable, Sendable, Equatable, Identifiable {
         isFavorite: Bool = false,
         preferredBuild: PreferredBuild = .auto,
         steamPlaytimeSeconds: Int? = nil,
+        steamLastPlayedAt: Date? = nil,
+        steamOwnerAccountID: String? = nil,
+        steamPlaytimeSyncedAt: Date? = nil,
         updatedAt: Date = Date(),
         deletedAt: Date? = nil,
         revision: Int = 1,
@@ -212,6 +218,9 @@ public struct GameRecord: Codable, Sendable, Equatable, Identifiable {
         self.isFavorite = isFavorite
         self.preferredBuild = preferredBuild
         self.steamPlaytimeSeconds = steamPlaytimeSeconds
+        self.steamLastPlayedAt = steamLastPlayedAt
+        self.steamOwnerAccountID = steamOwnerAccountID
+        self.steamPlaytimeSyncedAt = steamPlaytimeSyncedAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
         self.revision = revision
@@ -492,6 +501,7 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
     public let override: GameOverride?
     public let artwork: [ArtworkSlot: GameArtworkRecord]
     public let totalPlaytimeSeconds: Int
+    public let postSteamSyncPlaytimeSeconds: Int
     public let lastPlayedAt: Date?
 
     public init(
@@ -500,6 +510,7 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
         override: GameOverride? = nil,
         artwork: [ArtworkSlot: GameArtworkRecord] = [:],
         totalPlaytimeSeconds: Int = 0,
+        postSteamSyncPlaytimeSeconds: Int = 0,
         lastPlayedAt: Date? = nil
     ) {
         self.game = game
@@ -507,6 +518,7 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
         self.override = override
         self.artwork = artwork
         self.totalPlaytimeSeconds = totalPlaytimeSeconds
+        self.postSteamSyncPlaytimeSeconds = postSteamSyncPlaytimeSeconds
         self.lastPlayedAt = lastPlayedAt
     }
 
@@ -559,7 +571,75 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
     }
 
     public var combinedPlaytimeSeconds: Int {
-        totalPlaytimeSeconds + (game.steamPlaytimeSeconds ?? 0)
+        guard let steamSeconds = game.steamPlaytimeSeconds else {
+            return totalPlaytimeSeconds
+        }
+        return max(totalPlaytimeSeconds, steamSeconds + postSteamSyncPlaytimeSeconds)
+    }
+
+    /// Strict Steam account isolation predicate for Steam Library views, sidebar counts,
+    /// keyboard/controller navigation, and Couch Mode:
+    /// installed Steam titles are always visible; uninstalled Steam titles require an active
+    /// signed-in Steam session AND an exact `steamOwnerAccountID` match (never exposing ownerless
+    /// preserved rows from a prior account).
+    public func isVisibleInSteamLibrary(activeSteamID64: String, isSteamConnected: Bool) -> Bool {
+        guard game.source == .steam else { return false }
+        if isInstalled { return true }
+        let activeSteam = activeSteamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSteamConnected && !activeSteam.isEmpty else { return false }
+        guard let owner = game.steamOwnerAccountID, !owner.isEmpty else { return false }
+        return owner == activeSteam
+    }
+
+    /// General visibility predicate for cross-source views (e.g. Couch Mode empty-selection fallback):
+    /// non-Steam games are always visible; Steam games enforce `isVisibleInSteamLibrary`.
+    public func isVisibleForActiveSteamAccount(activeSteamID64: String, isSteamConnected: Bool) -> Bool {
+        guard game.source == .steam else { return true }
+        return isVisibleInSteamLibrary(activeSteamID64: activeSteamID64, isSteamConnected: isSteamConnected)
+    }
+
+    public static func visibleSteamGames(
+        in games: [LibraryGame],
+        activeSteamID64: String,
+        isSteamConnected: Bool
+    ) -> [LibraryGame] {
+        games.filter { $0.isVisibleInSteamLibrary(activeSteamID64: activeSteamID64, isSteamConnected: isSteamConnected) }
+    }
+
+    /// Account-scoped base library list used by ALL browsing shelves (`All Games`, `Favorites`,
+    /// `Recently Played`, `Platforms`, `Home`, `Systems`, and `Couch Mode`) so uninstalled Steam
+    /// rows preserved from a prior account never leak across account switches.
+    public static func visibleLibraryGames(
+        in games: [LibraryGame],
+        activeSteamID64: String,
+        isSteamConnected: Bool
+    ) -> [LibraryGame] {
+        games.filter {
+            $0.isVisibleForActiveSteamAccount(activeSteamID64: activeSteamID64, isSteamConnected: isSteamConnected)
+        }
+    }
+
+    public static func couchModeFallbackGames(
+        in games: [LibraryGame],
+        activeSteamID64: String,
+        isSteamConnected: Bool
+    ) -> [LibraryGame] {
+        let visible = visibleLibraryGames(
+            in: games,
+            activeSteamID64: activeSteamID64,
+            isSteamConnected: isSteamConnected
+        )
+        let playable = visible.filter(\.isInstalled)
+        let pool = playable.isEmpty ? visible : playable
+        return pool.sorted { lhs, rhs in
+            let lDate = lhs.lastPlayedAt ?? .distantPast
+            let rDate = rhs.lastPlayedAt ?? .distantPast
+            if lDate != rDate { return lDate > rDate }
+            if lhs.combinedPlaytimeSeconds != rhs.combinedPlaytimeSeconds {
+                return lhs.combinedPlaytimeSeconds > rhs.combinedPlaytimeSeconds
+            }
+            return lhs.game.title.localizedCaseInsensitiveCompare(rhs.game.title) == .orderedAscending
+        }
     }
 }
 
