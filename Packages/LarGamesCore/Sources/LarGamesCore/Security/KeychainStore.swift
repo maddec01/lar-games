@@ -495,33 +495,6 @@ public final class KeychainStore: SecretStore, @unchecked Sendable {
             return migrated
         }
 
-        // If Data Protection Keychain has no vault yet, check the Login Keychain (non-interactively)
-        // in case credentials were previously stored there (e.g. after a -34018 fallback or build tier switch).
-        if useDP {
-            if let fallbackJSON = try? backend.readRawItem(
-                service: service,
-                account: Self.vaultAccount,
-                useDataProtection: false
-            ),
-               let data = fallbackJSON.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: data),
-               !decoded.isEmpty {
-                do {
-                    let encoded = try JSONEncoder().encode(decoded)
-                    try backend.writeRawItem(encoded, service: service, account: Self.vaultAccount, useDataProtection: true)
-                    cachedVault = decoded
-                    return decoded
-                } catch KeychainStoreError.unexpectedStatus(errSecMissingEntitlement) {
-                    dataProtectionSupported = false
-                    cachedVault = decoded
-                    return decoded
-                } catch {
-                    cachedVault = decoded
-                    return decoded
-                }
-            }
-        }
-
         cachedVault = [:]
         return [:]
     }

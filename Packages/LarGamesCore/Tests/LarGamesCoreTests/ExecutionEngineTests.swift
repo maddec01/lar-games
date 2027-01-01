@@ -2418,6 +2418,7 @@ struct ExecutionEngineTests {
             #expect(backend.writeCount == 1)
 
             // Fresh store reading from Login Keychain tier finds the saved secret.
+            backend.dataProtection = false
             let reloaded = KeychainStore(service: "works.lar.games.test", backend: backend)
             #expect(try reloaded.secret(forAccount: KeychainAccount.steamID64) == "76561198000000777")
         }

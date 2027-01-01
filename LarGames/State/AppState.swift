@@ -374,9 +374,21 @@ final class AppState {
         let savedCustomRuntimesPath = UserDefaults.standard.string(forKey: Self.customRuntimesPathKey)
         let customRuntimesURL: URL? = savedCustomRuntimesPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(customRuntimesRoot: customRuntimesURL)
-        let resolvedSecretStore: any SecretStore = secretStore ?? LocalEncryptedSecretStore(
-            directory: resolvedPaths.applicationSupportRoot.appendingPathComponent("Auth", isDirectory: true)
-        )
+        let resolvedSecretStore: any SecretStore = secretStore ?? {
+            // Official signed releases embed a Developer ID provisioning profile with
+            // `keychain-access-groups`, enabling macOS Data Protection Keychain with ZERO password prompts.
+            // Unsigned/local builds fall back to an app-private AES-256-GCM vault (never touching legacy
+            // Login Keychain, which triggers SecurityAgent password dialogs).
+            if SystemKeychainBackend().isDataProtectionAvailable(
+                service: "works.lar.games",
+                probeAccount: KeychainStore.vaultAccount
+            ) {
+                return KeychainStore(service: "works.lar.games")
+            }
+            return LocalEncryptedSecretStore(
+                directory: resolvedPaths.applicationSupportRoot.appendingPathComponent("Auth", isDirectory: true)
+            )
+        }()
         self.paths = resolvedPaths
         self.customRuntimesPath = savedCustomRuntimesPath
         self.artworkCheckedSignatureByGameID = (UserDefaults.standard.dictionary(forKey: Self.artworkCheckedSignaturesKey) as? [String: String]) ?? [:]
