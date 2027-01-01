@@ -295,11 +295,12 @@ public actor AchievementsService {
 
         let authParam = credential.queryParameter
 
-        // 1. Fetch game achievement schema (display names, descriptions, icons).
-        // When using `access_token`, try `IPlayerService/GetGameAchievements/v1/` first (works seamlessly
-        // with QR access tokens!) and fall back to `ISteamUserStats/GetSchemaForGame/v2/`.
+        // 1. Fetch game achievement schema (display names, descriptions, icons, `internal_key`).
+        // `IPlayerService/GetGameAchievements/v1/` works seamlessly with QR `access_token` (and even unauthenticated!)
+        // and supplies `internal_key` needed to join with `IPlayerService/GetUserAchievements/v1/`.
         struct SchemaDef {
             let apiName: String
+            let internalKey: Int?
             let displayName: String
             let description: String?
             let iconURL: String?
@@ -307,20 +308,34 @@ public actor AchievementsService {
 
         var schemaDefs: [SchemaDef] = []
 
-        if case .accessToken = credential {
+        do {
             var altComps = URLComponents(string: "https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/")!
             altComps.queryItems = [
-                URLQueryItem(name: "access_token", value: authParam.value),
+                URLQueryItem(name: authParam.name, value: authParam.value),
                 URLQueryItem(name: "appid", value: "\(appID)"),
                 URLQueryItem(name: "language", value: "english"),
             ]
             var altReq = URLRequest(url: altComps.url!)
             altReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-            if let altResp = try? await sendSanitized(altReq, maxBytes: 4 * 1024 * 1024, context: "Steam game achievements schema"),
-               (200...299).contains(altResp.statusCode),
-               let root = try? JSONSerialization.jsonObject(with: altResp.data) as? [String: Any],
-               let respObj = root["response"] as? [String: Any],
-               let achs = respObj["achievements"] as? [[String: Any]], !achs.isEmpty {
+            let altResp = try await sendSanitized(altReq, maxBytes: 4 * 1024 * 1024, context: "Steam game achievements schema")
+            let schemaEResultHeader = altResp.headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value
+            let schemaEResult = schemaEResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if case .accessToken = credential, (altResp.statusCode == 401 || schemaEResult == 27) {
+                throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+            }
+            guard (200...299).contains(altResp.statusCode) else {
+                if case .accessToken = credential {
+                    throw AchievementsError.networkFailure("Steam achievements schema returned HTTP \(altResp.statusCode).")
+                }
+                // For Web API keys, fall through to legacy `ISteamUserStats/GetSchemaForGame/v2/`.
+                throw AchievementsError.networkFailure("HTTP \(altResp.statusCode)")
+            }
+            guard let root = try? JSONSerialization.jsonObject(with: altResp.data) as? [String: Any],
+                  let respObj = root["response"] as? [String: Any]
+            else {
+                throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+            }
+            if let achs = respObj["achievements"] as? [[String: Any]], !achs.isEmpty {
                 schemaDefs = achs.compactMap { item in
                     guard let name = item["internal_name"] as? String, !name.isEmpty else { return nil }
                     let display = (item["localized_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? name
@@ -331,12 +346,23 @@ public actor AchievementsService {
                         if h.hasPrefix("https://") { return h }
                         return "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/\(appID)/\(h)"
                     }
-                    return SchemaDef(apiName: name, displayName: display, description: desc, iconURL: iconURL)
+                    let internalKey: Int? = (item["internal_key"] as? Int)
+                        ?? (item["internal_key"] as? NSNumber)?.intValue
+                    return SchemaDef(apiName: name, internalKey: internalKey, displayName: display, description: desc, iconURL: iconURL)
                 }
+            }
+        } catch {
+            if case .accessToken = credential {
+                throw error
             }
         }
 
         if schemaDefs.isEmpty {
+            // Only fall back to legacy `ISteamUserStats/GetSchemaForGame/v2/` when using a Web API key
+            // (it rejects `access_token` with HTTP 403).
+            guard case .webAPIKey = credential else {
+                return 0
+            }
             var schemaComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/")!
             schemaComps.queryItems = [
                 URLQueryItem(name: authParam.name, value: authParam.value),
@@ -375,6 +401,7 @@ public actor AchievementsService {
             schemaDefs = (schemaDecoded.game?.availableGameStats?.achievements ?? []).map { def in
                 SchemaDef(
                     apiName: def.name,
+                    internalKey: nil,
                     displayName: def.displayName?.isEmpty == false ? def.displayName! : def.name,
                     description: def.description,
                     iconURL: def.icon
@@ -386,53 +413,180 @@ public actor AchievementsService {
             return 0
         }
 
-        // 2. Fetch player's unlock timestamps (supports BOTH `access_token` and `key`!).
-        var playerComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/")!
-        playerComps.queryItems = [
-            URLQueryItem(name: authParam.name, value: authParam.value),
-            URLQueryItem(name: "steamid", value: trimmedID),
-            URLQueryItem(name: "appid", value: "\(appID)"),
-            URLQueryItem(name: "l", value: "english"),
-        ]
-        var playerReq = URLRequest(url: playerComps.url!)
-        playerReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
-        let playerResp = try await sendSanitized(playerReq, maxBytes: 4 * 1024 * 1024, context: "Steam player achievements endpoint")
-        guard (200...299).contains(playerResp.statusCode) else {
-            throw AchievementsError.networkFailure("Steam player achievements endpoint returned HTTP \(playerResp.statusCode).")
-        }
-
-        struct SteamPlayerRoot: Decodable {
-            struct PlayerStats: Decodable {
-                struct PlayerAch: Decodable {
-                    let apiname: String
-                    let achieved: Int
-                    let unlocktime: Int?
-                }
-                let success: Bool?
-                let error: String?
-                let achievements: [PlayerAch]?
-            }
-            let playerstats: PlayerStats?
-        }
-
-        let playerDecoded: SteamPlayerRoot
-        do {
-            playerDecoded = try JSONDecoder().decode(SteamPlayerRoot.self, from: playerResp.data)
-        } catch {
-            throw AchievementsError.invalidResponse("Steam player achievements response could not be decoded.")
-        }
-        guard let stats = playerDecoded.playerstats, stats.success != false else {
-            let reason = playerDecoded.playerstats?.error ?? "Profile game details may be private."
-            throw AchievementsError.networkFailure("Steam achievements unavailable: \(reason)")
-        }
-
+        // 2. Fetch player's unlocked achievements & timestamps.
+        // - For QR `access_token`: use Valve's modern `IPlayerService/GetUserAchievements/v1/` (joining by
+        //   `internal_key` or `internal_name`/`apiname` with exact `unlock_time`), falling back to
+        //   `IPlayerService/GetTopAchievementsForGames/v1/`. Never fall through to legacy `ISteamUserStats`
+        //   (which rejects `access_token` with HTTP 403).
+        // - For Web API `key`: use `ISteamUserStats/GetPlayerAchievements/v1/`.
         var unlockByAPIName: [String: Date] = [:]
-        for item in stats.achievements ?? [] where item.achieved == 1 {
-            if let ts = item.unlocktime, ts > 0 {
-                unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: TimeInterval(ts))
-            } else {
-                // Stable deterministic sentinel when Steam omits unlocktime (never jumps to top on resync!).
-                unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: 1)
+        var fetchedUserUnlocks = false
+
+        if case .accessToken = credential {
+            var sawPrimaryAccessDenied = false
+            var userComps = URLComponents(string: "https://api.steampowered.com/IPlayerService/GetUserAchievements/v1/")!
+            userComps.queryItems = [
+                URLQueryItem(name: "access_token", value: authParam.value),
+                URLQueryItem(name: "steamid", value: trimmedID),
+                URLQueryItem(name: "appid", value: "\(appID)"),
+            ]
+            var userReq = URLRequest(url: userComps.url!)
+            userReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            let userResp = try await sendSanitized(userReq, maxBytes: 4 * 1024 * 1024, context: "Steam user achievements endpoint")
+            let eResultHeader = userResp.headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value
+            let eResult = eResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+
+            if userResp.statusCode == 401 || eResult == 27 {
+                throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+            }
+            if userResp.statusCode == 403 || eResult == 15 {
+                sawPrimaryAccessDenied = true
+            }
+
+            if !sawPrimaryAccessDenied,
+               (200...299).contains(userResp.statusCode),
+               (eResult == nil || eResult == 1),
+               let root = try? JSONSerialization.jsonObject(with: userResp.data) as? [String: Any],
+               let respObj = root["response"] as? [String: Any] {
+                let apiNameByInternalKey: [Int: String] = Dictionary(
+                    schemaDefs.compactMap { def in def.internalKey.map { ($0, def.apiName) } },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let validAPINames = Set(schemaDefs.map(\.apiName))
+                let userAchs = respObj["achievements"] as? [[String: Any]] ?? []
+                var unlockedEntryCount = 0
+                for item in userAchs {
+                    let isUnlocked = (item["unlocked"] as? Bool) ?? ((item["unlocked"] as? Int) == 1)
+                    guard isUnlocked else { continue }
+                    unlockedEntryCount += 1
+                    let resolvedAPIName: String? = {
+                        if let key = (item["internal_key"] as? Int) ?? (item["internal_key"] as? NSNumber)?.intValue,
+                           let matched = apiNameByInternalKey[key] {
+                            return matched
+                        }
+                        if let name = (item["internal_name"] as? String) ?? (item["apiname"] as? String),
+                           validAPINames.contains(name) {
+                            return name
+                        }
+                        return nil
+                    }()
+                    guard let apiName = resolvedAPIName else { continue }
+                    let ts = (item["unlock_time"] as? Int) ?? (item["unlock_time"] as? NSNumber)?.intValue ?? 0
+                    if ts > 0 {
+                        unlockByAPIName[apiName] = Date(timeIntervalSince1970: TimeInterval(ts))
+                    } else {
+                        unlockByAPIName[apiName] = Date(timeIntervalSince1970: 1)
+                    }
+                }
+                // Only accept `GetUserAchievements` if there were 0 unlocked entries OR we matched unlocked entries
+                // (prevents a silent 0-unlock result if schema omitted `internal_key`).
+                if unlockedEntryCount == 0 || !unlockByAPIName.isEmpty {
+                    fetchedUserUnlocks = true
+                }
+            }
+
+            // Secondary `access_token` fallback: `IPlayerService/GetTopAchievementsForGames/v1/`.
+            if !fetchedUserUnlocks {
+                var topComps = URLComponents(string: "https://api.steampowered.com/IPlayerService/GetTopAchievementsForGames/v1/")!
+                topComps.queryItems = [
+                    URLQueryItem(name: "access_token", value: authParam.value),
+                    URLQueryItem(name: "steamid", value: trimmedID),
+                    URLQueryItem(name: "language", value: "english"),
+                    URLQueryItem(name: "max_achievements", value: "1000"),
+                    URLQueryItem(name: "appids[0]", value: "\(appID)"),
+                ]
+                var topReq = URLRequest(url: topComps.url!)
+                topReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+                let topResp = try await sendSanitized(topReq, maxBytes: 4 * 1024 * 1024, context: "Steam top achievements endpoint")
+                let topEResultHeader = topResp.headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value
+                let topEResult = topEResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if topResp.statusCode == 401 || topEResult == 27 || (sawPrimaryAccessDenied && (topResp.statusCode == 403 || topEResult == 15)) {
+                    throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+                }
+                guard (200...299).contains(topResp.statusCode),
+                      let root = try? JSONSerialization.jsonObject(with: topResp.data) as? [String: Any],
+                      let respObj = root["response"] as? [String: Any]
+                else {
+                    throw AchievementsError.networkFailure("Steam achievements could not be loaded right now (HTTP \(topResp.statusCode)).")
+                }
+                guard let gamesArr = respObj["games"] as? [[String: Any]],
+                      let gameObj = gamesArr.first(where: {
+                          let returnedAppID = ($0["appid"] as? Int) ?? ($0["appid"] as? NSNumber)?.intValue
+                          return returnedAppID == appID
+                      })
+                else {
+                    throw AchievementsError.networkFailure("Steam did not return achievement progress for this game.")
+                }
+                let topAchs = gameObj["achievements"] as? [[String: Any]] ?? []
+                let apiByName = Dictionary(grouping: schemaDefs, by: { $0.displayName.lowercased() })
+                for item in topAchs {
+                    let title = (item["name"] as? String ?? "").lowercased()
+                    let icon = item["icon"] as? String
+                    let matched: SchemaDef? = apiByName[title]?.first { def in
+                        guard let icon, !icon.isEmpty, let defIcon = def.iconURL else { return true }
+                        return defIcon.hasSuffix(icon)
+                    } ?? apiByName[title]?.first
+                    if let matched {
+                        unlockByAPIName[matched.apiName] = Date(timeIntervalSince1970: 1)
+                    }
+                }
+                if !topAchs.isEmpty && unlockByAPIName.isEmpty {
+                    throw AchievementsError.networkFailure("Steam returned unlocked achievements that could not be matched to game metadata.")
+                }
+                fetchedUserUnlocks = true
+            }
+        }
+
+        if !fetchedUserUnlocks {
+            guard case .webAPIKey = credential else {
+                throw AchievementsError.networkFailure("Could not fetch Steam achievements for this title.")
+            }
+            var playerComps = URLComponents(string: "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/")!
+            playerComps.queryItems = [
+                URLQueryItem(name: authParam.name, value: authParam.value),
+                URLQueryItem(name: "steamid", value: trimmedID),
+                URLQueryItem(name: "appid", value: "\(appID)"),
+                URLQueryItem(name: "l", value: "english"),
+            ]
+            var playerReq = URLRequest(url: playerComps.url!)
+            playerReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
+            let playerResp = try await sendSanitized(playerReq, maxBytes: 4 * 1024 * 1024, context: "Steam player achievements endpoint")
+            guard (200...299).contains(playerResp.statusCode) else {
+                throw AchievementsError.networkFailure("Steam player achievements endpoint returned HTTP \(playerResp.statusCode).")
+            }
+
+            struct SteamPlayerRoot: Decodable {
+                struct PlayerStats: Decodable {
+                    struct PlayerAch: Decodable {
+                        let apiname: String
+                        let achieved: Int
+                        let unlocktime: Int?
+                    }
+                    let success: Bool?
+                    let error: String?
+                    let achievements: [PlayerAch]?
+                }
+                let playerstats: PlayerStats?
+            }
+
+            let playerDecoded: SteamPlayerRoot
+            do {
+                playerDecoded = try JSONDecoder().decode(SteamPlayerRoot.self, from: playerResp.data)
+            } catch {
+                throw AchievementsError.invalidResponse("Steam player achievements response could not be decoded.")
+            }
+            guard let stats = playerDecoded.playerstats, stats.success != false else {
+                let reason = playerDecoded.playerstats?.error ?? "Profile game details may be private."
+                throw AchievementsError.networkFailure("Steam achievements unavailable: \(reason)")
+            }
+
+            for item in stats.achievements ?? [] where item.achieved == 1 {
+                if let ts = item.unlocktime, ts > 0 {
+                    unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: TimeInterval(ts))
+                } else {
+                    // Stable deterministic sentinel when Steam omits unlocktime (never jumps to top on resync!).
+                    unlockByAPIName[item.apiname] = Date(timeIntervalSince1970: 1)
+                }
             }
         }
 
@@ -789,15 +943,35 @@ public actor AchievementsService {
                 $0.game.source == .steam && $0.game.steamAppID != nil
                     && ($0.isInstalled || $0.combinedPlaytimeSeconds > 0 || $0.game.isFavorite)
             }
-            for game in eligibleSteamGames {
-                do {
-                    let count = try await syncSteamAchievements(for: game.game, steamID64: steamID64, now: now)
+            // Sync in bounded batches of 4 so 20-100 played Steam titles complete in seconds without flooding Valve.
+            var idx = 0
+            while idx < eligibleSteamGames.count {
+                let end = min(idx + 4, eligibleSteamGames.count)
+                let slice = Array(eligibleSteamGames[idx..<end])
+                idx = end
+                let batchResults = await withTaskGroup(of: (Int, String?).self) { group in
+                    for game in slice {
+                        group.addTask {
+                            do {
+                                let count = try await self.syncSteamAchievements(for: game.game, steamID64: steamID64, now: now)
+                                return (count, nil)
+                            } catch {
+                                return (0, "\(game.game.title): \(error.localizedDescription)")
+                            }
+                        }
+                    }
+                    var results: [(Int, String?)] = []
+                    for await res in group { results.append(res) }
+                    return results
+                }
+                for (count, warning) in batchResults {
                     if count > 0 {
                         steamSynced += 1
                         totalUpserted += count
                     }
-                } catch {
-                    warnings.append("\(game.game.title): \(error.localizedDescription)")
+                    if let warning {
+                        warnings.append(warning)
+                    }
                 }
             }
             try? await repository.updateSyncState(providerID: "achievements.steam", syncedAt: now)
