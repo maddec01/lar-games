@@ -198,7 +198,7 @@ struct InstallProgressSheet: View {
                                 case .invalidSignature:
                                     return "Protium failed verification. Reinstall Protium in Runtimes & Updates to play Windows games."
                                 default:
-                                    return "Playing Windows games requires Protium. You can download this game now and install Protium later from Runtimes & Updates."
+                                    return "Playing Windows games requires the Windows Runtime (Protium). Lar Games can install it automatically when you launch the game."
                                 }
                             }()
                             HStack(spacing: 8) {

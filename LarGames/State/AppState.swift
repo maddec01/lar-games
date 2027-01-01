@@ -100,6 +100,43 @@ enum InstallAttemptPhase: Equatable {
     case cancelled
 }
 
+enum LaunchPreparationStepKind: Equatable {
+    case runtime(id: String)
+    case retroArchCore(system: PlatformSystem, coreFilename: String)
+    case launch
+}
+
+enum LaunchPreparationStepStatus: Equatable {
+    case pending
+    case active(RuntimeInstallProgress?)
+    case completed
+    case failed(String)
+}
+
+struct LaunchPreparationStep: Identifiable, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let kind: LaunchPreparationStepKind
+    var status: LaunchPreparationStepStatus
+}
+
+enum LaunchPreparationPhase: Equatable {
+    case awaitingConfirmation
+    case preparing
+    case launching
+    case completed
+    case failed(stepKind: LaunchPreparationStepKind, message: String)
+    case cancelled
+}
+
+struct GameLaunchPreparation: Identifiable, Equatable {
+    let id: UUID
+    let game: LibraryGame
+    var steps: [LaunchPreparationStep]
+    var phase: LaunchPreparationPhase
+}
+
 struct GameRuntimeDetails: Sendable, Equatable {
     let runnerID: RunnerID
     let runtimeName: String
@@ -127,6 +164,7 @@ final class AppState {
     private static let artworkCheckedSignaturesKey = "works.lar.games.artworkCheckedSignatures"
     private static let autoInstallRuntimesKey = "works.lar.games.autoInstallMissingRuntimes"
     private static let onboardingCompletedKey = "works.lar.games.onboardingCompleted"
+    private static let userUninstalledRuntimesKey = "works.lar.games.userUninstalledRuntimes"
 
     private(set) var paths: LarGamesPaths
     let hostCapabilities: HostCapabilities
@@ -196,6 +234,9 @@ final class AppState {
     var activeInstallPhase: InstallAttemptPhase = .idle
     var installTerminalLines: [String] = []
     private var activeInstallTask: Task<Void, Never>?
+    private var activeInstallOwnedDepotAttemptID: UUID?
+    /// True while `setCustomRuntimesRoot` is running (including async Save Vault migration) so runtime installs cannot overlap a storage transition.
+    var isChangingRuntimeLocation: Bool = false
     /// Set when a launch finds multiple candidate executables so the user can choose once.
     var ambiguousExecutablePrompt: AmbiguousExecutablePrompt?
     /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
@@ -247,7 +288,21 @@ final class AppState {
     var lastRuntimeUpdateCheckAt: Date? = nil
     var activeRuntimeInstalls: [String: RuntimeInstallProgress] = [:]
     private var activeRuntimeInstallGenerations: [String: Int] = [:]
-    private var inFlightRuntimeInstallTasks: [String: Task<String, Never>] = [:]
+    private var inFlightRuntimeInstallTasks: [String: (generation: Int, task: Task<String, Never>)] = [:]
+    private var runtimeProgressSubscribers: [String: [UUID: @MainActor (RuntimeInstallProgress) -> Void]] = [:]
+    private var userUninstalledRuntimeIDs: Set<String> = []
+    /// Live "Preparing to Play" sheet state when launching a game whose runtime or core needs to be installed first.
+    var activeLaunchPreparation: GameLaunchPreparation? = nil
+    private var activeLaunchPreparationTask: Task<Void, Never>?
+    private var activeLaunchPreparationInstallKeys: Set<String> = []
+    private var pendingLaunchPrepExecution: (
+        prepID: UUID,
+        game: LibraryGame,
+        installation: GameInstallation,
+        runner: any GameRunner,
+        mergedProfile: CompatibilityProfile?,
+        steps: [LaunchPreparationStep]
+    )?
     private var detailArtworkHydratedGameIDs: Set<String> = []
     private var achievementsAccountEpoch: Int = 0
     private var needsResyncAchievements: Bool = false
@@ -428,6 +483,7 @@ final class AppState {
         self.customSaveVaultPath = savedVaultPath
         self.autoInstallMissingRuntimes = savedAutoInstall
         self.hasCompletedOnboarding = savedOnboarding
+        self.userUninstalledRuntimeIDs = Set(UserDefaults.standard.stringArray(forKey: Self.userUninstalledRuntimesKey) ?? [])
         self.providerCredentialStatus = Self.computeCredentialStatus(using: resolvedSecretStore)
         self.hasSteamWebAPIKey = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
         self.hasSteamQRSession = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
@@ -603,7 +659,9 @@ final class AppState {
         }
         // 1. Reconcile unfinished sessions FIRST before admitting launches OR running Save Vault recovery!
         await sessionMonitor?.startupReconcile()
-        // 2. Reconcile pending crash recoveries SECOND (after live sessions have reattached)!
+        // 2. Sweep any orphaned `.staging/<uuid>` runtime staging folders from a prior interrupted install.
+        await runtimeManager?.sweepStaleStagingDirectories()
+        // 3. Reconcile pending crash recoveries SECOND (after live sessions have reattached)!
         await saveVaultManager?.reconcilePendingRecoveriesOnStartup()
         // 3. Install event-driven volume mount observer (zero polling!) to auto-resume deferred recovery/promotion.
         await workspaceBridge.installVolumeMountObserver { [weak self] in
@@ -1392,22 +1450,40 @@ final class AppState {
     }
 
     func rollbackRuntime(runtimeID: String) async -> String {
+        guard !isChangingRuntimeLocation else {
+            return "Wait for runtime location change to finish before rolling back."
+        }
         guard let runtimeManager else { return "Runtime manager is unavailable." }
+        let runnerKey = Self.runnerKey(forCatalogID: runtimeID)
+        guard inFlightRuntimeInstallTasks[runnerKey] == nil && inFlightRuntimeInstallTasks[runtimeID] == nil else {
+            return "Wait for \(Self.friendlyRuntimeName(for: runtimeID)) to finish installing before rolling back."
+        }
         let label = Self.friendlyRuntimeName(for: runtimeID)
         do {
             let target = try await runtimeManager.rollback(runtimeID: runtimeID)
             await refreshRuntimes()
+            await refreshSingleRuntimeUpdateInfo(id: runnerKey)
             return "Rolled back \(label) to version \(target)."
         } catch {
             return error.localizedDescription
         }
     }
 
+    private enum LaunchExecutionResult {
+        case launched
+        case needsExecutableSelection(AmbiguousExecutablePrompt)
+        case failed(String)
+        case cancelled
+    }
+
     /// Launches a game through its resolved `GameRunner` and `ProcessSessionMonitor`.
+    /// When the game's runtime or RetroArch core isn't installed yet, opens the live "Preparing to Play"
+    /// preparation UI to download, verify, install everything, and then launch automatically.
     /// Returns a human-readable error/status note if launch could not proceed, or `nil` on success.
-    func launchGame(_ libraryGame: LibraryGame) async -> String? {
+    func launchGame(_ libraryGame: LibraryGame, autoConfirmPreparation: Bool = false) async -> String? {
         guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
         guard installingGameID != libraryGame.id else { return nil }
+        guard activeLaunchPreparation == nil else { return nil }
         guard let runnerRegistry, let sessionMonitor else {
             return "Lar Games couldn't open your library. Quit and reopen the app."
         }
@@ -1415,8 +1491,14 @@ final class AppState {
             return await presentInstallSheet(for: libraryGame)
         }
 
+        // Reserve launch slot BEFORE the first `await` to eliminate double-click reentrancy races.
         launchingGameIDs.insert(libraryGame.id)
-        defer { launchingGameIDs.remove(libraryGame.id) }
+        var handoffToPreparation = false
+        defer {
+            if !handoffToPreparation {
+                launchingGameIDs.remove(libraryGame.id)
+            }
+        }
 
         let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         guard let runner = runnerRegistry.resolveRunner(
@@ -1428,19 +1510,312 @@ final class AppState {
             return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
         }
 
-        // Automatically install missing managed runtime/core on demand when enabled (Switch is suggestion-only).
-        // Skip auto-install when the configured portable drive is unplugged so the user immediately sees
-        // clear "Reconnect your portable drive" guidance instead of downloading into a disconnected mount.
         let portableDriveDisconnected = paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable
-        if !portableDriveDisconnected && autoInstallMissingRuntimes && runner.id != .switchMetal && runner.id != .windowsProton && runner.id != .nativeMacOS {
+        if !portableDriveDisconnected && runner.id != .nativeMacOS {
             let status = await runner.runtimeStatus()
-            if !status.isReady {
-                await autoInstallMissingDependenciesInBackground(for: [libraryGame.game.platformSystem], includeWindowsSteam: false)
-            } else if runner.id == .retroArch {
-                await ensureRetroArchCoreInstalled(for: libraryGame.game.platformSystem)
+            var steps: [LaunchPreparationStep] = []
+
+            let canAutoInstallThisRuntime: Bool = {
+                switch runner.id {
+                case .retroArch, .ppsspp, .dolphin, .switchMetal:
+                    return true
+                case .windowsProton:
+                    return hostCapabilities.supportsWindowsARM64Runtime
+                case .nativeMacOS:
+                    return false
+                }
+            }()
+
+            if !status.isReady, canAutoInstallThisRuntime {
+                if case .unsupportedHost = status {
+                    // Unsupported macOS version — let direct launch surface the clear host error.
+                } else {
+                    let rtID = runner.id.rawValue
+                    let friendlyName = Self.friendlyRuntimeName(for: rtID)
+                    steps.append(LaunchPreparationStep(
+                        id: "runtime:\(rtID)",
+                        title: "Install \(friendlyName)",
+                        subtitle: "Downloads, verifies, and installs \(friendlyName) inside Lar Games.",
+                        kind: .runtime(id: rtID),
+                        status: .pending
+                    ))
+                }
+            }
+
+            if runner.id == .retroArch,
+               let coreFilename = RetroArchRunner.coreFilename(for: libraryGame.game.platformSystem) {
+                let resolvedCore = await runtimeManager?.resolveRetroArchCorePath(coreName: coreFilename)
+                if resolvedCore == nil {
+                    let coreTitle = Self.friendlyCoreName(for: coreFilename)
+                    steps.append(LaunchPreparationStep(
+                        id: "core:\(coreFilename)",
+                        title: "Install \(coreTitle)",
+                        subtitle: "Emulator core for \(libraryGame.game.platformSystem.displayName).",
+                        kind: .retroArchCore(system: libraryGame.game.platformSystem, coreFilename: coreFilename),
+                        status: .pending
+                    ))
+                }
+            }
+
+            if !steps.isEmpty {
+                let displayName = effectiveDisplayPolicy(for: libraryGame).title
+                steps.append(LaunchPreparationStep(
+                    id: "launch:\(libraryGame.id)",
+                    title: "Launch \(libraryGame.game.title)",
+                    subtitle: "Opens in \(displayName) mode.",
+                    kind: .launch,
+                    status: .pending
+                ))
+                handoffToPreparation = true
+                launchingGameIDs.remove(libraryGame.id)
+                presentLaunchPreparation(
+                    game: libraryGame,
+                    installation: installation,
+                    runner: runner,
+                    mergedProfile: mergedProfile,
+                    steps: steps,
+                    startImmediately: autoConfirmPreparation || autoInstallMissingRuntimes
+                )
+                return nil
             }
         }
 
+        let result = await executePreparedLaunch(
+            libraryGame: libraryGame,
+            installation: installation,
+            runner: runner,
+            mergedProfile: mergedProfile,
+            sessionMonitor: sessionMonitor,
+            suppressGlobalError: false
+        )
+        switch result {
+        case .launched, .cancelled:
+            return nil
+        case let .needsExecutableSelection(prompt):
+            ambiguousExecutablePrompt = prompt
+            return nil
+        case let .failed(msg):
+            return msg
+        }
+    }
+
+    private func presentLaunchPreparation(
+        game: LibraryGame,
+        installation: GameInstallation,
+        runner: any GameRunner,
+        mergedProfile: CompatibilityProfile?,
+        steps: [LaunchPreparationStep],
+        startImmediately: Bool
+    ) {
+        activeLaunchPreparationTask?.cancel()
+        activeLaunchPreparationInstallKeys.removeAll()
+        let prepID = UUID()
+        pendingLaunchPrepExecution = (prepID, game, installation, runner, mergedProfile, steps)
+        activeLaunchPreparation = GameLaunchPreparation(
+            id: prepID,
+            game: game,
+            steps: steps,
+            phase: startImmediately ? .preparing : .awaitingConfirmation
+        )
+        if startImmediately {
+            runLaunchPreparation(prepID: prepID)
+        }
+    }
+
+    func confirmAndStartLaunchPreparation() {
+        guard let pending = pendingLaunchPrepExecution,
+              activeLaunchPreparation?.id == pending.prepID,
+              activeLaunchPreparation?.phase == .awaitingConfirmation else { return }
+        setPreparationPhase(prepID: pending.prepID, phase: .preparing)
+        runLaunchPreparation(prepID: pending.prepID)
+    }
+
+    private func runLaunchPreparation(prepID: UUID) {
+        guard let pending = pendingLaunchPrepExecution, pending.prepID == prepID else { return }
+        let game = pending.game
+        let installation = pending.installation
+        let runner = pending.runner
+        let mergedProfile = pending.mergedProfile
+        let steps = pending.steps
+
+        activeLaunchPreparationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeLaunchPreparation?.id == prepID {
+                    self.activeLaunchPreparationInstallKeys.removeAll()
+                }
+            }
+
+            for idx in steps.indices {
+                guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
+                let step = steps[idx]
+
+                switch step.kind {
+                case let .runtime(runtimeID):
+                    self.activeLaunchPreparationInstallKeys.insert(runtimeID)
+                    let initialProg = self.activeRuntimeInstalls[runtimeID] ?? RuntimeInstallProgress(
+                        runtimeID: runtimeID,
+                        displayName: Self.friendlyRuntimeName(for: runtimeID),
+                        message: "Checking latest release…",
+                        fractionCompleted: nil,
+                        stage: "Checking",
+                        operation: .install
+                    )
+                    self.updatePreparationStep(prepID: prepID, index: idx, status: .active(initialProg))
+
+                    let subID = self.subscribeRuntimeProgress(for: runtimeID) { [weak self] prog in
+                        self?.updatePreparationStep(prepID: prepID, index: idx, status: .active(prog))
+                    }
+                    let msg = await self.installOrUpdateRuntime(id: runtimeID, suppressGlobalError: true)
+                    self.unsubscribeRuntimeProgress(for: runtimeID, token: subID)
+                    if self.activeLaunchPreparation?.id == prepID {
+                        self.activeLaunchPreparationInstallKeys.remove(runtimeID)
+                    }
+
+                    guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
+                    let postStatus = await runner.runtimeStatus()
+                    if postStatus.isReady {
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .completed)
+                    } else {
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(msg))
+                        self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: step.kind, message: msg))
+                        return
+                    }
+
+                case let .retroArchCore(system, coreFilename):
+                    let key = "retroarch-core:\(coreFilename)"
+                    self.activeLaunchPreparationInstallKeys.insert(key)
+                    let initialProg = self.activeRuntimeInstalls[key] ?? RuntimeInstallProgress(
+                        runtimeID: key,
+                        displayName: Self.friendlyCoreName(for: coreFilename),
+                        message: "Preparing \(system.displayName) core…",
+                        fractionCompleted: nil,
+                        stage: "Downloading",
+                        operation: .coreInstall
+                    )
+                    self.updatePreparationStep(prepID: prepID, index: idx, status: .active(initialProg))
+
+                    let subID = self.subscribeRuntimeProgress(for: key) { [weak self] prog in
+                        self?.updatePreparationStep(prepID: prepID, index: idx, status: .active(prog))
+                    }
+                    let msg = await self.ensureRetroArchCoreInstalled(for: system, suppressGlobalError: true)
+                    self.unsubscribeRuntimeProgress(for: key, token: subID)
+                    if self.activeLaunchPreparation?.id == prepID {
+                        self.activeLaunchPreparationInstallKeys.remove(key)
+                    }
+
+                    guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
+                    let corePresent = await self.runtimeManager?.resolveRetroArchCorePath(coreName: coreFilename) != nil
+                    if corePresent {
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .completed)
+                    } else {
+                        let err = msg ?? "Could not install the \(system.displayName) core."
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(err))
+                        self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: step.kind, message: err))
+                        return
+                    }
+
+                case .launch:
+                    self.setPreparationPhase(prepID: prepID, phase: .launching)
+                    self.updatePreparationStep(prepID: prepID, index: idx, status: .active(nil))
+                    guard let sessionMonitor = self.sessionMonitor else {
+                        let err = "Lar Games couldn't open your library. Quit and reopen the app."
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(err))
+                        self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: .launch, message: err))
+                        return
+                    }
+                    self.launchingGameIDs.insert(game.id)
+                    let launchResult = await self.executePreparedLaunch(
+                        libraryGame: game,
+                        installation: installation,
+                        runner: runner,
+                        mergedProfile: mergedProfile,
+                        sessionMonitor: sessionMonitor,
+                        suppressGlobalError: true
+                    )
+                    self.launchingGameIDs.remove(game.id)
+                    guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
+
+                    switch launchResult {
+                    case .launched:
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .completed)
+                        self.setPreparationPhase(prepID: prepID, phase: .completed)
+                        self.pendingLaunchPrepExecution = nil
+                        try? await Task.sleep(for: .milliseconds(700))
+                        if self.activeLaunchPreparation?.id == prepID {
+                            self.activeLaunchPreparation = nil
+                        }
+                    case let .needsExecutableSelection(prompt):
+                        // Dismiss preparation sheet first so SwiftUI cleanly presents the executable picker (zero sheet collision).
+                        self.pendingLaunchPrepExecution = nil
+                        self.activeLaunchPreparation = nil
+                        try? await Task.sleep(for: .milliseconds(160))
+                        self.ambiguousExecutablePrompt = prompt
+                        return
+                    case .cancelled:
+                        self.pendingLaunchPrepExecution = nil
+                        self.activeLaunchPreparation = nil
+                        return
+                    case let .failed(launchErr):
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(launchErr))
+                        self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: .launch, message: launchErr))
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func updatePreparationStep(prepID: UUID, index: Int, status: LaunchPreparationStepStatus) {
+        guard var current = activeLaunchPreparation, current.id == prepID,
+              index >= 0 && index < current.steps.count else { return }
+        current.steps[index].status = status
+        activeLaunchPreparation = current
+    }
+
+    private func setPreparationPhase(prepID: UUID, phase: LaunchPreparationPhase) {
+        guard var current = activeLaunchPreparation, current.id == prepID else { return }
+        current.phase = phase
+        activeLaunchPreparation = current
+    }
+
+    func cancelLaunchPreparation() {
+        // Once irreversible process dispatch is underway (`.launching`), do not pretend to cancel.
+        if activeLaunchPreparation?.phase == .launching {
+            return
+        }
+        activeLaunchPreparationTask?.cancel()
+        activeLaunchPreparationTask = nil
+        pendingLaunchPrepExecution = nil
+        let keysToCancel = activeLaunchPreparationInstallKeys
+        activeLaunchPreparationInstallKeys.removeAll()
+        for key in keysToCancel {
+            cancelRuntimeInstall(id: key)
+        }
+        activeLaunchPreparation = nil
+    }
+
+    func retryLaunchPreparation() {
+        guard let game = activeLaunchPreparation?.game else { return }
+        activeLaunchPreparationTask?.cancel()
+        activeLaunchPreparationTask = nil
+        pendingLaunchPrepExecution = nil
+        activeLaunchPreparation = nil
+        Task {
+            // Explicit user retry always starts immediately without mutating user preferences.
+            _ = await launchGame(game, autoConfirmPreparation: true)
+        }
+    }
+
+    private func executePreparedLaunch(
+        libraryGame: LibraryGame,
+        installation: GameInstallation,
+        runner: any GameRunner,
+        mergedProfile: CompatibilityProfile?,
+        sessionMonitor: ProcessSessionMonitor,
+        suppressGlobalError: Bool
+    ) async -> LaunchExecutionResult {
+        if Task.isCancelled { return .cancelled }
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
         let credentialHandoff: RunnerCredentialHandoff?
         if runner.id == .retroArch, let achievementsService {
@@ -1450,6 +1825,7 @@ final class AppState {
         } else {
             credentialHandoff = nil
         }
+        if Task.isCancelled { return .cancelled }
 
         do {
             var plan = try await runner.prepareLaunch(
@@ -1460,9 +1836,21 @@ final class AppState {
                 override: libraryGame.override,
                 credentialHandoff: credentialHandoff
             )
+            if Task.isCancelled {
+                if let ephem = plan.ephemeralSessionDirectory {
+                    try? FileManager.default.removeItem(at: ephem)
+                }
+                return .cancelled
+            }
             // Merge Ludusavi filesystem roots into LaunchPlan's protectedSaveRoots so cross-game locks
             // protect shared Ludusavi save paths as well as runner-declared paths!
             let fullSavePlan = await resolveSavePlan(for: libraryGame)
+            if Task.isCancelled {
+                if let ephem = plan.ephemeralSessionDirectory {
+                    try? FileManager.default.removeItem(at: ephem)
+                }
+                return .cancelled
+            }
             let mergedRoots = Array(Set(plan.protectedSaveRoots + fullSavePlan.specs.map(\.path))).sorted()
             if mergedRoots != plan.protectedSaveRoots {
                 plan = LaunchPlan(
@@ -1487,18 +1875,21 @@ final class AppState {
             }
             _ = try await sessionMonitor.launch(plan: plan)
             await refreshActiveSessions()
-            return nil
+            return .launched
         } catch let RunnerError.ambiguousExecutable(candidates) {
-            ambiguousExecutablePrompt = AmbiguousExecutablePrompt(
+            return .needsExecutableSelection(AmbiguousExecutablePrompt(
                 game: libraryGame,
                 installation: installation,
                 candidates: candidates
-            )
-            return nil
+            ))
+        } catch is CancellationError {
+            return .cancelled
         } catch {
             let msg = error.localizedDescription
-            self.errorMessage = msg
-            return msg
+            if !suppressGlobalError {
+                self.errorMessage = msg
+            }
+            return .failed(msg)
         }
     }
 
@@ -1617,9 +2008,14 @@ final class AppState {
     }
 
     func cancelActiveInstall() {
+        let cancelledID = activeInstallID
         activeInstallTask?.cancel()
         activeInstallTask = nil
         activeInstallID = nil
+        if let ownedID = activeInstallOwnedDepotAttemptID, ownedID == cancelledID {
+            activeInstallOwnedDepotAttemptID = nil
+            cancelRuntimeInstall(id: "depotdownloader-arm64")
+        }
         if let id = installingGameID {
             installProgressByGameID.removeValue(forKey: id)
             installProgressFractionByGameID.removeValue(forKey: id)
@@ -1692,11 +2088,26 @@ final class AppState {
 
         let gameID = libraryGame.id
 
-        // If installing a Windows game and the download helper isn't ready yet, install it silently as Step 1!
+        // If installing a Windows game and the download helper isn't ready yet, install it with live progress as Step 1!
         if targetVariant == .windows && !depotDownloaderStatus.isReady {
             installProgressByGameID[gameID] = "Setting up Windows Steam Downloader…"
-            installProgressFractionByGameID[gameID] = 0.08
-            let setupMsg = await installOrUpdateRuntime(id: "depotdownloader-arm64")
+            installProgressFractionByGameID[gameID] = 0.04
+            let startedByUs = (inFlightRuntimeInstallTasks["depotdownloader-arm64"] == nil)
+            if startedByUs { activeInstallOwnedDepotAttemptID = attemptID }
+            defer {
+                if startedByUs && activeInstallOwnedDepotAttemptID == attemptID {
+                    activeInstallOwnedDepotAttemptID = nil
+                }
+            }
+            let subToken = subscribeRuntimeProgress(for: "depotdownloader-arm64") { [weak self] prog in
+                guard let self, self.activeInstallID == attemptID else { return }
+                self.installProgressByGameID[gameID] = prog.message
+                if let frac = prog.fractionCompleted {
+                    self.installProgressFractionByGameID[gameID] = frac * 0.20
+                }
+            }
+            let setupMsg = await installOrUpdateRuntime(id: "depotdownloader-arm64", suppressGlobalError: true)
+            unsubscribeRuntimeProgress(for: "depotdownloader-arm64", token: subToken)
             if Task.isCancelled { return .cancelled }
             guard depotDownloaderStatus.isReady else {
                 return .failed(setupMsg)
@@ -1889,6 +2300,22 @@ final class AppState {
 
     // MARK: - Live Runtime Update Checker, Uninstall/Reinstall & Background Auto-Installer
 
+    private func subscribeRuntimeProgress(
+        for key: String,
+        handler: @escaping @MainActor (RuntimeInstallProgress) -> Void
+    ) -> UUID {
+        let token = UUID()
+        runtimeProgressSubscribers[key, default: [:]][token] = handler
+        return token
+    }
+
+    private func unsubscribeRuntimeProgress(for key: String, token: UUID) {
+        runtimeProgressSubscribers[key]?.removeValue(forKey: token)
+        if runtimeProgressSubscribers[key]?.isEmpty == true {
+            runtimeProgressSubscribers.removeValue(forKey: key)
+        }
+    }
+
     private func beginInstallProgress(key: String) -> Int {
         let next = (activeRuntimeInstallGenerations[key] ?? 0) + 1
         activeRuntimeInstallGenerations[key] = next
@@ -1898,6 +2325,11 @@ final class AppState {
     private func publishInstallProgress(key: String, generation: Int, progress: RuntimeInstallProgress) {
         guard activeRuntimeInstallGenerations[key] == generation else { return }
         activeRuntimeInstalls[key] = progress
+        if let subs = runtimeProgressSubscribers[key] {
+            for handler in subs.values {
+                handler(progress)
+            }
+        }
     }
 
     private func endInstallProgress(key: String, generation: Int) {
@@ -1906,13 +2338,45 @@ final class AppState {
         activeRuntimeInstalls.removeValue(forKey: key)
     }
 
+    private func finishInFlightRuntimeTask(key: String, generation: Int) {
+        if inFlightRuntimeInstallTasks[key]?.generation == generation {
+            inFlightRuntimeInstallTasks.removeValue(forKey: key)
+        }
+        endInstallProgress(key: key, generation: generation)
+    }
+
+    func cancelRuntimeInstall(id: String) {
+        let nextGen = (activeRuntimeInstallGenerations[id] ?? 0) + 1
+        activeRuntimeInstallGenerations[id] = nextGen
+        activeRuntimeInstalls.removeValue(forKey: id)
+        if let entry = inFlightRuntimeInstallTasks.removeValue(forKey: id) {
+            entry.task.cancel()
+        }
+    }
+
+    private func persistUserUninstalledRuntimes() {
+        UserDefaults.standard.set(Array(userUninstalledRuntimeIDs).sorted(), forKey: Self.userUninstalledRuntimesKey)
+    }
+
     private func catalogRuntimeID(for id: String) -> String {
         switch id {
         case RunnerID.retroArch.rawValue: return "retroarch"
         case RunnerID.ppsspp.rawValue: return "ppsspp"
         case RunnerID.dolphin.rawValue: return "dolphin"
         case RunnerID.windowsProton.rawValue: return "proton-arm64"
+        case RunnerID.switchMetal.rawValue: return "switch-metal"
         default: return id
+        }
+    }
+
+    private static func runnerKey(forCatalogID catalogID: String) -> String {
+        switch catalogID {
+        case "proton-arm64": return RunnerID.windowsProton.rawValue
+        case "retroarch": return RunnerID.retroArch.rawValue
+        case "ppsspp": return RunnerID.ppsspp.rawValue
+        case "dolphin": return RunnerID.dolphin.rawValue
+        case "switch-metal": return RunnerID.switchMetal.rawValue
+        default: return catalogID
         }
     }
 
@@ -1930,78 +2394,210 @@ final class AppState {
         lastRuntimeUpdateCheckAt = Date()
     }
 
-    func installOrUpdateRuntime(id: String) async -> String {
-        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
-            self.errorMessage = msg
+    /// Returns all managed runtime IDs that currently have an in-app update available.
+    var updatableRuntimeIDs: [String] {
+        let ordered = [
+            RunnerID.windowsProton.rawValue,
+            RunnerID.retroArch.rawValue,
+            RunnerID.ppsspp.rawValue,
+            RunnerID.dolphin.rawValue,
+            RunnerID.switchMetal.rawValue,
+            "depotdownloader-arm64",
+        ]
+        return ordered.filter { id in
+            guard let info = runtimeUpdatesByID[id] else { return false }
+            if case .updateAvailable(_, .some, _, _) = info.state {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Returns all installable managed runtime IDs that are currently missing (and supported on this Mac).
+    var missingInstallableRuntimeIDs: [String] {
+        let ordered = [
+            RunnerID.retroArch.rawValue,
+            RunnerID.ppsspp.rawValue,
+            RunnerID.dolphin.rawValue,
+            RunnerID.switchMetal.rawValue,
+            RunnerID.windowsProton.rawValue,
+        ]
+        return ordered.filter { id in
+            if id == RunnerID.windowsProton.rawValue && !hostCapabilities.supportsWindowsARM64Runtime {
+                return false
+            }
+            guard let info = runtimeUpdatesByID[id] else { return false }
+            if case .installAvailable(_, .some, _, _) = info.state {
+                return activeRuntimeInstalls[id] == nil
+            }
+            return false
+        }
+    }
+
+    func installAllMissingRuntimes() async -> String {
+        let targets = missingInstallableRuntimeIDs
+        guard !targets.isEmpty else { return "All runtimes are already installed." }
+        var installedCount = 0
+        var lastError: String?
+        for id in targets {
+            let result = await installOrUpdateRuntime(id: id)
+            if result.hasPrefix("Installed") || result.hasPrefix("Updated") {
+                installedCount += 1
+            } else if !result.hasPrefix("Cancelled") {
+                lastError = result
+            }
+        }
+        if installedCount == targets.count {
+            return installedCount == 1 ? "Installed 1 runtime." : "Installed \(installedCount) runtimes."
+        }
+        return lastError ?? "Installed \(installedCount) of \(targets.count) runtimes."
+    }
+
+    func updateAllAvailableRuntimes() async -> String {
+        let targets = updatableRuntimeIDs
+        guard !targets.isEmpty else { return "All runtimes are already up to date." }
+        var updatedCount = 0
+        var lastError: String?
+        for id in targets {
+            let result = await installOrUpdateRuntime(id: id)
+            if result.hasPrefix("Updated") || result.hasPrefix("Installed") {
+                updatedCount += 1
+            } else if !result.hasPrefix("Cancelled") {
+                lastError = result
+            }
+        }
+        if updatedCount == targets.count {
+            return updatedCount == 1 ? "Updated 1 runtime." : "Updated \(updatedCount) runtimes."
+        }
+        return lastError ?? "Updated \(updatedCount) of \(targets.count) runtimes."
+    }
+
+    func installOrUpdateRuntime(id: String, suppressGlobalError: Bool = false) async -> String {
+        if isChangingRuntimeLocation {
+            let msg = "Wait for runtime location change to finish before installing runtimes."
+            if !suppressGlobalError { self.errorMessage = msg }
             return msg
         }
-        if let existingTask = inFlightRuntimeInstallTasks[id] {
-            return await existingTask.value
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
+            if !suppressGlobalError { self.errorMessage = msg }
+            return msg
         }
+        if let existingEntry = inFlightRuntimeInstallTasks[id] {
+            return await existingEntry.task.value
+        }
+        if userUninstalledRuntimeIDs.remove(id) != nil {
+            persistUserUninstalledRuntimes()
+        }
+        let label = Self.friendlyRuntimeName(for: id)
+        let gen = beginInstallProgress(key: id)
+        let initialOp: RuntimeInstallOperation = {
+            if case .updateAvailable = runtimeUpdatesByID[id]?.state { return .update }
+            return .install
+        }()
+        publishInstallProgress(
+            key: id,
+            generation: gen,
+            progress: RuntimeInstallProgress(
+                runtimeID: id,
+                displayName: label,
+                message: "Checking latest release for \(label)…",
+                fractionCompleted: nil,
+                stage: "Checking",
+                operation: initialOp
+            )
+        )
+
         let task = Task<String, Never> { @MainActor [weak self] in
             guard let self else { return "Runtime updater is unavailable." }
-            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: id) }
-            guard let runtimeUpdateService = self.runtimeUpdateService else {
+            defer { self.finishInFlightRuntimeTask(key: id, generation: gen) }
+            guard let runtimeUpdateService = self.runtimeUpdateService,
+                  let runtimeManager = self.runtimeManager else {
                 return "Runtime updater is unavailable."
             }
-            if self.runtimeUpdatesByID[id] == nil {
-                await self.checkAllRuntimeAndAppUpdates()
+            if self.runtimeUpdatesByID[id] == nil || self.runtimeUpdatesByID[id]?.state.canAutoInstallOrUpdate != true {
+                await self.refreshRuntimes()
+                await self.refreshSingleRuntimeUpdateInfo(id: id)
             }
+            if Task.isCancelled { return "Cancelled." }
             guard let info = self.runtimeUpdatesByID[id] else {
-                return "Could not find release info for \(Self.friendlyRuntimeName(for: id))."
+                return "Could not find release info for \(label)."
             }
             let targetVersion: String
             let targetURL: URL
             let expectedSHA256: String?
+            let operation: RuntimeInstallOperation
             switch info.state {
-            case let .installAvailable(ver, url?, _, sha), let .updateAvailable(ver, url?, _, sha):
+            case let .installAvailable(ver, url?, _, sha):
                 targetVersion = ver
                 targetURL = url
                 expectedSHA256 = sha
-            case let .manualRecommendation(_, pageURL, note):
-                _ = await self.workspaceBridge.openURL(pageURL)
-                return note
+                operation = .install
+            case let .updateAvailable(ver, url?, _, sha):
+                targetVersion = ver
+                targetURL = url
+                expectedSHA256 = sha
+                operation = .update
             case let .upToDate(ver):
                 return "\(info.displayName) is already up to date (\(ver))."
+            case let .checkFailed(reason):
+                if !suppressGlobalError { self.errorMessage = reason }
+                return reason
+            case let .manualRecommendation(_, _, note):
+                // Never auto-open external browser URLs; report verification error cleanly inside the app.
+                if !suppressGlobalError { self.errorMessage = note }
+                return note
             default:
-                return "No automatic installer is available for \(info.displayName)."
+                let msg = "No verifiable in-app release is available for \(info.displayName) right now."
+                if !suppressGlobalError { self.errorMessage = msg }
+                return msg
             }
 
             let catalogID = self.catalogRuntimeID(for: id)
-            let gen = self.beginInstallProgress(key: id)
-            defer { self.endInstallProgress(key: id, generation: gen) }
 
             do {
                 _ = try await runtimeUpdateService.installManagedRuntime(
                     id: catalogID,
                     version: targetVersion,
                     downloadURL: targetURL,
-                    expectedSHA256: expectedSHA256
+                    expectedSHA256: expectedSHA256,
+                    operation: operation
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.publishInstallProgress(key: id, generation: gen, progress: progress)
                     }
                 }
-                self.endInstallProgress(key: id, generation: gen)
+                if Task.isCancelled {
+                    // Promotion already completed before cancellation arrived — still refresh UI state!
+                    await self.refreshRuntimes()
+                    await self.refreshSingleRuntimeUpdateInfo(id: id)
+                    return "\(operation.completedVerb) \(info.displayName) \(targetVersion)."
+                }
+                // Keep `current` and `previous` for 1-click rollback, pruning older versions to reclaim disk space.
+                try? await runtimeManager.pruneVersionsOlderThanPrevious(runtimeID: catalogID)
                 await self.refreshRuntimes()
                 await self.refreshSingleRuntimeUpdateInfo(id: id)
-                return "Installed \(info.displayName) \(targetVersion)."
+                self.finishInFlightRuntimeTask(key: id, generation: gen)
+                return "\(operation.completedVerb) \(info.displayName) \(targetVersion)."
+            } catch is CancellationError {
+                return "Cancelled \(operation.activeVerb.lowercased()) \(info.displayName)."
             } catch {
-                self.endInstallProgress(key: id, generation: gen)
-                let msg = "Failed to install \(info.displayName): \(error.localizedDescription)"
-                self.errorMessage = msg
+                let msg = "Failed to \(operation == .update ? "update" : "install") \(info.displayName): \(error.localizedDescription)"
+                if !suppressGlobalError { self.errorMessage = msg }
                 return msg
             }
         }
-        inFlightRuntimeInstallTasks[id] = task
+        inFlightRuntimeInstallTasks[id] = (generation: gen, task: task)
         return await task.value
     }
 
-    /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `retroarch`, `ppsspp`, `dolphin`).
+    /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `proton-arm64`, `retroarch`, `ppsspp`, `dolphin`, `switch-metal`).
     /// Never touches system `/Applications/*.app` installs and refuses while pinned by a running game session.
     func uninstallRuntime(id: String) async -> String {
         let label = Self.friendlyRuntimeName(for: id)
+        guard !isChangingRuntimeLocation else {
+            return "Wait for runtime location change to finish before uninstalling."
+        }
         guard inFlightRuntimeInstallTasks[id] == nil else {
             return "Wait for \(label) to finish installing before uninstalling."
         }
@@ -2011,6 +2607,8 @@ final class AppState {
         let catalogID = catalogRuntimeID(for: id)
         do {
             try await runtimeManager.uninstallManagedRuntime(runtimeID: catalogID)
+            userUninstalledRuntimeIDs.insert(id)
+            persistUserUninstalledRuntimes()
             await refreshRuntimes()
             await refreshSingleRuntimeUpdateInfo(id: id)
             return "Uninstalled \(label)."
@@ -2026,49 +2624,68 @@ final class AppState {
     /// atomically swaps it into place (never deleting the working copy if offline/rate-limited/verification fails),
     /// and prunes stale managed versions only after the fresh install succeeds.
     func reinstallRuntime(id: String) async -> String {
-        guard id != RunnerID.windowsProton.rawValue && id != RunnerID.switchMetal.rawValue && id != RunnerID.nativeMacOS.rawValue else {
-            return "This runtime is managed outside Lar Games."
+        guard id != RunnerID.nativeMacOS.rawValue else {
+            return "Native macOS is built into your Mac."
+        }
+        if isChangingRuntimeLocation {
+            let msg = "Wait for runtime location change to finish before reinstalling runtimes."
+            self.errorMessage = msg
+            return msg
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
             let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
             self.errorMessage = msg
             return msg
         }
-        if let existingTask = inFlightRuntimeInstallTasks[id] {
-            return await existingTask.value
+        if let existingEntry = inFlightRuntimeInstallTasks[id] {
+            return await existingEntry.task.value
+        }
+        if userUninstalledRuntimeIDs.remove(id) != nil {
+            persistUserUninstalledRuntimes()
         }
         let label = Self.friendlyRuntimeName(for: id)
+        let gen = beginInstallProgress(key: id)
+        publishInstallProgress(
+            key: id,
+            generation: gen,
+            progress: RuntimeInstallProgress(
+                runtimeID: id,
+                displayName: label,
+                message: "Checking latest release for \(label)…",
+                fractionCompleted: nil,
+                stage: "Checking",
+                operation: .reinstall
+            )
+        )
         let task = Task<String, Never> { @MainActor [weak self] in
             guard let self else { return "Runtime updater is unavailable." }
-            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: id) }
+            defer { self.finishInFlightRuntimeTask(key: id, generation: gen) }
             guard let runtimeUpdateService = self.runtimeUpdateService,
                   let runtimeManager = self.runtimeManager else {
                 return "Runtime updater is unavailable."
             }
 
             let catalogID = self.catalogRuntimeID(for: id)
-            let gen = self.beginInstallProgress(key: id)
-            defer { self.endInstallProgress(key: id, generation: gen) }
-            self.publishInstallProgress(
-                key: id,
-                generation: gen,
-                progress: RuntimeInstallProgress(runtimeID: id, displayName: label, message: "Checking latest release for \(label)…", fractionCompleted: 0.05)
-            )
 
             // Query upstream release metadata treating the runtime as absent so we always get the verified download URL + SHA-256.
             let freshInfo: RuntimeUpdateInfo?
             switch id {
             case "depotdownloader-arm64":
                 freshInfo = await runtimeUpdateService.checkDepotDownloaderUpdate(status: .missing(guidance: ""))
+            case RunnerID.windowsProton.rawValue:
+                freshInfo = await runtimeUpdateService.checkProtiumUpdate(status: nil)
             case RunnerID.retroArch.rawValue:
                 freshInfo = await runtimeUpdateService.checkRetroArchUpdate(status: nil)
             case RunnerID.ppsspp.rawValue:
                 freshInfo = await runtimeUpdateService.checkPPSSPPUpdate(status: nil)
             case RunnerID.dolphin.rawValue:
                 freshInfo = await runtimeUpdateService.checkDolphinUpdate(status: nil)
+            case RunnerID.switchMetal.rawValue:
+                freshInfo = await runtimeUpdateService.checkSwitchRecommendation(status: nil)
             default:
                 freshInfo = nil
             }
+            if Task.isCancelled { return "Cancelled." }
 
             guard let freshInfo,
                   case let .installAvailable(targetVersion, targetURL?, _, expectedSHA256) = freshInfo.state else {
@@ -2089,37 +2706,53 @@ final class AppState {
                     id: catalogID,
                     version: targetVersion,
                     downloadURL: targetURL,
-                    expectedSHA256: expectedSHA256
+                    expectedSHA256: expectedSHA256,
+                    operation: .reinstall
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.publishInstallProgress(key: id, generation: gen, progress: progress)
                     }
                 }
-                // Only prune stale managed versions AFTER the fresh verified copy is live!
+                if Task.isCancelled {
+                    // Promotion already succeeded before late cancellation — refresh UI state without pruning.
+                    await self.refreshRuntimes()
+                    await self.refreshSingleRuntimeUpdateInfo(id: id)
+                    return "Reinstalled \(freshInfo.displayName) \(targetVersion)."
+                }
+                // Only prune stale managed versions AFTER the fresh verified copy is live and not cancelled!
                 try? await runtimeManager.pruneStaleManagedVersions(runtimeID: catalogID, keeping: targetVersion)
-                self.endInstallProgress(key: id, generation: gen)
                 await self.refreshRuntimes()
                 await self.refreshSingleRuntimeUpdateInfo(id: id)
+                self.finishInFlightRuntimeTask(key: id, generation: gen)
                 return "Reinstalled \(freshInfo.displayName) \(targetVersion)."
+            } catch is CancellationError {
+                return "Cancelled reinstalling \(freshInfo.displayName)."
             } catch {
-                self.endInstallProgress(key: id, generation: gen)
                 let msg = "Reinstall failed (existing runtime preserved): \(error.localizedDescription)"
                 self.errorMessage = msg
                 return msg
             }
         }
-        inFlightRuntimeInstallTasks[id] = task
+        inFlightRuntimeInstallTasks[id] = (generation: gen, task: task)
         return await task.value
     }
 
     /// Updates the managed runtimes & RetroArch cores root (e.g. a portable SSD `/Volumes/PORTABLE/LarGames`
     /// or `nil` for standard local storage) live without needing an app restart!
-    /// When a Save Vault migration is also required (moving into `<root>/SaveVault` or reverting an in-root
-    /// portable Save Vault back to local Application Support), performs the vault migration FIRST so a
-    /// disconnected drive or busy Save Vault never splits runtime storage from Save Vault or loses the
-    /// prior portable-root association. Returns an error message on failure, or `nil` on success.
+    /// Refuses while managed runtime downloads or launch preparations are active so in-flight staging
+    /// and promotion always target a single immutable storage root.
     @discardableResult
     func setCustomRuntimesRoot(_ path: String?, alsoMoveSaveVault: Bool = false) async -> String? {
+        guard !isChangingRuntimeLocation else {
+            return "A runtime location change is already in progress."
+        }
+        guard inFlightRuntimeInstallTasks.isEmpty && activeLaunchPreparation == nil else {
+            let msg = "Wait for active runtime downloads to finish before changing the runtime location."
+            self.errorMessage = msg
+            return msg
+        }
+        isChangingRuntimeLocation = true
+        defer { isChangingRuntimeLocation = false }
         let previousCustomRoot = paths.customRuntimesRoot?.standardizedFileURL.path
         let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let newURL = (trimmed?.isEmpty == false) ? URL(fileURLWithPath: trimmed!, isDirectory: true) : nil
@@ -2150,6 +2783,13 @@ final class AppState {
                     return msg
                 }
             }
+        }
+
+        // Re-verify no runtime downloads or launch preparations started during async Save Vault migration.
+        guard inFlightRuntimeInstallTasks.isEmpty && activeLaunchPreparation == nil else {
+            let msg = "Wait for active runtime downloads to finish before changing the runtime location."
+            self.errorMessage = msg
+            return msg
         }
 
         let newPaths = paths.withCustomRuntimesRoot(newURL)
@@ -2249,8 +2889,12 @@ final class AppState {
 
         let autoInstallID: String? = {
             switch runnerID {
-            case .retroArch, .ppsspp, .dolphin: return runnerID.rawValue
-            default: return nil
+            case .retroArch, .ppsspp, .dolphin, .switchMetal:
+                return runnerID.rawValue
+            case .windowsProton:
+                return hostCapabilities.supportsWindowsARM64Runtime ? runnerID.rawValue : nil
+            case .nativeMacOS:
+                return nil
             }
         }()
 
@@ -2274,8 +2918,8 @@ final class AppState {
         case RunnerID.retroArch.rawValue, "retroarch": return "RetroArch"
         case RunnerID.ppsspp.rawValue, "ppsspp": return "PPSSPP"
         case RunnerID.dolphin.rawValue, "dolphin": return "Dolphin"
-        case RunnerID.windowsProton.rawValue, "proton-arm64": return "Windows Runtime"
-        case RunnerID.switchMetal.rawValue: return "Switch Emulator"
+        case RunnerID.windowsProton.rawValue, "proton-arm64": return "Windows Runtime (Protium)"
+        case RunnerID.switchMetal.rawValue: return "MacGlantine (Switch)"
         case RunnerID.nativeMacOS.rawValue: return "Native macOS"
         default: return id
         }
@@ -2333,18 +2977,22 @@ final class AppState {
         return pct / 100.0
     }
 
-    private func refreshSingleRuntimeUpdateInfo(id: String) async {
+    func refreshSingleRuntimeUpdateInfo(id: String) async {
         guard let runtimeUpdateService else { return }
         let updated: RuntimeUpdateInfo?
         switch id {
         case "depotdownloader-arm64":
             updated = await runtimeUpdateService.checkDepotDownloaderUpdate(status: depotDownloaderStatus)
+        case RunnerID.windowsProton.rawValue:
+            updated = await runtimeUpdateService.checkProtiumUpdate(status: runtimeSummaries.first { $0.runnerID == .windowsProton }?.status)
         case RunnerID.retroArch.rawValue:
             updated = await runtimeUpdateService.checkRetroArchUpdate(status: runtimeSummaries.first { $0.runnerID == .retroArch }?.status)
         case RunnerID.ppsspp.rawValue:
             updated = await runtimeUpdateService.checkPPSSPPUpdate(status: runtimeSummaries.first { $0.runnerID == .ppsspp }?.status)
         case RunnerID.dolphin.rawValue:
             updated = await runtimeUpdateService.checkDolphinUpdate(status: runtimeSummaries.first { $0.runnerID == .dolphin }?.status)
+        case RunnerID.switchMetal.rawValue:
+            updated = await runtimeUpdateService.checkSwitchRecommendation(status: runtimeSummaries.first { $0.runnerID == .switchMetal }?.status)
         default:
             updated = nil
         }
@@ -2354,46 +3002,64 @@ final class AppState {
     }
 
     @discardableResult
-    func ensureRetroArchCoreInstalled(for system: PlatformSystem) async -> String? {
+    func ensureRetroArchCoreInstalled(for system: PlatformSystem, suppressGlobalError: Bool = false) async -> String? {
+        if isChangingRuntimeLocation {
+            let msg = "Wait for runtime location change to finish before installing emulator cores."
+            if !suppressGlobalError { self.errorMessage = msg }
+            return msg
+        }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
             let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
-            self.errorMessage = msg
+            if !suppressGlobalError { self.errorMessage = msg }
             return msg
         }
         guard let coreFilename = RetroArchRunner.coreFilename(for: system) else { return nil }
         let coreLabel = Self.friendlyCoreName(for: coreFilename)
         let key = "retroarch-core:\(coreFilename)"
-        if let existingTask = inFlightRuntimeInstallTasks[key] {
-            return await existingTask.value
+        if let existingEntry = inFlightRuntimeInstallTasks[key] {
+            return await existingEntry.task.value
         }
+        let gen = beginInstallProgress(key: key)
+        publishInstallProgress(
+            key: key,
+            generation: gen,
+            progress: RuntimeInstallProgress(
+                runtimeID: key,
+                displayName: coreLabel,
+                message: "Connecting to download \(coreLabel)…",
+                fractionCompleted: nil,
+                stage: "Downloading",
+                operation: .coreInstall
+            )
+        )
         let task = Task<String, Never> { @MainActor [weak self] in
             guard let self else { return "" }
-            defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: key) }
+            defer { self.finishInFlightRuntimeTask(key: key, generation: gen) }
             guard let runtimeUpdateService = self.runtimeUpdateService else { return "" }
-            let gen = self.beginInstallProgress(key: key)
-            defer { self.endInstallProgress(key: key, generation: gen) }
             do {
                 _ = try await runtimeUpdateService.ensureRetroArchCore(for: system) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.publishInstallProgress(key: key, generation: gen, progress: progress)
                     }
                 }
-                self.endInstallProgress(key: key, generation: gen)
                 await self.refreshRuntimes()
+                self.finishInFlightRuntimeTask(key: key, generation: gen)
                 return "Installed \(coreLabel)."
+            } catch is CancellationError {
+                return "Cancelled installing \(coreLabel)."
             } catch {
-                self.endInstallProgress(key: key, generation: gen)
                 let msg = "Failed to install \(coreLabel): \(error.localizedDescription)"
-                self.errorMessage = msg
+                if !suppressGlobalError { self.errorMessage = msg }
                 return msg
             }
         }
-        inFlightRuntimeInstallTasks[key] = task
+        inFlightRuntimeInstallTasks[key] = (generation: gen, task: task)
         return await task.value
     }
 
     /// Quietly ensures missing managed runtimes & libretro cores are installed in the background
-    /// for the systems the user plays (never auto-downloading Switch emulators — suggests MacGlantine instead).
+    /// for the systems the user plays (skipping any runtime the user explicitly uninstalled, and only
+    /// installing the ~1.3 GB Windows Runtime when Windows games are actually present).
     /// All installs are deduplicated per runtime ID so concurrent triggers never race.
     func autoInstallMissingDependenciesInBackground(
         for systems: Set<PlatformSystem>,
@@ -2405,17 +3071,26 @@ final class AppState {
         }
         await refreshRuntimes()
 
-        // 1. Ensure DepotDownloader if Steam / Windows games are used.
-        if includeWindowsSteam && !depotDownloaderStatus.isReady {
+        // 1. Ensure DepotDownloader if Steam is used, and Protium ONLY when Windows games are present!
+        if includeWindowsSteam && !depotDownloaderStatus.isReady && !userUninstalledRuntimeIDs.contains("depotdownloader-arm64") {
             await refreshSingleRuntimeUpdateInfo(id: "depotdownloader-arm64")
             if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID["depotdownloader-arm64"]?.state {
                 _ = await installOrUpdateRuntime(id: "depotdownloader-arm64")
             }
         }
+        if systems.contains(.windows) && hostCapabilities.supportsWindowsARM64Runtime && !userUninstalledRuntimeIDs.contains(RunnerID.windowsProton.rawValue) {
+            let protonReady = runtimeSummaries.first { $0.runnerID == .windowsProton }?.status.isReady ?? false
+            if !protonReady {
+                await refreshSingleRuntimeUpdateInfo(id: RunnerID.windowsProton.rawValue)
+                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.windowsProton.rawValue]?.state {
+                    _ = await installOrUpdateRuntime(id: RunnerID.windowsProton.rawValue)
+                }
+            }
+        }
 
         // 2. Ensure RetroArch + missing libretro cores for any RetroArch systems the user has.
         let retroSystems = systems.filter { RetroArchRunner.coreFilename(for: $0) != nil }
-        if !retroSystems.isEmpty {
+        if !retroSystems.isEmpty && !userUninstalledRuntimeIDs.contains(RunnerID.retroArch.rawValue) {
             let raReady = runtimeSummaries.first { $0.runnerID == .retroArch }?.status.isReady ?? false
             if !raReady {
                 await refreshSingleRuntimeUpdateInfo(id: RunnerID.retroArch.rawValue)
@@ -2429,7 +3104,7 @@ final class AppState {
         }
 
         // 3. Ensure PPSSPP if PSP is present.
-        if systems.contains(.psp) {
+        if systems.contains(.psp) && !userUninstalledRuntimeIDs.contains(RunnerID.ppsspp.rawValue) {
             let pspReady = runtimeSummaries.first { $0.runnerID == .ppsspp }?.status.isReady ?? false
             if !pspReady {
                 await refreshSingleRuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue)
@@ -2440,12 +3115,23 @@ final class AppState {
         }
 
         // 4. Ensure Dolphin if GameCube or Wii is present.
-        if systems.contains(.gameCube) || systems.contains(.wii) {
+        if (systems.contains(.gameCube) || systems.contains(.wii)) && !userUninstalledRuntimeIDs.contains(RunnerID.dolphin.rawValue) {
             let dolphinReady = runtimeSummaries.first { $0.runnerID == .dolphin }?.status.isReady ?? false
             if !dolphinReady {
                 await refreshSingleRuntimeUpdateInfo(id: RunnerID.dolphin.rawValue)
                 if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.dolphin.rawValue]?.state {
                     _ = await installOrUpdateRuntime(id: RunnerID.dolphin.rawValue)
+                }
+            }
+        }
+
+        // 5. Ensure MacGlantine if Switch is present.
+        if systems.contains(.nintendoSwitch) && !userUninstalledRuntimeIDs.contains(RunnerID.switchMetal.rawValue) {
+            let switchReady = runtimeSummaries.first { $0.runnerID == .switchMetal }?.status.isReady ?? false
+            if !switchReady {
+                await refreshSingleRuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue)
+                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.switchMetal.rawValue]?.state {
+                    _ = await installOrUpdateRuntime(id: RunnerID.switchMetal.rawValue)
                 }
             }
         }

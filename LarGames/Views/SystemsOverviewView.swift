@@ -224,8 +224,11 @@ struct SystemsOverviewView: View {
     private func systemCard(_ item: SystemMetrics) -> some View {
         let palette = CollectorPalette.swatch(for: item.system.rawValue)
         let coreKey = RetroArchRunner.coreFilename(for: item.system).map { "retroarch-core:\($0)" }
-        let isInstalling = appState.activeRuntimeInstalls[item.runnerID.rawValue] != nil
-            || (coreKey.map { appState.activeRuntimeInstalls[$0] != nil } ?? false)
+        let activeRuntimeProg = appState.activeRuntimeInstalls[item.runnerID.rawValue]
+        let activeCoreProg = coreKey.flatMap { appState.activeRuntimeInstalls[$0] }
+        let activeProg = activeRuntimeProg ?? activeCoreProg
+        let activeCancelKey = activeRuntimeProg != nil ? item.runnerID.rawValue : coreKey
+        let isInstalling = activeProg != nil
         let hasAchievements = item.totalAchievements > 0
 
         return VStack(alignment: .leading, spacing: 14) {
@@ -296,6 +299,16 @@ struct SystemsOverviewView: View {
                 .frame(height: 4)
             }
 
+            if let activeProg, let cancelKey = activeCancelKey {
+                RuntimeProgressInlineView(
+                    progress: activeProg,
+                    compact: true,
+                    onCancel: {
+                        appState.cancelRuntimeInstall(id: cancelKey)
+                    }
+                )
+            }
+
             HStack(spacing: 8) {
                 if !item.games.isEmpty {
                     Button("Open Library") {
@@ -323,22 +336,8 @@ struct SystemsOverviewView: View {
                 if !isInstalling {
                     let missingCore = isRetroArchCoreMissing(for: item)
                     if !item.runtimeStatus.isReady {
-                        if item.system == .nintendoSwitch {
-                            Button("Download MacGlantine…") {
-                                NSWorkspace.shared.open(RuntimeUpdateService.macGlantineReleasesURL)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        } else if item.runnerID == .windowsProton {
-                            if case .unsupportedHost = item.runtimeStatus {
-                                EmptyView()
-                            } else {
-                                Button("Download Protium…") {
-                                    NSWorkspace.shared.open(RuntimeUpdateService.protiumReleasesURL)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
+                        if case .unsupportedHost = item.runtimeStatus {
+                            EmptyView()
                         } else if item.runnerID != .nativeMacOS {
                             Button("Install Runtime") {
                                 Task {
@@ -415,13 +414,6 @@ struct SystemsOverviewView: View {
                 .background(Capsule().fill(warningTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
         } else if case .invalidSignature = item.runtimeStatus {
             Text("Verification Failed")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(warningTint)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(warningTint.opacity(colorScheme == .dark ? 0.18 : 0.11)))
-        } else if item.system == .nintendoSwitch {
-            Text("Install Separately")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(warningTint)
                 .padding(.horizontal, 8)

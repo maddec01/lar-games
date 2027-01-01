@@ -4,16 +4,17 @@ import SwiftUI
 
 /// Native macOS Runtimes & Updates view showing:
 /// - Lar Games app version & live update check
-/// - Apple silicon host readiness
-/// - Every runtime's installed version vs latest upstream version, one-click Install/Update,
-///   background auto-install status, and one-click rollback
-/// - MacGlantine recommendation for Switch 1 & 2 (strictly suggestion/detection-only, never auto-downloaded)
+/// - Apple silicon host readiness & runtime storage location
+/// - Every runtime's installed version vs latest upstream version, one-click in-app Install/Update,
+///   real-time download/verification/install progress with ETA & cancel support, and one-click rollback
 struct RuntimesView: View {
     @Bindable var appState: AppState
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedbackMessage: String?
     @State private var pendingUninstallTarget: (id: String, name: String)?
     @State private var pendingReinstallTarget: (id: String, name: String)?
+    @State private var isUpdatingAll = false
+    @State private var isInstallingMissing = false
 
     private var accent: Color {
         LarTheme.accent(for: colorScheme)
@@ -23,6 +24,12 @@ struct RuntimesView: View {
         appState.hostCapabilities
     }
 
+    private var hasActiveRuntimeOperations: Bool {
+        appState.isChangingRuntimeLocation
+            || !appState.activeRuntimeInstalls.isEmpty
+            || appState.activeLaunchPreparation != nil
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -30,7 +37,7 @@ struct RuntimesView: View {
                 appUpdateAndHostCard
                 runtimeStorageCard
 
-                if !appState.activeRuntimeInstalls.isEmpty {
+                if !bannerRuntimeInstalls.isEmpty {
                     activeInstallsBanner
                 }
 
@@ -61,10 +68,11 @@ struct RuntimesView: View {
                         Text("Runners & Emulators")
                             .font(.title3.weight(.semibold))
                         Spacer()
-                        Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
+                        Toggle("Automatically install missing runtimes in the background", isOn: $appState.autoInstallMissingRuntimes)
                             .toggleStyle(.switch)
                             .controlSize(.small)
                             .font(.callout)
+                            .help("When off, clicking Play still offers to install missing runtimes after asking.")
                     }
 
                     VStack(spacing: 0) {
@@ -72,7 +80,7 @@ struct RuntimesView: View {
                             runtimeRow(summary)
                             if index < appState.runtimeSummaries.count - 1 {
                                 Divider()
-                                    .padding(.leading, 56)
+                                    .padding(.leading, 66)
                             }
                         }
                     }
@@ -87,12 +95,9 @@ struct RuntimesView: View {
                     VStack(spacing: 0) {
                         depotDownloaderRow
                         Divider()
-                            .padding(.leading, 56)
+                            .padding(.leading, 66)
                         HStack(spacing: 14) {
-                            Image(systemName: "checklist.checked")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(accent)
-                                .frame(width: 28)
+                            runtimeIconBadge(systemName: "checklist.checked", active: true)
 
                             VStack(alignment: .leading, spacing: 3) {
                                 HStack(spacing: 8) {
@@ -209,7 +214,7 @@ struct RuntimesView: View {
                     .foregroundStyle(.secondary)
                 Text(activePath)
                     .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -236,6 +241,8 @@ struct RuntimesView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(hasActiveRuntimeOperations)
+                .help(hasActiveRuntimeOperations ? "Finish or cancel active runtime downloads before changing location." : "Choose where managed runtimes are stored")
 
                 if isCustomLocation {
                     Button("Use This Mac") {
@@ -249,6 +256,7 @@ struct RuntimesView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(hasActiveRuntimeOperations)
                 }
             }
         }
@@ -257,40 +265,32 @@ struct RuntimesView: View {
         .overlay(cardBorder)
     }
 
-    private func runtimeProgressInlineCard(_ progress: RuntimeInstallProgress) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                statusPill(text: progress.stage, tone: .accent)
-                Text(progress.message)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if let frac = progress.fractionCompleted {
-                    Text("\(Int((min(max(frac, 0), 1) * 100).rounded()))%")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(accent)
-                }
+    private func runtimeProgressInlineCard(_ progress: RuntimeInstallProgress, cancelID: String) -> some View {
+        RuntimeProgressInlineView(
+            progress: progress,
+            compact: false,
+            onCancel: {
+                appState.cancelRuntimeInstall(id: cancelID)
+                feedbackMessage = "Cancelled \(progress.displayName)."
             }
-            if let frac = progress.fractionCompleted {
-                ProgressView(value: min(max(frac, 0), 1))
-                    .progressViewStyle(.linear)
-                    .tint(accent)
-            } else {
-                ProgressView()
-                    .progressViewStyle(.linear)
-                    .tint(accent)
-            }
-        }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(accent.opacity(colorScheme == .dark ? 0.12 : 0.07))
         )
     }
 
+    /// Active downloads that don't have their own row in `RuntimesView` (such as RetroArch cores).
+    /// Managed runtimes and tools render their live progress card directly inside their own row.
+    private var bannerRuntimeInstalls: [(key: String, progress: RuntimeInstallProgress)] {
+        appState.activeRuntimeInstalls
+            .filter { $0.key.hasPrefix("retroarch-core:") }
+            .map { (key: $0.key, progress: $0.value) }
+            .sorted { $0.key < $1.key }
+    }
+
     private var headerRow: some View {
-        HStack(alignment: .center, spacing: 12) {
+        let updatableCount = appState.updatableRuntimeIDs.count
+        let missingCount = appState.missingInstallableRuntimeIDs.count
+        let hasPrimaryBatchAction = updatableCount >= 2 || missingCount >= 2
+
+        return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Runtimes & Updates")
                     .font(.largeTitle.weight(.bold))
@@ -305,20 +305,73 @@ struct RuntimesView: View {
                 }
             }
             Spacer()
-            Button {
-                Task {
-                    await appState.checkAllRuntimeAndAppUpdates()
-                    feedbackMessage = "Checked for updates."
+
+            if missingCount >= 2 {
+                Button {
+                    isInstallingMissing = true
+                    Task {
+                        feedbackMessage = await appState.installAllMissingRuntimes()
+                        isInstallingMissing = false
+                    }
+                } label: {
+                    Label(
+                        isInstallingMissing ? "Installing…" : "Install Missing (\(missingCount))",
+                        systemImage: "arrow.down.circle.fill"
+                    )
                 }
-            } label: {
-                Label(
-                    appState.isCheckingRuntimeUpdates ? "Checking…" : "Check for Updates",
-                    systemImage: "arrow.triangle.2.circlepath"
-                )
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .disabled(isInstallingMissing || isUpdatingAll || appState.isCheckingRuntimeUpdates)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(LarTheme.brandFill)
-            .disabled(appState.isCheckingRuntimeUpdates)
+
+            if updatableCount >= 2 {
+                Button {
+                    isUpdatingAll = true
+                    Task {
+                        feedbackMessage = await appState.updateAllAvailableRuntimes()
+                        isUpdatingAll = false
+                    }
+                } label: {
+                    Label(
+                        isUpdatingAll ? "Updating…" : "Update All (\(updatableCount))",
+                        systemImage: "arrow.down.circle.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .disabled(isUpdatingAll || isInstallingMissing || appState.isCheckingRuntimeUpdates)
+            }
+
+            if hasPrimaryBatchAction {
+                Button {
+                    Task {
+                        await appState.checkAllRuntimeAndAppUpdates()
+                        feedbackMessage = "Checked for updates."
+                    }
+                } label: {
+                    Label(
+                        appState.isCheckingRuntimeUpdates ? "Checking…" : "Check for Updates",
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
+                .buttonStyle(.bordered)
+                .disabled(appState.isCheckingRuntimeUpdates)
+            } else {
+                Button {
+                    Task {
+                        await appState.checkAllRuntimeAndAppUpdates()
+                        feedbackMessage = "Checked for updates."
+                    }
+                } label: {
+                    Label(
+                        appState.isCheckingRuntimeUpdates ? "Checking…" : "Check for Updates",
+                        systemImage: "arrow.triangle.2.circlepath"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .disabled(appState.isCheckingRuntimeUpdates)
+            }
         }
     }
 
@@ -339,9 +392,11 @@ struct RuntimesView: View {
                     HStack(spacing: 8) {
                         Text("Lar Games")
                             .font(.headline)
-                        statusPill(text: "v\(appState.appVersionString)", tone: .neutral)
+                        Text("v\(appState.appVersionString)")
+                            .font(.caption.weight(.medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
                         if let appUpdate {
-                            updateStatePill(appUpdate.state)
+                            appUpdateStatePill(appUpdate.state)
                         }
                     }
                     Text(appUpdateCaption(appUpdate))
@@ -406,31 +461,24 @@ struct RuntimesView: View {
     }
 
     private var activeInstallsBanner: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(appState.activeRuntimeInstalls.values).sorted(by: { $0.runtimeID < $1.runtimeID }), id: \.runtimeID) { prog in
-                HStack(spacing: 10) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text(prog.message)
-                        .font(.callout.weight(.medium))
-                    Spacer()
-                    if let frac = prog.fractionCompleted {
-                        Text("\(Int((frac * 100).rounded()))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            Text(bannerRuntimeInstalls.count == 1 ? "Active Core Download" : "Active Core Downloads (\(bannerRuntimeInstalls.count))")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(bannerRuntimeInstalls, id: \.key) { item in
+                RuntimeProgressInlineView(
+                    progress: item.progress,
+                    compact: true,
+                    onCancel: {
+                        appState.cancelRuntimeInstall(id: item.key)
+                        feedbackMessage = "Cancelled \(item.progress.displayName)."
                     }
-                }
+                )
             }
         }
         .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(accent.opacity(colorScheme == .dark ? 0.16 : 0.09))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(accent.opacity(0.32), lineWidth: 1)
-        )
+        .background(cardBackground)
+        .overlay(cardBorder)
     }
 
     private func appUpdateCaption(_ info: RuntimeUpdateInfo?) -> String {
@@ -449,45 +497,65 @@ struct RuntimesView: View {
         }
     }
 
+    private func runtimeIconBadge(systemName: String, active: Bool) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(active ? accent.opacity(colorScheme == .dark ? 0.20 : 0.11) : Color.primary.opacity(0.06))
+                .frame(width: 36, height: 36)
+            Image(systemName: systemName)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(active ? accent : .secondary)
+        }
+    }
+
     private func runtimeRow(_ summary: DetectedRuntimeSummary) -> some View {
-        let updateInfo = appState.runtimeUpdatesByID[summary.runnerID.rawValue]
-        let activeProgress = appState.activeRuntimeInstalls[summary.runnerID.rawValue]
+        let id = summary.runnerID.rawValue
+        let updateInfo = appState.runtimeUpdatesByID[id]
+        let activeProgress = appState.activeRuntimeInstalls[id]
+        let isManagedInstalled: Bool = {
+            if case let .ready(_, _, source, _) = summary.status {
+                return source == .managed
+            }
+            return false
+        }()
+        let isUnsupportedHost: Bool = {
+            if case .unsupportedHost = summary.status { return true }
+            return false
+        }()
+        let resolvedPath = summary.runnerID == .nativeMacOS ? nil : summary.status.resolvedPath
+        let canManage = activeProgress == nil && isManagedInstalled && managedReinstallableRuntimeID(for: summary.runnerID) != nil
+        let canRollbackNow = activeProgress == nil && summary.canRollback && managedRuntimeID(for: summary.runnerID) != nil
+        let hasOverflowActions = canManage || canRollbackNow || resolvedPath != nil
 
         return HStack(alignment: .center, spacing: 14) {
-            Image(systemName: iconName(for: summary.runnerID))
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(summary.status.isReady ? accent : .secondary)
-                .frame(width: 28)
+            runtimeIconBadge(systemName: iconName(for: summary.runnerID), active: summary.status.isReady)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text(summary.displayName)
                         .font(.subheadline.weight(.semibold))
 
-                    statusBadge(for: summary.status)
-
-                    if case let .ready(version, _, source, _) = summary.status {
-                        statusPill(text: sourceLabel(source, version: version), tone: .neutral)
-                    }
-
-                    if let updateInfo, summary.runnerID != .nativeMacOS {
-                        updateStatePill(updateInfo.state, installedVersion: updateInfo.installedVersion)
-                    }
+                    primaryRowStatusPill(
+                        status: summary.status,
+                        updateState: summary.runnerID == .nativeMacOS ? nil : updateInfo?.state,
+                        activeProgress: activeProgress
+                    )
                 }
 
                 if let activeProgress {
-                    runtimeProgressInlineCard(activeProgress)
+                    runtimeProgressInlineCard(activeProgress, cancelID: id)
+                        .padding(.top, 2)
                 } else {
-                    Text(summary.detail)
+                    Text(runtimeMetadataLine(summary: summary, updateInfo: updateInfo))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let path = summary.status.resolvedPath, summary.runnerID != .nativeMacOS {
-                    Text(path)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                if activeProgress == nil, let resolvedPath {
+                    Text(resolvedPath)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
@@ -496,89 +564,89 @@ struct RuntimesView: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 8) {
-                let isManagedInstalled: Bool = {
-                    if case let .ready(_, _, source, _) = summary.status {
-                        return source == .managed
-                    }
-                    return false
-                }()
-
-                if activeProgress == nil, let updateInfo {
+                if activeProgress == nil, !isUnsupportedHost, let updateInfo {
                     switch updateInfo.state {
                     case .installAvailable(_, .some, _, _):
                         Button("Install") {
-                            Task { feedbackMessage = await appState.installOrUpdateRuntime(id: summary.runnerID.rawValue) }
+                            feedbackMessage = nil
+                            Task { feedbackMessage = await appState.installOrUpdateRuntime(id: id) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LarTheme.brandFill)
                         .controlSize(.small)
+                        .disabled(appState.isChangingRuntimeLocation)
 
                     case let .updateAvailable(ver, .some, _, _):
                         Button("Update to \(ver)") {
-                            Task { feedbackMessage = await appState.installOrUpdateRuntime(id: summary.runnerID.rawValue) }
+                            feedbackMessage = nil
+                            Task { feedbackMessage = await appState.installOrUpdateRuntime(id: id) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LarTheme.brandFill)
                         .controlSize(.small)
+                        .disabled(appState.isChangingRuntimeLocation)
 
-                    case let .manualRecommendation(latestVer, pageURL, _):
-                        let isUnsupportedHost: Bool = {
-                            if case .unsupportedHost = summary.status { return true }
-                            return false
-                        }()
-                        if !isUnsupportedHost {
-                            let isOutdatedInstalled: Bool = {
-                                guard let inst = updateInfo.installedVersion, let latestVer else { return false }
-                                return RuntimeUpdateService.isNewerVersion(latestVer, than: inst)
-                            }()
-                            let label: String = {
-                                if summary.runnerID == .switchMetal {
-                                    return isOutdatedInstalled ? "Update MacGlantine…" : "Download MacGlantine…"
-                                }
-                                return isOutdatedInstalled ? "Update…" : "Download…"
-                            }()
-                            Button(label) {
-                                NSWorkspace.shared.open(pageURL)
+                    case .checkFailed, .manualRecommendation:
+                        Button("Retry Check") {
+                            Task {
+                                await appState.refreshSingleRuntimeUpdateInfo(id: id)
+                                feedbackMessage = "Rechecked \(summary.displayName)."
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
                     default:
                         EmptyView()
                     }
                 }
 
-                if activeProgress == nil && isManagedInstalled && managedReinstallableRuntimeID(for: summary.runnerID) != nil {
-                    Button("Reinstall") {
-                        pendingReinstallTarget = (id: summary.runnerID.rawValue, name: summary.displayName)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Uninstall", role: .destructive) {
-                        pendingUninstallTarget = (id: summary.runnerID.rawValue, name: summary.displayName)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if summary.canRollback, let rtID = managedRuntimeID(for: summary.runnerID) {
-                    Button("Roll Back") {
-                        Task {
-                            feedbackMessage = await appState.rollbackRuntime(runtimeID: rtID)
+                if hasOverflowActions {
+                    Menu {
+                        if canRollbackNow, let rtID = managedRuntimeID(for: summary.runnerID) {
+                            Button {
+                                Task {
+                                    feedbackMessage = await appState.rollbackRuntime(runtimeID: rtID)
+                                }
+                            } label: {
+                                Label("Roll Back to Previous", systemImage: "arrow.uturn.backward")
+                            }
                         }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
 
-                if let path = summary.status.resolvedPath, summary.runnerID != .nativeMacOS {
-                    Button("Reveal") {
-                        NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
+                        if canManage {
+                            Button {
+                                pendingReinstallTarget = (id: id, name: summary.displayName)
+                            } label: {
+                                Label("Reinstall…", systemImage: "arrow.clockwise")
+                            }
+                        }
+
+                        if let resolvedPath {
+                            Button {
+                                NSWorkspace.shared.selectFile(resolvedPath, inFileViewerRootedAtPath: "")
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder")
+                            }
+                        }
+
+                        if canManage {
+                            Divider()
+                            Button(role: .destructive) {
+                                pendingUninstallTarget = (id: id, name: summary.displayName)
+                            } label: {
+                                Label("Uninstall…", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Manage \(summary.displayName)")
+                    .accessibilityLabel("Manage \(summary.displayName)")
                 }
             }
         }
@@ -590,100 +658,123 @@ struct RuntimesView: View {
         let id = "depotdownloader-arm64"
         let updateInfo = appState.runtimeUpdatesByID[id]
         let activeProgress = appState.activeRuntimeInstalls[id]
+        let isManagedDepot: Bool = {
+            if case let .ready(_, _, source, _) = appState.depotDownloaderStatus {
+                return source == .managed
+            }
+            return false
+        }()
+        let resolvedPath = appState.depotDownloaderStatus.resolvedPath
+        let canManage = activeProgress == nil && isManagedDepot
+        let hasOverflowActions = canManage || resolvedPath != nil
 
         return HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "arrow.down.circle")
-                .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(appState.depotDownloaderStatus.isReady ? accent : .secondary)
-                .frame(width: 28)
+            runtimeIconBadge(systemName: "arrow.down.circle", active: appState.depotDownloaderStatus.isReady)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Text("Windows Steam Downloader")
                         .font(.subheadline.weight(.semibold))
-                    statusBadge(for: appState.depotDownloaderStatus)
-                    if case let .ready(ver, _, _, _) = appState.depotDownloaderStatus {
-                        statusPill(text: ver, tone: .neutral)
-                    }
-                    if let updateInfo {
-                        updateStatePill(updateInfo.state)
-                    }
+                    primaryRowStatusPill(
+                        status: appState.depotDownloaderStatus,
+                        updateState: updateInfo?.state,
+                        activeProgress: activeProgress
+                    )
                 }
 
                 if let activeProgress {
-                    runtimeProgressInlineCard(activeProgress)
+                    runtimeProgressInlineCard(activeProgress, cancelID: id)
+                        .padding(.top, 2)
                 } else {
-                    Text(depotDetailText)
+                    Text(depotMetadataLine(updateInfo: updateInfo))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if let path = appState.depotDownloaderStatus.resolvedPath {
-                    Text(path)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
+                if activeProgress == nil, let resolvedPath {
+                    Text(resolvedPath)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 12)
 
             HStack(spacing: 8) {
-                let isManagedDepot: Bool = {
-                    if case let .ready(_, _, source, _) = appState.depotDownloaderStatus {
-                        return source == .managed
-                    }
-                    return false
-                }()
-
                 if activeProgress == nil, let updateInfo {
                     switch updateInfo.state {
                     case .installAvailable(_, .some, _, _):
                         Button("Install") {
+                            feedbackMessage = nil
                             Task { feedbackMessage = await appState.installOrUpdateRuntime(id: id) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LarTheme.brandFill)
                         .controlSize(.small)
+                        .disabled(appState.isChangingRuntimeLocation)
+
                     case let .updateAvailable(ver, .some, _, _):
                         Button("Update to \(ver)") {
+                            feedbackMessage = nil
                             Task { feedbackMessage = await appState.installOrUpdateRuntime(id: id) }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LarTheme.brandFill)
                         .controlSize(.small)
-                    case let .manualRecommendation(_, pageURL, _):
-                        Button("Download…") {
-                            NSWorkspace.shared.open(pageURL)
+                        .disabled(appState.isChangingRuntimeLocation)
+
+                    case .checkFailed, .manualRecommendation:
+                        Button("Retry Check") {
+                            Task {
+                                await appState.refreshSingleRuntimeUpdateInfo(id: id)
+                                feedbackMessage = "Rechecked Windows Steam Downloader."
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+
                     default:
                         EmptyView()
                     }
                 }
 
-                if activeProgress == nil && isManagedDepot {
-                    Button("Reinstall") {
-                        pendingReinstallTarget = (id: id, name: "Windows Steam Downloader")
+                if hasOverflowActions {
+                    Menu {
+                        if canManage {
+                            Button {
+                                pendingReinstallTarget = (id: id, name: "Windows Steam Downloader")
+                            } label: {
+                                Label("Reinstall…", systemImage: "arrow.clockwise")
+                            }
+                        }
+                        if let resolvedPath {
+                            Button {
+                                NSWorkspace.shared.selectFile(resolvedPath, inFileViewerRootedAtPath: "")
+                            } label: {
+                                Label("Reveal in Finder", systemImage: "folder")
+                            }
+                        }
+                        if canManage {
+                            Divider()
+                            Button(role: .destructive) {
+                                pendingUninstallTarget = (id: id, name: "Windows Steam Downloader")
+                            } label: {
+                                Label("Uninstall…", systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16))
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button("Uninstall", role: .destructive) {
-                        pendingUninstallTarget = (id: id, name: "Windows Steam Downloader")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if let path = appState.depotDownloaderStatus.resolvedPath {
-                    Button("Reveal") {
-                        NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Manage Windows Steam Downloader")
+                    .accessibilityLabel("Manage Windows Steam Downloader")
                 }
             }
         }
@@ -691,45 +782,156 @@ struct RuntimesView: View {
         .padding(.vertical, 14)
     }
 
+    /// Single crisp status badge per runtime row (eliminates competing multi-pill clutter).
     @ViewBuilder
-    private func updateStatePill(_ state: RuntimeUpdateState, installedVersion: String? = nil) -> some View {
-        switch state {
-        case let .upToDate(ver):
-            statusPill(text: "Latest (\(ver))", tone: .ready)
-        case let .installedUnknownVersion(ver, _):
-            statusPill(text: "Latest \(ver)", tone: .neutral)
-        case let .updateAvailable(ver, _, _, _):
+    private func primaryRowStatusPill(
+        status: RuntimeStatus,
+        updateState: RuntimeUpdateState?,
+        activeProgress: RuntimeInstallProgress?
+    ) -> some View {
+        if let activeProgress {
+            statusPill(text: "\(activeProgress.operation.activeVerb)…", tone: .accent)
+        } else if case let .updateAvailable(ver, .some, _, _) = updateState {
             statusPill(text: "Update \(ver)", tone: .accent)
-        case let .installAvailable(ver, _, _, _):
-            statusPill(text: "Latest \(ver)", tone: .neutral)
-        case let .manualRecommendation(ver, _, _):
-            if let ver {
-                let isOutdated = installedVersion.map { RuntimeUpdateService.isNewerVersion(ver, than: $0) } ?? false
-                statusPill(text: isOutdated ? "Update \(ver)" : "Latest \(ver)", tone: .accent)
-            }
-        case .checking:
+        } else if case .checking = updateState, !status.isReady {
             statusPill(text: "Checking…", tone: .neutral)
-        case let .checkFailed(msg):
-            if msg.lowercased().contains("no published") {
-                statusPill(text: "No Releases Yet", tone: .neutral)
-            } else {
-                statusPill(text: "Check Failed", tone: .warning)
-            }
-        case .unchecked:
-            EmptyView()
+        } else {
+            statusBadge(for: status)
         }
     }
 
-    private var depotDetailText: String {
-        switch appState.depotDownloaderStatus {
-        case .ready:
-            return "Ready to download Windows Steam games directly inside Lar Games."
+    private func runtimeMetadataLine(summary: DetectedRuntimeSummary, updateInfo: RuntimeUpdateInfo?) -> String {
+        if summary.runnerID == .nativeMacOS {
+            return summary.detail
+        }
+
+        switch summary.status {
+        case let .ready(version, _, source, _):
+            var parts: [String] = []
+            let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(trimmed.hasPrefix("v") || trimmed.hasPrefix("macOS") ? trimmed : "v\(trimmed)")
+            }
+            parts.append(sourceShortLabel(source))
+            if let updateState = updateInfo?.state {
+                switch updateState {
+                case .upToDate:
+                    parts.append("Up to date")
+                case let .updateAvailable(ver, _, _, _):
+                    parts.append("v\(ver) available")
+                case .checking:
+                    parts.append("Checking for updates…")
+                case let .checkFailed(reason):
+                    parts.append(reason)
+                case let .manualRecommendation(_, _, note):
+                    parts.append(note)
+                default:
+                    break
+                }
+            }
+            return parts.joined(separator: " · ")
+
         case .missing:
+            if let updateState = updateInfo?.state {
+                switch updateState {
+                case let .installAvailable(ver, _, _, _):
+                    return "Latest v\(ver) ready to install directly inside Lar Games."
+                case .checking:
+                    return "Checking latest release…"
+                case let .checkFailed(reason):
+                    return reason
+                case let .manualRecommendation(_, _, note):
+                    return note
+                default:
+                    break
+                }
+            }
+            return summary.detail
+
+        case .invalidSignature, .unsupportedHost:
+            return summary.detail
+        }
+    }
+
+    private func depotMetadataLine(updateInfo: RuntimeUpdateInfo?) -> String {
+        switch appState.depotDownloaderStatus {
+        case let .ready(ver, _, source, _):
+            var parts: [String] = []
+            let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                parts.append(trimmed.hasPrefix("v") ? trimmed : "v\(trimmed)")
+            }
+            parts.append(sourceShortLabel(source))
+            if let updateState = updateInfo?.state {
+                switch updateState {
+                case .upToDate:
+                    parts.append("Up to date")
+                case let .updateAvailable(latest, _, _, _):
+                    parts.append("v\(latest) available")
+                case .checking:
+                    parts.append("Checking for updates…")
+                case let .checkFailed(reason):
+                    parts.append(reason)
+                case let .manualRecommendation(_, _, note):
+                    parts.append(note)
+                default:
+                    break
+                }
+            } else {
+                parts.append("Downloads Windows Steam games inside Lar Games")
+            }
+            return parts.joined(separator: " · ")
+
+        case .missing:
+            if let updateState = updateInfo?.state {
+                switch updateState {
+                case let .installAvailable(ver, _, _, _):
+                    return "Latest v\(ver) ready to install · Required for downloading Windows Steam games."
+                case .checking:
+                    return "Checking latest release…"
+                case let .checkFailed(reason):
+                    return reason
+                case let .manualRecommendation(_, _, note):
+                    return note
+                default:
+                    break
+                }
+            }
             return "Installs automatically when you download a Windows Steam game."
+
         case let .invalidSignature(detail):
             return detail
         case let .unsupportedHost(reason):
             return reason
+        }
+    }
+
+    private func sourceShortLabel(_ source: RuntimeSource) -> String {
+        switch source {
+        case .managed: return appState.paths.isUsingCustomRuntimesRoot ? "Custom Location" : "Managed by Lar Games"
+        case .systemApplication: return "/Applications"
+        case .externalProtium: return "Protium"
+        case .builtin: return "Built-in"
+        }
+    }
+
+    @ViewBuilder
+    private func appUpdateStatePill(_ state: RuntimeUpdateState) -> some View {
+        switch state {
+        case .upToDate:
+            statusPill(text: "Up to Date", tone: .ready)
+        case let .updateAvailable(ver, _, _, _):
+            statusPill(text: "Update \(ver)", tone: .accent)
+        case .checking:
+            statusPill(text: "Checking…", tone: .neutral)
+        case let .checkFailed(msg):
+            if msg.lowercased().contains("no published") {
+                statusPill(text: "Development Build", tone: .neutral)
+            } else {
+                statusPill(text: "Check Failed", tone: .warning)
+            }
+        default:
+            EmptyView()
         }
     }
 
@@ -791,17 +993,6 @@ struct RuntimesView: View {
             .background(Capsule().fill(bg))
     }
 
-    private func sourceLabel(_ source: RuntimeSource, version: String) -> String {
-        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
-        let suffix = trimmed.isEmpty ? "" : " · \(trimmed)"
-        switch source {
-        case .externalProtium: return trimmed.isEmpty ? "Protium" : "Protium · \(trimmed)"
-        case .managed: return (appState.paths.isUsingCustomRuntimesRoot ? "Custom Location" : "Managed") + suffix
-        case .systemApplication: return "/Applications" + suffix
-        case .builtin: return trimmed.isEmpty ? "Built-in" : trimmed
-        }
-    }
-
     private func iconName(for runner: RunnerID) -> String {
         switch runner {
         case .nativeMacOS: return "desktopcomputer"
@@ -815,10 +1006,12 @@ struct RuntimesView: View {
 
     private func managedReinstallableRuntimeID(for runner: RunnerID) -> String? {
         switch runner {
+        case .windowsProton: return "proton-arm64"
         case .retroArch: return "retroarch"
         case .ppsspp: return "ppsspp"
         case .dolphin: return "dolphin"
-        default: return nil
+        case .switchMetal: return "switch-metal"
+        case .nativeMacOS: return nil
         }
     }
 
@@ -828,7 +1021,8 @@ struct RuntimesView: View {
         case .retroArch: return "retroarch"
         case .ppsspp: return "ppsspp"
         case .dolphin: return "dolphin"
-        default: return nil
+        case .switchMetal: return "switch-metal"
+        case .nativeMacOS: return nil
         }
     }
 

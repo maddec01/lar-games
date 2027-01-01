@@ -370,20 +370,26 @@ struct SetupAssistantSheet: View {
                 let detectedName: String? = switchSummary?.status.resolvedPath.map {
                     URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
                 }
-                setupCard(
-                    icon: "rectangle.on.rectangle.angled",
-                    title: "Nintendo Switch (1 & 2)",
-                    badge: switchReady ? "Detected in /Applications" : "Install Separately",
-                    description: switchReady
-                        ? "\(detectedName ?? "A Switch emulator") is installed in /Applications and ready to use."
-                        : "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Download and place it in /Applications to launch Switch games."
-                ) {
-                    if !switchReady {
-                        Button("Download MacGlantine…") {
-                            NSWorkspace.shared.open(RuntimeUpdateService.macGlantineReleasesURL)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                let activeSwitchProg = appState.activeRuntimeInstalls[RunnerID.switchMetal.rawValue]
+                VStack(alignment: .leading, spacing: 10) {
+                    setupCard(
+                        icon: "rectangle.on.rectangle.angled",
+                        title: "Nintendo Switch (1 & 2)",
+                        badge: switchReady ? "Ready" : "Installs Automatically",
+                        description: switchReady
+                            ? "\(detectedName ?? "MacGlantine") is ready to launch Switch games."
+                            : "Lar Games will install MacGlantine automatically into your chosen runtime location when you finish setup, or use Ryujinx, Eden, or Sudachi if installed."
+                    ) {
+                        EmptyView()
+                    }
+                    if let activeSwitchProg {
+                        RuntimeProgressInlineView(
+                            progress: activeSwitchProg,
+                            compact: true,
+                            onCancel: {
+                                appState.cancelRuntimeInstall(id: RunnerID.switchMetal.rawValue)
+                            }
+                        )
                     }
                 }
             }

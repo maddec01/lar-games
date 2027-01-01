@@ -34,6 +34,7 @@
 		B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001C0000000000000001 /* SystemsOverviewView.swift */; };
 		B100001D0000000000000001 /* HomeOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001D0000000000000001 /* HomeOverviewView.swift */; };
 		B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001E0000000000000001 /* SetupAssistantSheet.swift */; };
+		B100001F0000000000000001 /* GameLaunchPreparationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001F0000000000000001 /* GameLaunchPreparationSheet.swift */; };
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
@@ -67,6 +68,7 @@
 		B200001C0000000000000001 /* SystemsOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemsOverviewView.swift; sourceTree = "<group>"; };
 		B200001D0000000000000001 /* HomeOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewView.swift; sourceTree = "<group>"; };
 		B200001E0000000000000001 /* SetupAssistantSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupAssistantSheet.swift; sourceTree = "<group>"; };
+		B200001F0000000000000001 /* GameLaunchPreparationSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameLaunchPreparationSheet.swift; sourceTree = "<group>"; };
 		B20000100000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
@@ -167,6 +169,7 @@
 				B200001C0000000000000001 /* SystemsOverviewView.swift */,
 				B200001D0000000000000001 /* HomeOverviewView.swift */,
 				B200001E0000000000000001 /* SetupAssistantSheet.swift */,
+				B200001F0000000000000001 /* GameLaunchPreparationSheet.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -278,6 +281,7 @@
 				B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */,
 				B100001D0000000000000001 /* HomeOverviewView.swift in Sources */,
 				B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */,
+				B100001F0000000000000001 /* GameLaunchPreparationSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

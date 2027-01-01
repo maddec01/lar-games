@@ -405,12 +405,12 @@ public actor RuntimeManager {
             version: "protium-signed",
             displayName: "Windows Runtime",
             requiredCodeSignBinaries: [
-                RequiredCodeSignBinary(path: "bin/wine", requiredEntitlements: protiumRequiredEntitlements),
-                RequiredCodeSignBinary(path: "bin/wineserver", requiredEntitlements: []),
-                RequiredCodeSignBinary(path: "lib/wine/aarch64-unix/lsteamclient.so", requiredEntitlements: []),
+                RequiredCodeSignBinary(path: "Protium.app/Contents/SharedSupport/runtime/bin/wine", requiredEntitlements: protiumRequiredEntitlements),
+                RequiredCodeSignBinary(path: "Protium.app/Contents/SharedSupport/runtime/bin/wineserver", requiredEntitlements: []),
+                RequiredCodeSignBinary(path: "Protium.app/Contents/SharedSupport/runtime/lib/wine/aarch64-unix/lsteamclient.so", requiredEntitlements: []),
             ],
             expectedTeamID: protiumExpectedTeamID,
-            notes: "Signed Windows compatibility runtime for Apple silicon (requires macOS 27+)."
+            notes: "Signed Windows compatibility runtime (Protium) for Apple silicon (requires macOS 27+)."
         ),
         RuntimeCatalogEntry(
             id: "depotdownloader-arm64",
@@ -436,6 +436,12 @@ public actor RuntimeManager {
             displayName: "Dolphin",
             notes: "GameCube and Wii emulator."
         ),
+        RuntimeCatalogEntry(
+            id: "switch-metal",
+            version: "local",
+            displayName: "Switch Emulator",
+            notes: "Nintendo Switch 1 & 2 emulator (MacGlantine) for Apple silicon."
+        ),
     ]
 
     public init(
@@ -458,6 +464,65 @@ public actor RuntimeManager {
         self.paths = newPaths
     }
 
+    /// Returns the anchored RetroArch cores directory, rejecting symlinked `Cores/` parent directories
+    /// or roots escaping `storageAnchorRoot` when a custom/portable runtime location is configured.
+    public func anchoredRetroArchCoresDirectory() throws -> URL {
+        let fm = FileManager.default
+        let dir = effectiveRetroArchCoresDirectory()
+        if paths.isUsingCustomRuntimesRoot {
+            guard paths.isCustomRuntimesRootAvailable else {
+                throw RuntimeManagerError.downloadFailed("Your runtime location isn't available. Reconnect the drive or choose another location before installing emulator cores.")
+            }
+            if fm.fileExists(atPath: dir.path) || !Self.isRealNonSymlinkEntry(at: dir, fileManager: fm) {
+                guard isDirectoryAnchored(dir, fileManager: fm) else {
+                    throw RuntimeManagerError.unsafeArchiveEntry("Emulator cores directory escapes the configured storage root.")
+                }
+            } else {
+                let parent = dir.deletingLastPathComponent()
+                guard isDirectoryAnchored(parent, fileManager: fm) else {
+                    throw RuntimeManagerError.unsafeArchiveEntry("Emulator cores parent directory escapes the configured storage root.")
+                }
+            }
+        }
+        return dir
+    }
+
+    /// Removes orphaned `.staging/<uuid>` directories left behind if the app quit mid-install.
+    public func sweepStaleStagingDirectories() {
+        let fm = FileManager.default
+        guard paths.isCustomRuntimesRootAvailable,
+              isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else { return }
+        let stagingParent = paths.runtimesDirectory.appendingPathComponent(".staging", isDirectory: true)
+        guard isDirectoryAnchored(stagingParent, fileManager: fm),
+              let entries = try? fm.contentsOfDirectory(at: stagingParent, includingPropertiesForKeys: nil) else { return }
+        for entry in entries {
+            if !isRuntimePathPinned(entry.path) {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    /// Prunes old managed runtime versions for `runtimeID` while keeping both `current` and `previous`
+    /// (plus any version pinned by an active game session) so rollback stays available without stranding disk space.
+    public func pruneVersionsOlderThanPrevious(runtimeID: String) throws {
+        try Self.validateSafePathSegment(runtimeID)
+        let fm = FileManager.default
+        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else { return }
+        let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else { return }
+        let currentTarget = try? fm.destinationOfSymbolicLink(atPath: runtimeRoot.appendingPathComponent("current").path)
+        let previousTarget = try? fm.destinationOfSymbolicLink(atPath: runtimeRoot.appendingPathComponent("previous").path)
+        let keepNames: Set<String> = Set(["current", "previous", currentTarget, previousTarget].compactMap { $0 })
+        guard let entries = try? fm.contentsOfDirectory(at: runtimeRoot, includingPropertiesForKeys: nil) else { return }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if keepNames.contains(name) || name.hasPrefix(".") { continue }
+            if !isRuntimePathPinned(entry.path) {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
     /// Primary destination directory where Lar Games installs RetroArch cores (`<portableRoot>/Cores`
     /// when a portable drive is configured, or standard `~/Library/Application Support/RetroArch/cores`).
     public func effectiveRetroArchCoresDirectory() -> URL {
@@ -477,9 +542,17 @@ public actor RuntimeManager {
         return (attrs[.type] as? FileAttributeType) != .typeSymbolicLink
     }
 
+    private nonisolated static func isDirectoryAnchored(
+        _ dir: URL,
+        inside anchorRoot: URL,
+        fileManager fm: FileManager = .default
+    ) -> Bool {
+        guard isRealNonSymlinkEntry(at: dir, fileManager: fm) else { return false }
+        return PathConfinement.isContained(dir, inside: anchorRoot)
+    }
+
     private func isDirectoryAnchored(_ dir: URL, fileManager fm: FileManager = .default) -> Bool {
-        guard Self.isRealNonSymlinkEntry(at: dir, fileManager: fm) else { return false }
-        return PathConfinement.isContained(dir, inside: storageAnchorRoot)
+        Self.isDirectoryAnchored(dir, inside: storageAnchorRoot, fileManager: fm)
     }
 
     /// Resolves a libretro core by checking the active portable/configured cores folder first,
@@ -569,9 +642,11 @@ public actor RuntimeManager {
 
         var foundRuntimes: [String] = []
         for (id, label) in [
+            ("proton-arm64", "Windows Runtime (Protium)"),
             ("retroarch", "RetroArch"),
             ("ppsspp", "PPSSPP"),
             ("dolphin", "Dolphin"),
+            ("switch-metal", "MacGlantine (Switch)"),
             ("depotdownloader-arm64", "Windows Steam Downloader"),
         ] {
             let current = runtimesDir.appendingPathComponent("\(id)/current", isDirectory: true)
@@ -622,7 +697,8 @@ public actor RuntimeManager {
     }
 
     /// Resolves and verifies the intact signed ARM64 Proton/FEX + Metal runtime.
-    /// Order: (1) managed `Runtimes/proton-arm64/current`, (2) auto-detected signed Protium runtime.
+    /// Order: (1) managed `Runtimes/proton-arm64/current` (either intact `Protium.app/Contents/SharedSupport/runtime`
+    /// or direct runtime root), (2) auto-detected signed Protium runtime in `/Applications`.
     /// Requires and individually verifies `bin/wine` (Developer ID Team + Apple FEX entitlements),
     /// `bin/wineserver` (Developer ID Team), AND `lib/wine/aarch64-unix/lsteamclient.so` (Developer ID Team).
     public func resolveWindowsProtonRuntime() async -> RuntimeStatus {
@@ -632,8 +708,7 @@ public actor RuntimeManager {
             )
         }
 
-        let managedCurrent = paths.runtimesDirectory
-            .appendingPathComponent("proton-arm64/current", isDirectory: true)
+        let fm = FileManager.default
         let protiumPath = protiumRuntimeOverridePath ?? Self.protiumRuntimeDefaultPath
 
         let protiumVersion: String = {
@@ -641,13 +716,37 @@ public actor RuntimeManager {
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
-            return Self.bundleShortVersion(at: appURL) ?? ""
+            return Self.bundleVersionString(at: appURL) ?? ""
         }()
 
-        let candidates: [(path: String, source: RuntimeSource, version: String)] = [
-            (managedCurrent.path, .managed, ""),
-            (protiumPath, .externalProtium, protiumVersion),
-        ]
+        var candidates: [(path: String, source: RuntimeSource, version: String)] = []
+        if paths.isCustomRuntimesRootAvailable {
+            let runtimesDir = paths.runtimesDirectory
+            let managedRuntimeRoot = runtimesDir.appendingPathComponent("proton-arm64", isDirectory: true)
+            let managedCurrent = managedRuntimeRoot.appendingPathComponent("current", isDirectory: true)
+            if isDirectoryAnchored(runtimesDir, fileManager: fm),
+               isDirectoryAnchored(managedRuntimeRoot, fileManager: fm),
+               fm.fileExists(atPath: managedCurrent.path) {
+                let resolvedCurrent = managedCurrent.resolvingSymlinksInPath()
+                if Self.isManagedPathContained(resolvedCurrent, inside: managedRuntimeRoot),
+                   PathConfinement.isContained(resolvedCurrent, inside: storageAnchorRoot) {
+                    let managedApp = resolvedCurrent.appendingPathComponent("Protium.app", isDirectory: true)
+                    let managedAppRuntime = managedApp.appendingPathComponent("Contents/SharedSupport/runtime", isDirectory: true)
+                    if fm.fileExists(atPath: managedAppRuntime.path),
+                       Self.isManagedPathContained(managedAppRuntime, inside: resolvedCurrent),
+                       PathConfinement.isContained(managedAppRuntime, inside: storageAnchorRoot) {
+                        let ver = resolvedCurrent.lastPathComponent.isEmpty
+                            ? (Self.bundleVersionString(at: managedApp) ?? "")
+                            : resolvedCurrent.lastPathComponent
+                        candidates.append((managedAppRuntime.path, .managed, ver))
+                    } else {
+                        let ver = resolvedCurrent.lastPathComponent
+                        candidates.append((resolvedCurrent.path, .managed, ver))
+                    }
+                }
+            }
+        }
+        candidates.append((protiumPath, .externalProtium, protiumVersion))
 
         var lastSignatureFailure: String?
         for cand in candidates {
@@ -655,7 +754,6 @@ public actor RuntimeManager {
             let winePath = rootURL.appendingPathComponent("bin/wine").path
             let wineserverPath = rootURL.appendingPathComponent("bin/wineserver").path
             let lsteamclientPath = rootURL.appendingPathComponent("lib/wine/aarch64-unix/lsteamclient.so").path
-            let fm = FileManager.default
             guard fm.fileExists(atPath: winePath), fm.fileExists(atPath: wineserverPath) else {
                 continue
             }
@@ -700,8 +798,11 @@ public actor RuntimeManager {
         if let failure = lastSignatureFailure {
             return .invalidSignature(detail: failure)
         }
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
+        }
         return .missing(
-            guidance: "Install Protium to play Windows Steam games on Apple silicon."
+            guidance: "Install Protium from Runtimes & Updates, or let Lar Games install it when you launch a Windows game."
         )
     }
 
@@ -726,7 +827,7 @@ public actor RuntimeManager {
                            && PathConfinement.isContained($0, inside: storageAnchorRoot)
                            && Self.hasBundleExecutable(at: $0)
                    }) {
-                    let ver = Self.bundleShortVersion(at: app) ?? resolvedCurrent.lastPathComponent
+                    let ver = Self.bundleVersionString(at: app) ?? resolvedCurrent.lastPathComponent
                     return .ready(version: ver, path: app.path, source: .managed, isCodeSignVerified: false)
                 }
             }
@@ -735,7 +836,7 @@ public actor RuntimeManager {
         for name in names {
             let appURL = applicationsDirectory.appendingPathComponent("\(name).app", isDirectory: true)
             if fm.fileExists(atPath: appURL.path), Self.hasBundleExecutable(at: appURL) {
-                let ver = Self.bundleShortVersion(at: appURL) ?? "Installed"
+                let ver = Self.bundleVersionString(at: appURL) ?? "Installed"
                 return .ready(version: ver, path: appURL.path, source: .systemApplication, isCodeSignVerified: false)
             }
         }
@@ -859,7 +960,8 @@ public actor RuntimeManager {
                 runnerID: .switchMetal,
                 displayName: switchDisplayName(for: switchStatus),
                 status: switchStatus,
-                detail: switchDetail(for: switchStatus)
+                detail: switchDetail(for: switchStatus),
+                canRollback: canRollbackManaged(switchStatus, runtimeID: "switch-metal")
             ),
         ]
     }
@@ -871,27 +973,29 @@ public actor RuntimeManager {
                 return "\(name) (Switch)"
             }
         }
-        return "Switch Emulator"
+        return "Switch Emulator (MacGlantine)"
     }
 
     private func switchDetail(for status: RuntimeStatus) -> String {
-        if let path = status.resolvedPath {
+        if case let .ready(_, path, source, _) = status {
             let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             if name.lowercased().contains("glantine") {
-                return "MacGlantine detected in /Applications (Switch 1 & 2)."
+                return source == .managed
+                    ? "MacGlantine managed by Lar Games (Switch 1 & 2)."
+                    : "MacGlantine detected in /Applications (Switch 1 & 2)."
             }
             return "\(name) detected in /Applications."
         }
-        return "Install separately — we recommend MacGlantine for Switch 1 & 2, or use Ryujinx, Eden, or Sudachi."
+        return "Installs MacGlantine directly inside Lar Games for Switch 1 & 2, or detects Ryujinx, Eden, or Sudachi in /Applications."
     }
 
     private func protonDetail(for status: RuntimeStatus) -> String {
         switch status {
         case let .ready(_, _, source, _):
             if source == .externalProtium {
-                return "Verified Windows compatibility runtime (Protium)."
+                return "Verified Windows compatibility runtime (Protium in /Applications)."
             }
-            return "Verified Windows compatibility runtime."
+            return "Verified Windows compatibility runtime (Protium managed by Lar Games)."
         case .invalidSignature:
             return "This copy couldn't be verified. Reinstall Protium."
         case let .unsupportedHost(reason):
@@ -937,36 +1041,261 @@ public actor RuntimeManager {
             )
         }
 
+        let snapshotPaths = paths
+        let snapshotAnchor = storageAnchorRoot
+
+        try Task.checkCancellation()
         if let expectedHash = trimmedSHA, !expectedHash.isEmpty {
-            let actualHash = try Self.sha256Hex(ofFileAt: archiveURL)
+            let actualHash = try await Self.runCancellableDetached {
+                try Self.sha256Hex(ofFileAt: archiveURL)
+            }
             guard actualHash.lowercased() == expectedHash.lowercased() else {
                 throw RuntimeManagerError.hashMismatch(expected: expectedHash, actual: actualHash)
             }
         }
 
+        try Task.checkCancellation()
         let fm = FileManager.default
-        guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
+        guard Self.isDirectoryAnchored(snapshotPaths.runtimesDirectory, inside: snapshotAnchor, fileManager: fm) else {
             throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
         }
-        let stagingParent = paths.runtimesDirectory.appendingPathComponent(".staging", isDirectory: true)
-        guard isDirectoryAnchored(stagingParent, fileManager: fm) else {
+        let stagingParent = snapshotPaths.runtimesDirectory.appendingPathComponent(".staging", isDirectory: true)
+        guard Self.isDirectoryAnchored(stagingParent, inside: snapshotAnchor, fileManager: fm) else {
             throw RuntimeManagerError.unsafeArchiveEntry("Staging directory escapes the configured storage root.")
         }
-        let runtimeRootCheck = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
-        guard isDirectoryAnchored(runtimeRootCheck, fileManager: fm) else {
+        let runtimeRootCheck = snapshotPaths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard Self.isDirectoryAnchored(runtimeRootCheck, inside: snapshotAnchor, fileManager: fm) else {
             throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
         }
         let stagingDir = stagingParent
             .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        guard isDirectoryAnchored(stagingDir, fileManager: fm) else {
+        guard Self.isDirectoryAnchored(stagingDir, inside: snapshotAnchor, fileManager: fm) else {
             throw RuntimeManagerError.unsafeArchiveEntry("Created staging directory escapes the configured storage root.")
         }
         defer { try? fm.removeItem(at: stagingDir) }
 
-        try Self.extractArchiveSafely(archiveURL: archiveURL, into: stagingDir)
+        let activeProcess = ActiveSubprocessBox()
+        let extractTask = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            try Self.extractArchiveSafely(archiveURL: archiveURL, into: stagingDir, activeProcess: activeProcess)
+            try Task.checkCancellation()
+        }
+        try await withTaskCancellationHandler {
+            try await extractTask.value
+        } onCancel: {
+            extractTask.cancel()
+            activeProcess.terminate()
+        }
 
+        return try await verifyAndPromoteStagedDirectory(
+            stagingDir: stagingDir,
+            runtimeID: runtimeID,
+            version: version,
+            requiredCodeSignBinaries: requiredCodeSignBinaries,
+            expectedTeamID: expectedTeamID,
+            snapshotPaths: snapshotPaths,
+            snapshotAnchor: snapshotAnchor
+        )
+    }
+
+    /// Mounts a downloaded `.dmg` silently, copies its `.app` bundle directly into `Runtimes/.staging/<uuid>`
+    /// (avoiding double zip/unzip of large bundles such as Protium), verifies SHA-256 BEFORE mounting (when
+    /// supplied), runs full post-copy component-walking symlink confinement audit + Developer ID signature &
+    /// entitlement verification, and atomically promotes to `Runtimes/<runtimeID>/current`.
+    /// Propagates Swift Task cancellation directly into active `hdiutil`/`ditto` subprocesses.
+    public func installVerifiedDMG(
+        dmgURL: URL,
+        expectedSHA256: String?,
+        runtimeID: String,
+        version: String,
+        requiredCodeSignBinaries: [RequiredCodeSignBinary] = [],
+        expectedTeamID: String? = nil,
+        onStage: (@Sendable (_ stage: String, _ message: String, _ fraction: Double?) -> Void)? = nil
+    ) async throws -> URL {
+        try Self.validateSafePathSegment(runtimeID)
+        try Self.validateSafePathSegment(version)
+        guard version != "current" && version != "previous" else {
+            throw RuntimeManagerError.invalidIdentifier(version)
+        }
+
+        let trimmedSHA = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTrustedHash = (trimmedSHA?.isEmpty == false)
+        let hasTrustedSignature = !requiredCodeSignBinaries.isEmpty && (expectedTeamID?.isEmpty == false)
+        guard hasTrustedHash || hasTrustedSignature else {
+            throw RuntimeManagerError.codeSignatureInvalid(
+                "Managed DMG installation requires either an independently trusted SHA-256 digest or a verified Developer ID Team signature."
+            )
+        }
+
+        let snapshotPaths = paths
+        let snapshotAnchor = storageAnchorRoot
+
+        try Task.checkCancellation()
+        if let expectedHash = trimmedSHA, !expectedHash.isEmpty {
+            onStage?("Verifying", "Verifying download integrity…", nil)
+            let actualHash = try await Self.runCancellableDetached {
+                try Self.sha256Hex(ofFileAt: dmgURL)
+            }
+            guard actualHash.lowercased() == expectedHash.lowercased() else {
+                throw RuntimeManagerError.hashMismatch(expected: expectedHash, actual: actualHash)
+            }
+        }
+
+        try Task.checkCancellation()
+        let fm = FileManager.default
+        guard Self.isDirectoryAnchored(snapshotPaths.runtimesDirectory, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
+        }
+        let stagingParent = snapshotPaths.runtimesDirectory.appendingPathComponent(".staging", isDirectory: true)
+        guard Self.isDirectoryAnchored(stagingParent, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Staging directory escapes the configured storage root.")
+        }
+        let runtimeRootCheck = snapshotPaths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard Self.isDirectoryAnchored(runtimeRootCheck, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
+        }
+        let stagingDir = stagingParent
+            .appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        guard Self.isDirectoryAnchored(stagingDir, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Created staging directory escapes the configured storage root.")
+        }
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        let activeProcess = ActiveSubprocessBox()
+        let stageTask = Task.detached(priority: .utility) {
+            let localFM = FileManager.default
+            let mountDir = localFM.temporaryDirectory
+                .appendingPathComponent("lar-dmg-\(UUID().uuidString.lowercased())", isDirectory: true)
+            try localFM.createDirectory(at: mountDir, withIntermediateDirectories: true)
+            defer {
+                let detach = Process()
+                detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                detach.arguments = ["detach", "-quiet", "-force", mountDir.path]
+                _ = ProcessPipeReader.runAndDrain(detach)
+                try? localFM.removeItem(at: mountDir)
+            }
+
+            onStage?("Installing", "Mounting disk image…", 0.82)
+            try Task.checkCancellation()
+            let attach = Process()
+            attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            attach.arguments = ["attach", "-nobrowse", "-readonly", "-noverify", "-noautoopen", "-mountpoint", mountDir.path, dmgURL.path]
+            activeProcess.set(attach)
+            let attachRes = ProcessPipeReader.runAndDrain(attach)
+            activeProcess.clear()
+            try Task.checkCancellation()
+            guard attachRes.exitCode == 0 else {
+                throw RuntimeManagerError.extractionFailed("Could not mount DMG: \(attachRes.stderr)")
+            }
+
+            guard let entries = try? localFM.contentsOfDirectory(at: mountDir, includingPropertiesForKeys: nil),
+                  let appBundle = entries.first(where: { $0.pathExtension.lowercased() == "app" })
+            else {
+                throw RuntimeManagerError.extractionFailed("No .app bundle found inside downloaded DMG.")
+            }
+
+            let bundleAttrs = try localFM.attributesOfItem(atPath: appBundle.path)
+            guard (bundleAttrs[.type] as? FileAttributeType) == .typeDirectory else {
+                throw RuntimeManagerError.unsafeArchiveEntry(appBundle.lastPathComponent)
+            }
+
+            onStage?("Installing", "Copying \(appBundle.lastPathComponent)…", nil)
+            try Task.checkCancellation()
+            let stagedAppURL = stagingDir.appendingPathComponent(appBundle.lastPathComponent, isDirectory: true)
+            let ditto = Process()
+            ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            ditto.arguments = [appBundle.path, stagedAppURL.path]
+            activeProcess.set(ditto)
+            let dittoRes = ProcessPipeReader.runAndDrain(ditto)
+            activeProcess.clear()
+            try Task.checkCancellation()
+            guard dittoRes.exitCode == 0 else {
+                throw RuntimeManagerError.extractionFailed("Could not copy app from DMG: \(dittoRes.stderr)")
+            }
+
+            try Self.auditSymlinksContained(inside: stagingDir)
+        }
+
+        try await withTaskCancellationHandler {
+            try await stageTask.value
+        } onCancel: {
+            stageTask.cancel()
+            activeProcess.terminate()
+        }
+
+        onStage?("Verifying", "Verifying code signature…", nil)
+        try Task.checkCancellation()
+        return try await verifyAndPromoteStagedDirectory(
+            stagingDir: stagingDir,
+            runtimeID: runtimeID,
+            version: version,
+            requiredCodeSignBinaries: requiredCodeSignBinaries,
+            expectedTeamID: expectedTeamID,
+            snapshotPaths: snapshotPaths,
+            snapshotAnchor: snapshotAnchor
+        )
+    }
+
+    private nonisolated static func runCancellableDetached<T: Sendable>(
+        _ body: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        let task = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
+            let res = try body()
+            try Task.checkCancellation()
+            return res
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private final class ActiveSubprocessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Process?
+        private var cancelled = false
+
+        func set(_ proc: Process) {
+            let shouldTerminate: Bool = lock.withLock {
+                current = proc
+                return cancelled
+            }
+            if shouldTerminate && proc.isRunning {
+                proc.terminate()
+            }
+        }
+
+        func clear() {
+            lock.withLock { current = nil }
+        }
+
+        func terminate() {
+            let proc: Process? = lock.withLock {
+                cancelled = true
+                return current
+            }
+            if let proc, proc.isRunning {
+                proc.terminate()
+            }
+        }
+    }
+
+    private func verifyAndPromoteStagedDirectory(
+        stagingDir: URL,
+        runtimeID: String,
+        version: String,
+        requiredCodeSignBinaries: [RequiredCodeSignBinary],
+        expectedTeamID: String?,
+        snapshotPaths: LarGamesPaths,
+        snapshotAnchor: URL
+    ) async throws -> URL {
+        let fm = FileManager.default
         for spec in requiredCodeSignBinaries {
+            try Task.checkCancellation()
             let binURL = stagingDir.appendingPathComponent(spec.path)
             let check = await codeSignVerifier.verifyBinary(
                 atPath: binURL.path,
@@ -978,7 +1307,19 @@ public actor RuntimeManager {
             }
         }
 
-        let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        // Re-check cancellation and immutable storage configuration immediately before atomic promotion!
+        try Task.checkCancellation()
+        guard paths == snapshotPaths else {
+            throw RuntimeManagerError.downloadFailed("Runtime location changed while installing. Try again.")
+        }
+        guard Self.isDirectoryAnchored(snapshotPaths.runtimesDirectory, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Runtimes directory escapes the configured storage root.")
+        }
+
+        let runtimeRoot = snapshotPaths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        guard Self.isDirectoryAnchored(runtimeRoot, inside: snapshotAnchor, fileManager: fm) else {
+            throw RuntimeManagerError.unsafeArchiveEntry("Managed runtime directory '\(runtimeID)' escapes the configured storage root.")
+        }
         try fm.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
 
         let versionedDest = runtimeRoot.appendingPathComponent(version, isDirectory: true)
@@ -1231,8 +1572,16 @@ public actor RuntimeManager {
     /// `..` traversal, non-allowlisted entry types (hardlinks/devices/FIFOs), and multi-hop/dangling symlinks
     /// escaping `stagingDir` (zip-slip protection).
     public static func extractArchiveSafely(archiveURL: URL, into stagingDir: URL) throws {
+        try extractArchiveSafely(archiveURL: archiveURL, into: stagingDir, activeProcess: nil)
+    }
+
+    private static func extractArchiveSafely(
+        archiveURL: URL,
+        into stagingDir: URL,
+        activeProcess: ActiveSubprocessBox?
+    ) throws {
         // 1. Inspect exact entry paths via `tar -tf` (handles spaces in filenames cleanly).
-        let nameOut = try runTar(["-tf", archiveURL.path])
+        let nameOut = try runTar(["-tf", archiveURL.path], activeProcess: activeProcess)
         let exactNames = nameOut.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         for entryPath in exactNames {
             try validateRelativeArchiveEntry(entryPath)
@@ -1240,7 +1589,7 @@ public actor RuntimeManager {
 
         // 2. Inspect entry types via `tar -tvf` with an explicit allowlist: ONLY regular files (-),
         //    directories (d), and relative symlinks (l). Rejects hardlinks (h), devices (b/c), FIFOs (p), etc.
-        let verboseOut = try runTar(["-tvf", archiveURL.path])
+        let verboseOut = try runTar(["-tvf", archiveURL.path], activeProcess: activeProcess)
         let verboseLines = verboseOut.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
         for line in verboseLines {
             guard let firstChar = line.first else { continue }
@@ -1249,10 +1598,14 @@ public actor RuntimeManager {
             }
         }
 
-        _ = try runTar(["-xf", archiveURL.path, "-C", stagingDir.path])
+        _ = try runTar(["-xf", archiveURL.path, "-C", stagingDir.path], activeProcess: activeProcess)
 
         // 3. Post-extraction component-walking confinement audit across EVERY extracted symlink
         //    (defeats 2-hop and dangling symlink chains like `a/hop1 -> ..` + `a/escape -> hop1/../outside`!).
+        try auditSymlinksContained(inside: stagingDir)
+    }
+
+    public static func auditSymlinksContained(inside stagingDir: URL) throws {
         let fm = FileManager.default
         let canonicalStaging = stagingDir.resolvingSymlinksInPath().standardizedFileURL
         if let enumerator = fm.enumerator(at: canonicalStaging, includingPropertiesForKeys: nil) {
@@ -1272,11 +1625,15 @@ public actor RuntimeManager {
         }
     }
 
-    private static func runTar(_ args: [String]) throws -> String {
+    private static func runTar(_ args: [String], activeProcess: ActiveSubprocessBox? = nil) throws -> String {
+        try Task.checkCancellation()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
         proc.arguments = args
+        activeProcess?.set(proc)
         let res = ProcessPipeReader.runAndDrain(proc)
+        activeProcess?.clear()
+        try Task.checkCancellation()
         guard res.exitCode == 0 else {
             let msg = res.stderr.isEmpty ? "tar exited with status \(res.exitCode)" : res.stderr
             throw RuntimeManagerError.extractionFailed(msg)
@@ -1305,12 +1662,24 @@ public actor RuntimeManager {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func bundleShortVersion(at appURL: URL) -> String? {
+    internal static func bundleVersionString(at appURL: URL) -> String? {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         else { return nil }
-        return (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String)
+        let shortVer = (plist["CFBundleShortVersionString"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildVer = (plist["CFBundleVersion"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let shortVer, !shortVer.isEmpty, let buildVer, !buildVer.isEmpty,
+           buildVer.count > shortVer.count,
+           buildVer.lowercased().hasPrefix(shortVer.lowercased()) {
+            let remainder = buildVer.dropFirst(shortVer.count)
+            if let first = remainder.first, first.isLetter || first == "-" {
+                return buildVer
+            }
+        }
+        if let shortVer, !shortVer.isEmpty { return shortVer }
+        if let buildVer, !buildVer.isEmpty { return buildVer }
+        return nil
     }
 
     private static func hasBundleExecutable(at appURL: URL) -> Bool {

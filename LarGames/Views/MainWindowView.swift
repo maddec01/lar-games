@@ -68,6 +68,7 @@ struct MainWindowView: View {
     @State private var couchDetailAction: CouchDetailAction = .primary
     @State private var packedRows: [ShelfRow] = []
     @State private var detailConfirmTrigger: Int = 0
+    @State private var showingDownloadsPopover = false
     @FocusState private var activeFocus: WindowFocusTarget?
 
     init(
@@ -145,17 +146,20 @@ struct MainWindowView: View {
                 ToolbarItemGroup(placement: .primaryAction) {
                     if !appState.activeRuntimeInstalls.isEmpty {
                         Button {
-                            appState.selectedSection = .runtimes
-                            detailGameID = nil
+                            showingDownloadsPopover.toggle()
                         } label: {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.mini)
-                                Text("Installing…")
-                                    .font(.caption.weight(.medium))
+                            HStack(spacing: 6) {
+                                toolbarDownloadRing
+                                Text(toolbarInstallSummaryText)
+                                    .font(.caption.weight(.medium).monospacedDigit())
                             }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .help("Show active runtime downloads")
+                        .popover(isPresented: $showingDownloadsPopover, arrowEdge: .bottom) {
+                            activeDownloadsPopover
+                        }
                     }
 
                     if !gamepad.connectedControllerNames.isEmpty {
@@ -260,6 +264,11 @@ struct MainWindowView: View {
             }
             return .ignored
         }
+        .onChange(of: appState.activeRuntimeInstalls.isEmpty) { _, isEmpty in
+            if isEmpty {
+                showingDownloadsPopover = false
+            }
+        }
         .onChange(of: detailGameID) { _, newDetail in
             DispatchQueue.main.async {
                 activeFocus = newDetail != nil ? .detail : .library
@@ -327,6 +336,12 @@ struct MainWindowView: View {
                 }
             )
         }
+        .sheet(item: $appState.activeLaunchPreparation) { preparation in
+            GameLaunchPreparationSheet(
+                appState: appState,
+                preparation: preparation
+            )
+        }
         .sheet(isPresented: $appState.showingSteamSignInSheet) {
             SteamQRSignInSheet(appState: appState) {
                 appState.showingSteamSignInSheet = false
@@ -352,6 +367,99 @@ struct MainWindowView: View {
         .onDisappear {
             gamepad.onCommand = nil
         }
+    }
+
+    private var toolbarAggregateFraction: Double? {
+        let fractions = appState.activeRuntimeInstalls.values.compactMap(\.fractionCompleted)
+        guard !fractions.isEmpty else { return nil }
+        let avg = fractions.reduce(0, +) / Double(fractions.count)
+        return min(max(avg, 0), 1)
+    }
+
+    @ViewBuilder
+    private var toolbarDownloadRing: some View {
+        if let frac = toolbarAggregateFraction {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.16), lineWidth: 2)
+                Circle()
+                    .trim(from: 0, to: CGFloat(frac))
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeInOut(duration: 0.15), value: frac)
+            }
+            .frame(width: 12, height: 12)
+        } else {
+            ProgressView()
+                .controlSize(.mini)
+        }
+    }
+
+    private var activeDownloadsPopover: some View {
+        let items = appState.activeRuntimeInstalls
+            .map { (key: $0.key, progress: $0.value) }
+            .sorted { $0.key < $1.key }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label(
+                    items.count == 1 ? "Active Download" : "Active Downloads (\(items.count))",
+                    systemImage: "arrow.down.circle.fill"
+                )
+                .font(.headline)
+                Spacer()
+            }
+
+            if items.isEmpty {
+                Text("No active runtime downloads.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(items, id: \.key) { item in
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.progress.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            RuntimeProgressInlineView(
+                                progress: item.progress,
+                                compact: true,
+                                onCancel: {
+                                    appState.cancelRuntimeInstall(id: item.key)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("Open Runtimes & Updates") {
+                    showingDownloadsPopover = false
+                    appState.selectedSection = .runtimes
+                    detailGameID = nil
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+    }
+
+    private var toolbarInstallSummaryText: String {
+        let installs = appState.activeRuntimeInstalls.values
+        if installs.count == 1, let first = installs.first {
+            let pctSuffix = first.fractionCompleted.map { " · \(Int((min(max($0, 0), 1) * 100).rounded()))%" } ?? ""
+            return "\(first.displayName)\(pctSuffix)"
+        }
+        if let avg = toolbarAggregateFraction {
+            return "\(installs.count) Downloads · \(Int((avg * 100).rounded()))%"
+        }
+        return "\(installs.count) Downloads…"
     }
 
     private func isLibrarySection(_ section: SidebarSection) -> Bool {
@@ -630,6 +738,36 @@ struct MainWindowView: View {
     }
 
     private func handleGamepadCommand(_ command: GamepadCommand) {
+        // When the Launch Preparation sheet is presented, route controller input directly to it
+        // so Couch Mode / gamepad users can confirm, retry, or cancel without ever getting stuck.
+        if let prep = appState.activeLaunchPreparation {
+            switch command {
+            case .confirm:
+                switch prep.phase {
+                case .awaitingConfirmation:
+                    appState.confirmAndStartLaunchPreparation()
+                case .failed, .cancelled:
+                    appState.retryLaunchPreparation()
+                case .completed:
+                    appState.activeLaunchPreparation = nil
+                case .preparing, .launching:
+                    break
+                }
+            case .back:
+                switch prep.phase {
+                case .awaitingConfirmation, .preparing:
+                    appState.cancelLaunchPreparation()
+                case .failed, .cancelled, .completed:
+                    appState.activeLaunchPreparation = nil
+                case .launching:
+                    break
+                }
+            default:
+                break
+            }
+            return
+        }
+
         let visible = appState.isCouchModeActive ? appState.couchModeGames : appState.filteredGames
 
         if appState.isCouchModeActive {
