@@ -141,6 +141,13 @@ echo "==> Updating bundle version metadata..."
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$STAGE_APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$STAGE_APP/Contents/Info.plist"
 
+if [[ -n "${SCREENSCRAPER_DEV_ID:-}" && -n "${SCREENSCRAPER_DEV_PASSWORD:-}" ]]; then
+  /usr/bin/plutil -replace ScreenScraperDevID -string "$SCREENSCRAPER_DEV_ID" "$STAGE_APP/Contents/Info.plist"
+  /usr/bin/plutil -replace ScreenScraperDevPassword -string "$SCREENSCRAPER_DEV_PASSWORD" "$STAGE_APP/Contents/Info.plist"
+elif [[ "$UNSIGNED" -eq 0 ]]; then
+  echo "build-release: WARNING — SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are unset; ScreenScraper username/password sign-in will require custom developer keys in this build." >&2
+fi
+
 # GitHub's "latest" URL excludes prereleases. Nightlies follow the rolling feed.
 if [[ "$VERSION" == *-nightly.* ]]; then
   /usr/libexec/PlistBuddy -c "Set :SUFeedURL https://github.com/${GITHUB_REPO}/releases/download/nightly-feed/appcast.xml" "$STAGE_APP/Contents/Info.plist"

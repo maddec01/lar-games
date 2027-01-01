@@ -190,6 +190,8 @@ jobs:
                   APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
                   APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
                   SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+                  SCREENSCRAPER_DEV_ID: ${{ secrets.SCREENSCRAPER_DEV_ID }}
+                  SCREENSCRAPER_DEV_PASSWORD: ${{ secrets.SCREENSCRAPER_DEV_PASSWORD }}
                   APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
               run: |
                   missing=0
@@ -202,6 +204,9 @@ jobs:
                   if [ "$missing" -ne 0 ]; then
                     echo "::error::Run bash scripts/release-secrets.sh to set them."
                     exit 1
+                  fi
+                  if [ -z "${SCREENSCRAPER_DEV_ID:-}" ] || [ -z "${SCREENSCRAPER_DEV_PASSWORD:-}" ]; then
+                    echo "::warning::SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are not configured in release secrets; ScreenScraper artwork sign-in will require user-supplied developer keys."
                   fi
 
             - name: Set git's default branch
@@ -224,6 +229,8 @@ jobs:
                   APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
                   APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
                   SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+                  SCREENSCRAPER_DEV_ID: ${{ secrets.SCREENSCRAPER_DEV_ID }}
+                  SCREENSCRAPER_DEV_PASSWORD: ${{ secrets.SCREENSCRAPER_DEV_PASSWORD }}
                   APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
               run: |
                   bash scripts/build-release.sh \
