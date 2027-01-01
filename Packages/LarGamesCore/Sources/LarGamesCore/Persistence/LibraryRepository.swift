@@ -298,28 +298,37 @@ public actor LibraryRepository {
                     )
                 }
 
-                // Upsert discovered local artwork references in `source_url` (`local_cache_path` stays NULL
-                // until cached in PR 3), never overwriting user overrides, refreshing dimensions and
-                // `updated_at` whenever artwork content changes (even with identical dimensions or older mtime),
-                // and leaving `updated_at` completely flat when unchanged.
+                // Upsert discovered local artwork references in `source_url` without ever clobbering
+                // user overrides or scraped non-local provider rows (`steam_cdn`, `steamgriddb`, etc.).
+                // When an existing `'local'` row changes on disk, clear `local_cache_path = NULL` together
+                // with its metadata so the updated file renders immediately instead of a stale cached copy.
                 for (slot, sourcePath) in item.localArtworkHints {
                     let dims = item.artworkDimensions[slot]
                     let fingerprint = item.artworkFingerprints[slot] ?? (artworkFingerprintsByPath[sourcePath] ?? nil)
                     let existingArt = try tx.query(
-                        "SELECT id, source_url, width, height, is_user_override, updated_at, source_fingerprint FROM game_artwork WHERE game_id = ? AND slot = ?;",
+                        "SELECT id, provider_id, source_url, local_cache_path, width, height, is_user_override, updated_at, source_fingerprint FROM game_artwork WHERE game_id = ? AND slot = ?;",
                         parameters: [.text(gameID), .text(slot.rawValue)]
                     ).first
                     if let existingArt {
                         if existingArt.bool("is_user_override") { continue }
+                        let existingProvider = existingArt.string("provider_id") ?? "local"
+                        // Never let a passive local rescan clobber scraped remote artwork!
+                        if existingProvider != "local" { continue }
                         let sameSource = existingArt.string("source_url") == sourcePath
                         let existingW = existingArt.int("width")
                         let existingH = existingArt.int("height")
                         let existingUpdatedAt = existingArt.double("updated_at") ?? 0
                         let existingFingerprint = existingArt.string("source_fingerprint")
+                        let existingCachePath = existingArt.string("local_cache_path")
                         let newW = dims?.width
                         let newH = dims?.height
                         let dimsChanged = (newW != existingW) || (newH != existingH)
                         let contentChanged = fingerprint != existingFingerprint
+                        // When a cached local file has the same source path & unchanged content fingerprint,
+                        // keep the downsampled cached entry hot even though its cached pixel dims are smaller than source.
+                        if sameSource && !contentChanged && (existingCachePath != nil && existingFingerprint != nil) {
+                            continue
+                        }
                         if sameSource && !dimsChanged && !contentChanged { continue }
                         if let artID = existingArt.string("id") {
                             let nextUpdatedAt = max(ts, existingUpdatedAt + 0.001)
@@ -328,6 +337,7 @@ public actor LibraryRepository {
                                 UPDATE game_artwork
                                 SET provider_id = 'local',
                                     source_url = ?,
+                                    local_cache_path = NULL,
                                     width = ?,
                                     height = ?,
                                     source_fingerprint = ?,
@@ -889,13 +899,13 @@ public actor LibraryRepository {
         )
     }
 
-    public func upsertArtwork(_ record: GameArtworkRecord) async throws {
+    public func upsertArtwork(_ record: GameArtworkRecord, sourceFingerprint: String? = nil) async throws {
         try await database.execute(
             """
             INSERT INTO game_artwork (
                 id, game_id, slot, provider_id, source_url, local_cache_path,
-                is_user_override, width, height, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                is_user_override, width, height, source_fingerprint, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(game_id, slot) DO UPDATE SET
                 provider_id = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.provider_id ELSE game_artwork.provider_id END,
                 source_url = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.source_url ELSE game_artwork.source_url END,
@@ -903,6 +913,7 @@ public actor LibraryRepository {
                 is_user_override = CASE WHEN excluded.is_user_override = 1 THEN 1 ELSE game_artwork.is_user_override END,
                 width = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.width ELSE game_artwork.width END,
                 height = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.height ELSE game_artwork.height END,
+                source_fingerprint = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.source_fingerprint ELSE game_artwork.source_fingerprint END,
                 updated_at = CASE WHEN excluded.is_user_override = 1 OR game_artwork.is_user_override = 0 THEN excluded.updated_at ELSE game_artwork.updated_at END;
             """,
             parameters: [
@@ -915,8 +926,100 @@ public actor LibraryRepository {
                 .integer(record.isUserOverride ? 1 : 0),
                 record.width.map { .integer(Int64($0)) } ?? .null,
                 record.height.map { .integer(Int64($0)) } ?? .null,
+                sourceFingerprint.map(SQLiteValue.text) ?? .null,
                 .real(record.updatedAt.timeIntervalSince1970),
             ]
+        )
+    }
+
+    public func deleteArtwork(gameID: String, slot: ArtworkSlot) async throws {
+        try await database.execute(
+            "DELETE FROM game_artwork WHERE game_id = ? AND slot = ?;",
+            parameters: [.text(gameID), .text(slot.rawValue)]
+        )
+    }
+
+    public func fetchArtworkCachePath(gameID: String, slot: ArtworkSlot) async throws -> String? {
+        let rows = try await database.query(
+            "SELECT local_cache_path FROM game_artwork WHERE game_id = ? AND slot = ?;",
+            parameters: [.text(gameID), .text(slot.rawValue)]
+        )
+        return rows.first?.string("local_cache_path")
+    }
+
+    public func fetchReferencedArtworkCachePaths() async throws -> Set<String> {
+        let rows = try await database.query(
+            "SELECT local_cache_path FROM game_artwork WHERE local_cache_path IS NOT NULL AND local_cache_path != '';"
+        )
+        return Set(rows.compactMap { $0.string("local_cache_path") })
+    }
+
+    public func fetchReferencedCustomArtworkCachePaths() async throws -> Set<String> {
+        let rows = try await database.query(
+            "SELECT local_cache_path FROM game_artwork WHERE is_user_override = 1 AND local_cache_path IS NOT NULL AND local_cache_path != '';"
+        )
+        return Set(rows.compactMap { $0.string("local_cache_path") })
+    }
+
+    public func clearArtworkCachePaths(_ relativePaths: Set<String>) async throws {
+        guard !relativePaths.isEmpty else { return }
+        let ts = Date().timeIntervalSince1970
+        try await database.inTransaction { tx in
+            for rel in relativePaths {
+                try tx.execute(
+                    """
+                    UPDATE game_artwork
+                    SET local_cache_path = NULL, updated_at = ?
+                    WHERE local_cache_path = ? AND is_user_override = 0;
+                    """,
+                    parameters: [.real(ts), .text(rel)]
+                )
+            }
+        }
+    }
+
+    public func fetchUnhydratedRemoteArtwork() async throws -> [GameArtworkRecord] {
+        let rows = try await database.query(
+            """
+            SELECT id, game_id, slot, provider_id, source_url, local_cache_path,
+                   is_user_override, width, height, updated_at
+            FROM game_artwork
+            WHERE is_user_override = 0
+              AND (local_cache_path IS NULL OR local_cache_path = '')
+              AND (source_url LIKE 'https://%' OR source_url LIKE 'embedded://%');
+            """
+        )
+        return rows.compactMap { row in
+            guard let id = row.string("id"),
+                  let gameID = row.string("game_id"),
+                  let slotRaw = row.string("slot"),
+                  let slot = ArtworkSlot(rawValue: slotRaw),
+                  let providerID = row.string("provider_id")
+            else { return nil }
+            return GameArtworkRecord(
+                id: id,
+                gameID: gameID,
+                slot: slot,
+                providerID: providerID,
+                sourceURL: row.string("source_url"),
+                localCachePath: row.string("local_cache_path"),
+                isUserOverride: row.bool("is_user_override"),
+                width: row.int("width"),
+                height: row.int("height"),
+                updatedAt: Date(timeIntervalSince1970: row.double("updated_at") ?? 0)
+            )
+        }
+    }
+
+    public func clearNonOverrideArtworkCachePaths() async throws {
+        let ts = Date().timeIntervalSince1970
+        try await database.execute(
+            """
+            UPDATE game_artwork
+            SET local_cache_path = NULL, updated_at = ?
+            WHERE is_user_override = 0 AND local_cache_path IS NOT NULL;
+            """,
+            parameters: [.real(ts)]
         )
     }
 

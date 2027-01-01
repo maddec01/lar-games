@@ -17,21 +17,128 @@ final class LocalImageCache: @unchecked Sendable {
 
     private let aspectCache = NSCache<NSString, NSNumber>()
 
-    /// Resolves an artwork record to a local file path (supporting both future relative `ArtworkCache/` paths
-    /// and local source file paths discovered by scanners).
+    /// Pure lexical, zero-disk-I/O path resolver safe for SwiftUI `body` layout & task-ID keys.
+    /// Rejects absolute or traversal `localCachePath` strings; full symlink-resolved confinement and
+    /// disk-existence fallback run off the main thread inside `resolveVerifiedPathOffMainThread`.
     static func resolveLocalPath(
         for record: GameArtworkRecord?,
         cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
     ) -> String? {
         guard let record else { return nil }
         if let rel = record.localCachePath, !rel.isEmpty {
-            if rel.hasPrefix("/") { return rel }
-            return cacheRoot.appendingPathComponent(rel).path
+            guard !rel.hasPrefix("/") else { return nil }
+            let components = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard !components.isEmpty,
+                  components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+            else { return nil }
+            let normalizedRoot = cacheRoot.standardizedFileURL
+            let prefix = normalizedRoot.path.hasSuffix("/") ? normalizedRoot.path : normalizedRoot.path + "/"
+            let candidate = normalizedRoot.appendingPathComponent(rel).standardizedFileURL
+            guard candidate.path.hasPrefix(prefix) else { return nil }
+            return candidate.path
         }
         if let source = record.sourceURL, source.hasPrefix("/") {
             return source
         }
         return nil
+    }
+
+    /// Off-main-thread resolver enforcing symlink-resolved confinement inside `cacheRoot` AND verifying
+    /// file existence, falling back seamlessly to a local `record.sourceURL` if the cache file was deleted.
+    private nonisolated static func resolveVerifiedPathOffMainThread(
+        for record: GameArtworkRecord?,
+        cacheRoot: URL
+    ) -> String? {
+        guard let record else { return nil }
+        let fm = FileManager.default
+        if let rel = record.localCachePath, !rel.isEmpty, !rel.hasPrefix("/") {
+            let components = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            if !components.isEmpty && components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) {
+                let canonicalRoot = cacheRoot.resolvingSymlinksInPath().standardizedFileURL
+                let prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+                var current = canonicalRoot
+                var safe = true
+                for comp in components {
+                    current = current.appendingPathComponent(comp)
+                    if let attrs = try? fm.attributesOfItem(atPath: current.path) {
+                        if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                            safe = false
+                            break
+                        }
+                        let resolved = current.resolvingSymlinksInPath().standardizedFileURL
+                        if !resolved.path.hasPrefix(prefix) {
+                            safe = false
+                            break
+                        }
+                        current = resolved
+                    } else {
+                        safe = false
+                        break
+                    }
+                }
+                if safe && fm.fileExists(atPath: current.path) {
+                    return current.path
+                }
+            }
+        }
+        if let source = record.sourceURL, source.hasPrefix("/"), fm.fileExists(atPath: source) {
+            return source
+        }
+        return nil
+    }
+
+    /// Off-main-thread artwork thumbnail loader supporting symlink-confined cache resolution with automatic
+    /// fallback to local source files (and optional `.app` bundle icon) when a cached file is absent.
+    func loadArtworkThumbnail(
+        for record: GameArtworkRecord?,
+        secondaryRecord: GameArtworkRecord? = nil,
+        cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory,
+        fallbackPath: String? = nil,
+        maxPixelSize: Int = 600,
+        versionToken: String = ""
+    ) async -> NSImage? {
+        let resolvedPath = await Task.detached(priority: .utility) { () -> String? in
+            if Task.isCancelled { return nil }
+            if let primary = Self.resolveVerifiedPathOffMainThread(for: record, cacheRoot: cacheRoot) {
+                return primary
+            }
+            if let secondary = Self.resolveVerifiedPathOffMainThread(for: secondaryRecord, cacheRoot: cacheRoot) {
+                return secondary
+            }
+            if let fallbackPath, FileManager.default.fileExists(atPath: fallbackPath) {
+                return fallbackPath
+            }
+            return nil
+        }.value
+        guard let resolvedPath, !Task.isCancelled else { return nil }
+        return await loadThumbnail(atPath: resolvedPath, maxPixelSize: maxPixelSize, versionToken: versionToken)
+    }
+
+    func cachedImage(forKey key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func decodeDownsampledThumbnail(from data: Data, cacheKey: String, maxPixelSize: Int = 480) async -> NSImage? {
+        return await Task.detached(priority: .utility) { [cache] () -> NSImage? in
+            if Task.isCancelled { return nil }
+            let nsKey = cacheKey as NSString
+            if let existing = cache.object(forKey: nsKey) {
+                return existing
+            }
+            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+                return nil
+            }
+            let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            cache.setObject(image, forKey: nsKey, cost: cgImage.bytesPerRow * cgImage.height)
+            return image
+        }.value
     }
 
     /// Builds a fast cache key that includes file modification date & byte size so replacing an artwork
@@ -99,13 +206,26 @@ final class LocalImageCache: @unchecked Sendable {
                 return icon
             }
             guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            let frameCount = CGImageSourceGetCount(source)
+            guard frameCount > 0 else { return nil }
+            var bestIndex = 0
+            var bestArea = 0
+            for idx in 0..<frameCount {
+                if let props = CGImageSourceCopyPropertiesAtIndex(source, idx, nil) as? [CFString: Any],
+                   let w = props[kCGImagePropertyPixelWidth] as? Int,
+                   let h = props[kCGImagePropertyPixelHeight] as? Int,
+                   w * h > bestArea {
+                    bestIndex = idx
+                    bestArea = w * h
+                }
+            }
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceShouldCacheImmediately: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             ]
-            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, bestIndex, options as CFDictionary) else {
                 return nil
             }
             let image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
@@ -187,8 +307,11 @@ struct GameCoverArtworkView: View {
     let width: CGFloat
     let height: CGFloat
     let isSelected: Bool
+    var cacheRoot: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory
     var onOpenDetail: (() -> Void)? = nil
     var onToggleFavorite: (() -> Void)? = nil
+    var onChangeArtwork: (() -> Void)? = nil
+    var onRescrapeArtwork: (() -> Void)? = nil
     var onHideGame: (() -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -206,10 +329,10 @@ struct GameCoverArtworkView: View {
     }
 
     private var artworkSourcePath: String? {
-        if let coverPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover]) {
+        if let coverPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover], cacheRoot: cacheRoot) {
             return coverPath
         }
-        if let iconPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon]) {
+        if let iconPath = LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon], cacheRoot: cacheRoot) {
             return iconPath
         }
         if let primary = libraryGame.primaryInstallation,
@@ -346,13 +469,20 @@ struct GameCoverArtworkView: View {
             .animation(.easeOut(duration: 0.15), value: isHovered)
             .onHover { isHovered = $0 }
             .task(id: artworkTaskID) {
-                guard let path = artworkSourcePath else {
-                    loadedImage = nil
-                    return
-                }
+                let fallbackAppPath: String? = {
+                    guard let primary = libraryGame.primaryInstallation,
+                          primary.buildVariant == .macOS,
+                          let exe = primary.executablePath,
+                          exe.hasSuffix(".app")
+                    else { return nil }
+                    return exe
+                }()
                 let maxPx = Int(max(width, height) * 2.2)
-                let img = await LocalImageCache.shared.loadThumbnail(
-                    atPath: path,
+                let img = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.cover],
+                    secondaryRecord: libraryGame.artwork[.icon],
+                    cacheRoot: cacheRoot,
+                    fallbackPath: fallbackAppPath,
                     maxPixelSize: max(420, min(maxPx, 760)),
                     versionToken: artworkTaskID
                 )
@@ -399,6 +529,15 @@ struct GameCoverArtworkView: View {
                 if let onToggleFavorite {
                     Button(libraryGame.game.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
                         onToggleFavorite()
+                    }
+                }
+                if onChangeArtwork != nil || onRescrapeArtwork != nil {
+                    Divider()
+                    if let onChangeArtwork {
+                        Button("Change Artwork…") { onChangeArtwork() }
+                    }
+                    if let onRescrapeArtwork {
+                        Button("Refresh Artwork") { onRescrapeArtwork() }
                     }
                 }
                 if !libraryGame.isInstalled, let onHideGame {
@@ -478,6 +617,7 @@ struct LibraryGridView: View {
     @Bindable var appState: AppState
     @Binding var packedRows: [ShelfRow]
     let onOpenDetail: (LibraryGame) -> Void
+    var onChangeArtwork: ((LibraryGame) -> Void)? = nil
 
     nonisolated static let shelfSpacing: CGFloat = 18
     nonisolated static let horizontalPadding: CGFloat = 24
@@ -502,7 +642,7 @@ struct LibraryGridView: View {
             .compactMap { item -> String? in
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon] else { return nil }
                 if let w = record.width, let h = record.height, w > 0, h > 0 { return nil }
-                guard let path = LocalImageCache.resolveLocalPath(for: record) else { return nil }
+                guard let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory) else { return nil }
                 return "\(item.id)=\(path)#\(record.updatedAt.timeIntervalSince1970)"
             }
             .joined(separator: "|")
@@ -581,7 +721,7 @@ struct LibraryGridView: View {
             for item in displayedGames {
                 guard let record = item.artwork[.cover] ?? item.artwork[.icon],
                       record.width == nil || record.height == nil,
-                      let path = LocalImageCache.resolveLocalPath(for: record)
+                      let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory)
                 else { continue }
                 if let ratio = await LocalImageCache.shared.probeAspectRatioAsync(atPath: path) {
                     guard !Task.isCancelled else { return }
@@ -603,12 +743,19 @@ struct LibraryGridView: View {
                 width: entry.width,
                 height: artworkHeight,
                 isSelected: appState.selectedGameID == item.id,
+                cacheRoot: appState.paths.artworkCacheDirectory,
                 onOpenDetail: {
                     appState.selectedGameID = item.id
                     onOpenDetail(item)
                 },
                 onToggleFavorite: {
                     Task { await appState.toggleFavorite(gameID: item.id) }
+                },
+                onChangeArtwork: onChangeArtwork.map { handler in
+                    { handler(item) }
+                },
+                onRescrapeArtwork: {
+                    Task { _ = await appState.scrapeArtwork(for: item) }
                 },
                 onHideGame: {
                     Task { await appState.hideGame(gameID: item.id) }
@@ -673,6 +820,15 @@ struct LibraryGridView: View {
             Button(item.game.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
                 Task { await appState.toggleFavorite(gameID: item.id) }
             }
+            Divider()
+            if let onChangeArtwork {
+                Button("Change Artwork…") {
+                    onChangeArtwork(item)
+                }
+            }
+            Button("Refresh Artwork") {
+                Task { _ = await appState.scrapeArtwork(for: item) }
+            }
             if !item.isInstalled {
                 Divider()
                 Button("Remove from Library", role: .destructive) {
@@ -703,19 +859,19 @@ struct LibraryGridView: View {
         return parts.joined(separator: ", ")
     }
 
-    /// Pure in-memory aspect lookup: reads SQLite-persisted `width`/`height` first, then memory-cached
-    /// async probes — strictly zero synchronous disk I/O during layout.
+    /// Pure in-memory aspect lookup: reads SQLite-persisted `width`/`height` only when a displayable
+    /// local file actually exists for the record, then memory-cached async probes — strictly zero disk I/O.
     private func resolvedArtworkAspects(for games: [LibraryGame]) -> [String: Double] {
         var map: [String: Double] = [:]
         map.reserveCapacity(games.count)
         for item in games {
-            if let record = item.artwork[.cover] ?? item.artwork[.icon] {
+            if let record = item.artwork[.cover] ?? item.artwork[.icon],
+               let path = LocalImageCache.resolveLocalPath(for: record, cacheRoot: appState.paths.artworkCacheDirectory) {
                 if let w = record.width, let h = record.height, w > 0, h > 0 {
                     map[item.id] = Double(w) / Double(h)
                 } else if let probed = probedAspects[item.id] {
                     map[item.id] = probed
-                } else if let path = LocalImageCache.resolveLocalPath(for: record),
-                          let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
+                } else if let cached = LocalImageCache.shared.cachedAspectRatio(atPath: path) {
                     map[item.id] = cached
                 }
             }

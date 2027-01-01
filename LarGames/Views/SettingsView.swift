@@ -6,6 +6,7 @@ enum SettingsTab: Hashable {
     case display
     case library
     case appearance
+    case artwork
     case updates
 }
 
@@ -17,10 +18,26 @@ struct SettingsView: View {
     @State private var selectedTab: SettingsTab
     @State private var autoChecks: Bool = false
 
-    init(appState: AppState, appDelegate: AppDelegate, initialTab: SettingsTab = .display) {
+    // Inline credential editors (never persisted outside macOS Keychain!)
+    @State private var editingProvider: ArtworkProviderID?
+    @State private var credentialFieldA: String = ""
+    @State private var credentialFieldB: String = ""
+    @State private var credentialFieldC: String = ""
+    @State private var credentialFieldD: String = ""
+    @State private var credentialFeedback: String?
+    @State private var confirmingClearCache = false
+    @State private var cacheActionMessage: String?
+
+    init(
+        appState: AppState,
+        appDelegate: AppDelegate,
+        initialTab: SettingsTab = .display,
+        initialEditingProvider: ArtworkProviderID? = nil
+    ) {
         self.appState = appState
         self.appDelegate = appDelegate
         _selectedTab = State(initialValue: initialTab)
+        _editingProvider = State(initialValue: initialEditingProvider)
     }
 
     var body: some View {
@@ -37,15 +54,27 @@ struct SettingsView: View {
                 .tabItem { Label("Appearance", systemImage: "square.grid.2x2") }
                 .tag(SettingsTab.appearance)
 
+            artworkTab
+                .tabItem { Label("Artwork", systemImage: "photo.stack") }
+                .tag(SettingsTab.artwork)
+
             updatesTab
                 .tabItem { Label("Updates", systemImage: "arrow.triangle.2.circlepath") }
                 .tag(SettingsTab.updates)
         }
-        .frame(width: 690, height: 396)
+        .frame(width: 710, height: 620)
+        .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .onAppear {
             autoChecks = appDelegate.automaticallyChecksForUpdates
         }
+        .task(id: selectedTab) {
+            if selectedTab == .artwork {
+                await appState.refreshArtworkCacheUsage()
+            }
+        }
     }
+
+    // MARK: - Display Tab
 
     private var displayTab: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -85,6 +114,8 @@ struct SettingsView: View {
         }
         .padding(24)
     }
+
+    // MARK: - Library Tab
 
     private var libraryTab: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -154,12 +185,14 @@ struct SettingsView: View {
         .padding(24)
     }
 
+    // MARK: - Appearance Tab
+
     private var appearanceTab: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Library Grid Aspect Ratio")
+                Text("Library Shelf Layout")
                     .font(.headline)
-                Text("Display all covers in a uniform 2:3 poster grid or preserve each console's native box proportions.")
+                Text("Preserve each console's authentic box proportions in equal-height rows, or present every title in uniform 2:3 posters.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -170,14 +203,6 @@ struct SettingsView: View {
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .foregroundStyle(.secondary)
-                Text("Configurable artwork providers and custom per-game cover pickers are coming next.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
 
             Spacer()
         }
@@ -198,7 +223,6 @@ struct SettingsView: View {
                         .fill(Color.primary.opacity(0.04))
                     HStack(alignment: .bottom, spacing: 8) {
                         if mode == .nativeBoxShape {
-                            // Equal-row-height adaptive shelf preview: tall Switch, square GB, wide SNES — all exact same height!
                             miniCase(width: 28, height: 46, label: "NSW", fill: LarTheme.brandFill.opacity(0.92))
                             miniCase(width: 46, height: 46, label: "GB", fill: LarTheme.brandFill.opacity(0.74))
                             miniCase(width: 64, height: 46, label: "SNES", fill: LarTheme.brandFill.opacity(0.56))
@@ -259,6 +283,319 @@ struct SettingsView: View {
             .shadow(color: .black.opacity(0.14), radius: 2, y: 1)
     }
 
+    // MARK: - Artwork Tab (Providers, Keychain Credentials, Custom Console Art Pack, Local Cache)
+
+    private var artworkTab: some View {
+        let configs = appState.artworkProviderConfigs
+        return Form {
+            Section {
+                ForEach(Array(configs.enumerated()), id: \.element.id) { index, config in
+                    artworkProviderRow(config: config, index: index, total: configs.count)
+                }
+            } header: {
+                Text("Artwork Providers & Fallback Priority")
+            } footer: {
+                Text("Providers are queried top-to-bottom when fetching or refreshing artwork. API keys and logins are stored strictly in your macOS Keychain.")
+            }
+
+            Section("Custom Console Art Pack") {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(appState.customConsoleArtFolderPath == nil ? "Built-in Lar Hardware Silhouettes" : "Custom Folder Active")
+                            .font(.subheadline.weight(.medium))
+                        Text(appState.customConsoleArtFolderPath ?? "Optional local folder containing <system>.png console icons (e.g. gba.png, snes.png).")
+                            .font(appState.customConsoleArtFolderPath == nil ? .caption : .caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    if appState.customConsoleArtFolderPath != nil {
+                        Button("Reset") {
+                            appState.customConsoleArtFolderPath = nil
+                        }
+                        .controlSize(.small)
+                    }
+                    Button("Choose Folder…") {
+                        pickCustomConsoleArtFolder()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            Section("Local Artwork Cache") {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Automated Cache: \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) · Custom Overrides: \(AppState.formatByteCount(appState.artworkCustomOverrideBytes))")
+                                .font(.subheadline.weight(.medium))
+                            Text("Downsampled images stay strictly local (never synced to iCloud). Clearing removes automated cache while preserving custom overrides.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if appState.unhydratedRemoteArtworkCount > 0 {
+                            Button(appState.isHydratingArtwork ? "Downloading…" : "Re-download Missing (\(appState.unhydratedRemoteArtworkCount))") {
+                                Task {
+                                    let count = await appState.hydrateClearedRemoteArtwork()
+                                    cacheActionMessage = count > 0
+                                        ? "Re-downloaded \(count) cached artwork image\(count == 1 ? "" : "s")."
+                                        : "No remote artwork could be re-downloaded right now."
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(appState.isHydratingArtwork)
+                        }
+                        Button("Clear Automated Cache…") {
+                            confirmingClearCache = true
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.artworkAutomatedCacheBytes == 0)
+                    }
+
+                    if let cacheActionMessage {
+                        Text(cacheActionMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .confirmationDialog(
+            "Clear Automated Artwork Cache?",
+            isPresented: $confirmingClearCache,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Automated Cache", role: .destructive) {
+                Task {
+                    await appState.clearArtworkCache()
+                    cacheActionMessage = "Automated artwork cache cleared. Custom overrides were kept."
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes downsampled automated artwork from disk (\(AppState.formatByteCount(appState.artworkAutomatedCacheBytes))). Your custom overrides remain intact, and cleared remote artwork can be re-downloaded anytime.")
+        }
+    }
+
+    @ViewBuilder
+    private func artworkProviderRow(config: ArtworkProviderConfig, index: Int, total: Int) -> some View {
+        let providerID = config.providerID
+        let hasCreds = appState.hasCredentials(for: providerID)
+        let isEditing = editingProvider == providerID
+        let savedTextColor: Color = colorScheme == .dark ? .green : Color(red: 0.06, green: 0.44, blue: 0.18)
+        let requiredTextColor: Color = colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { config.isEnabled },
+                    set: { appState.toggleArtworkProvider(providerID, enabled: $0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(providerID.displayName)
+                                .font(.subheadline.weight(.medium))
+                            if providerID == .retroAchievements {
+                                Text(hasCreds ? "Connected" : "Coming Soon")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(hasCreds ? savedTextColor : .secondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill((hasCreds ? savedTextColor : Color.primary).opacity(colorScheme == .dark ? 0.18 : 0.09))
+                                    )
+                            } else if providerID.requiresCredentials {
+                                Text(hasCreds ? "Keychain Saved" : "Key Required")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(hasCreds ? savedTextColor : requiredTextColor)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule().fill((hasCreds ? savedTextColor : requiredTextColor).opacity(colorScheme == .dark ? 0.20 : 0.12))
+                                    )
+                            }
+                        }
+                        Text(providerID.subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                .toggleStyle(.checkbox)
+
+                Spacer(minLength: 8)
+
+                if providerID.requiresCredentials && providerID != .retroAchievements {
+                    Button(isEditing ? "Close" : (hasCreds ? "Manage Key" : "Sign In…")) {
+                        if isEditing {
+                            closeCredentialEditor()
+                        } else {
+                            editingProvider = providerID
+                            credentialFieldA = ""
+                            credentialFieldB = ""
+                            credentialFieldC = ""
+                            credentialFieldD = ""
+                            credentialFeedback = nil
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 4) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            appState.moveArtworkProvider(providerID, offset: -1)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(index == 0)
+                    .help("Move up in priority")
+
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            appState.moveArtworkProvider(providerID, offset: 1)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(index == total - 1)
+                    .help("Move down in priority")
+                }
+            }
+
+            if isEditing {
+                credentialEditor(for: providerID, hasCreds: hasCreds)
+            }
+        }
+        .padding(.vertical, 1)
+    }
+
+    private func closeCredentialEditor() {
+        editingProvider = nil
+        credentialFieldA = ""
+        credentialFieldB = ""
+        credentialFieldC = ""
+        credentialFieldD = ""
+        credentialFeedback = nil
+    }
+
+    private func credentialEditor(for providerID: ArtworkProviderID, hasCreds: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch providerID {
+            case .steamGridDB:
+                SecureField("SteamGridDB API Key", text: $credentialFieldA)
+                    .textFieldStyle(.roundedBorder)
+            case .screenScraper:
+                TextField("ScreenScraper Developer ID", text: $credentialFieldA)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("ScreenScraper Developer Password", text: $credentialFieldB)
+                    .textFieldStyle(.roundedBorder)
+                TextField("ScreenScraper Username", text: $credentialFieldC)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("ScreenScraper Password", text: $credentialFieldD)
+                    .textFieldStyle(.roundedBorder)
+            case .igdb:
+                TextField("Twitch Client ID", text: $credentialFieldA)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Twitch Client Secret", text: $credentialFieldB)
+                    .textFieldStyle(.roundedBorder)
+            default:
+                EmptyView()
+            }
+
+            if let credentialFeedback {
+                Text(credentialFeedback)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0))
+            }
+
+            HStack(spacing: 8) {
+                Button("Save to Keychain") {
+                    saveCredentials(for: providerID)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .controlSize(.small)
+
+                if hasCreds {
+                    Button("Remove Saved Key", role: .destructive) {
+                        clearCredentials(for: providerID)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+    }
+
+    private func saveCredentials(for providerID: ArtworkProviderID) {
+        credentialFeedback = nil
+        let pairs: [(account: String, value: String)] = switch providerID {
+        case .steamGridDB:
+            [(KeychainAccount.steamGridDBAPIKey, credentialFieldA)]
+        case .screenScraper:
+            [
+                (KeychainAccount.screenScraperDevID, credentialFieldA),
+                (KeychainAccount.screenScraperDevPassword, credentialFieldB),
+                (KeychainAccount.screenScraperUsername, credentialFieldC),
+                (KeychainAccount.screenScraperPassword, credentialFieldD),
+            ]
+        case .igdb:
+            [
+                (KeychainAccount.igdbClientID, credentialFieldA),
+                (KeychainAccount.igdbClientSecret, credentialFieldB),
+            ]
+        default:
+            []
+        }
+
+        if let err = appState.saveSecrets(pairs) {
+            credentialFeedback = err
+            return
+        }
+        appState.toggleArtworkProvider(providerID, enabled: true)
+        closeCredentialEditor()
+    }
+
+    private func clearCredentials(for providerID: ArtworkProviderID) {
+        let accounts: [String] = switch providerID {
+        case .steamGridDB: [KeychainAccount.steamGridDBAPIKey]
+        case .screenScraper: [
+            KeychainAccount.screenScraperDevID,
+            KeychainAccount.screenScraperDevPassword,
+            KeychainAccount.screenScraperUsername,
+            KeychainAccount.screenScraperPassword,
+        ]
+        case .igdb: [KeychainAccount.igdbClientID, KeychainAccount.igdbClientSecret]
+        default: []
+        }
+        if let err = appState.deleteSecrets(forAccounts: accounts) {
+            credentialFeedback = err
+        } else {
+            closeCredentialEditor()
+        }
+    }
+
+    // MARK: - Updates Tab
+
     private var updatesTab: some View {
         Form {
             Section("Application Updates (Sparkle 2)") {
@@ -291,6 +628,17 @@ struct SettingsView: View {
         panel.prompt = "Add Folder"
         if panel.runModal() == .OK, let url = panel.url {
             Task { await appState.addFolder(url: url, kind: kind) }
+        }
+    }
+
+    private func pickCustomConsoleArtFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Select Art Pack Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            appState.customConsoleArtFolderPath = url.path
         }
     }
 }

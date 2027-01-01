@@ -17,6 +17,7 @@ struct GameDetailView: View {
     @State private var coverImage: NSImage?
     @State private var logoImage: NSImage?
     @State private var showingOverrides = false
+    @State private var showingArtworkPicker = false
     @State private var launchNote: String?
 
     private var accentColor: Color {
@@ -32,24 +33,24 @@ struct GameDetailView: View {
     }
 
     private var heroArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.hero], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var coverArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover])
-            ?? LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.cover], cacheRoot: appState.paths.artworkCacheDirectory)
+            ?? LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.icon], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var logoArtworkPath: String? {
-        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.logo])
+        LocalImageCache.resolveLocalPath(for: libraryGame.artwork[.logo], cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
     private var artworkTaskID: String {
         let heroTs = libraryGame.artwork[.hero]?.updatedAt.timeIntervalSince1970 ?? 0
-        let coverRecord = libraryGame.artwork[.cover] ?? libraryGame.artwork[.icon]
-        let coverTs = coverRecord?.updatedAt.timeIntervalSince1970 ?? 0
+        let coverTs = libraryGame.artwork[.cover]?.updatedAt.timeIntervalSince1970 ?? 0
+        let iconTs = libraryGame.artwork[.icon]?.updatedAt.timeIntervalSince1970 ?? 0
         let logoTs = libraryGame.artwork[.logo]?.updatedAt.timeIntervalSince1970 ?? 0
-        return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(coverArtworkPath ?? "")|\(coverTs)|\(logoArtworkPath ?? "")|\(logoTs)"
+        return "\(libraryGame.id)|\(heroArtworkPath ?? "")|\(heroTs)|\(coverArtworkPath ?? "")|\(coverTs)|\(iconTs)|\(logoArtworkPath ?? "")|\(logoTs)"
     }
 
     var body: some View {
@@ -77,6 +78,9 @@ struct GameDetailView: View {
         }
         .ignoresSafeArea(.container, edges: .top)
         .modifier(SoftTopScrollEdgeEffect())
+        .sheet(isPresented: $showingArtworkPicker) {
+            ChangeArtworkSheet(appState: appState, libraryGame: libraryGame)
+        }
         .sheet(isPresented: $showingOverrides) {
             GameOverridesSheet(
                 libraryGame: libraryGame,
@@ -108,18 +112,35 @@ struct GameDetailView: View {
             heroImage = nil
             coverImage = nil
             logoImage = nil
-            if let heroPath = heroArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: heroPath, maxPixelSize: 1600, versionToken: artworkTaskID)
+            let cacheRoot = appState.paths.artworkCacheDirectory
+            if libraryGame.artwork[.hero] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.hero],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 1600,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 heroImage = loaded
             }
-            if let coverPath = coverArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: coverPath, maxPixelSize: 720, versionToken: artworkTaskID)
+            if libraryGame.artwork[.cover] != nil || libraryGame.artwork[.icon] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.cover],
+                    secondaryRecord: libraryGame.artwork[.icon],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 720,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 coverImage = loaded
             }
-            if let logoPath = logoArtworkPath {
-                let loaded = await LocalImageCache.shared.loadThumbnail(atPath: logoPath, maxPixelSize: 640, versionToken: artworkTaskID)
+            if libraryGame.artwork[.logo] != nil {
+                let loaded = await LocalImageCache.shared.loadArtworkThumbnail(
+                    for: libraryGame.artwork[.logo],
+                    cacheRoot: cacheRoot,
+                    maxPixelSize: 640,
+                    versionToken: artworkTaskID
+                )
                 guard !Task.isCancelled else { return }
                 logoImage = loaded
             }
@@ -215,7 +236,8 @@ struct GameDetailView: View {
                             PlatformGlyphView(
                                 system: libraryGame.game.platformSystem,
                                 size: 156,
-                                color: .white.opacity(0.11)
+                                color: .white.opacity(0.11),
+                                allowCustomPack: false
                             )
                             .padding(.trailing, 54)
                             .padding(.bottom, 14)
@@ -344,7 +366,8 @@ struct GameDetailView: View {
                     libraryGame: libraryGame,
                     width: cardWidth,
                     height: cardHeight,
-                    isSelected: false
+                    isSelected: false,
+                    cacheRoot: appState.paths.artworkCacheDirectory
                 )
                 .shadow(color: palette.glow.opacity(0.22), radius: 14, y: 6)
 
@@ -364,10 +387,19 @@ struct GameDetailView: View {
                         }
                     }
 
-                    Text(libraryGame.game.title)
-                        .font(.system(size: 34, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
+                    if let logoImage {
+                        Image(nsImage: logoImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: 320, maxHeight: 68, alignment: .leading)
+                            .shadow(color: .black.opacity(0.16), radius: 4, y: 1)
+                    } else {
+                        Text(libraryGame.game.title)
+                            .font(.system(size: 34, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                    }
 
                     Text(heroFactsLine)
                         .font(.callout)
@@ -397,78 +429,124 @@ struct GameDetailView: View {
         let secondaryStroke: Color = isOverDarkHero ? .white.opacity(0.22) : Color.primary.opacity(0.12)
         let secondaryText: Color = isOverDarkHero ? .white : .primary
 
-        return HStack(spacing: 10) {
-            Button(action: triggerPrimaryAction) {
-                Label(
-                    libraryGame.isInstalled ? "Play" : "Install",
-                    systemImage: libraryGame.isInstalled ? "play.fill" : "arrow.down.circle"
-                )
-                .font(.headline)
-                .foregroundStyle(.white)
-                .padding(.horizontal, 24)
-                .frame(height: 36)
-                .background(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(LarTheme.brandFill)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
-                )
-                .shadow(color: LarTheme.brandFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
-            }
-            .buttonStyle(.plain)
+        let playButton = Button(action: triggerPrimaryAction) {
+            Label(
+                libraryGame.isInstalled ? "Play" : "Install",
+                systemImage: libraryGame.isInstalled ? "play.fill" : "arrow.down.circle"
+            )
+            .font(.headline)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(.white)
+            .padding(.horizontal, 24)
+            .frame(height: 36)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(LarTheme.brandFill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(.white.opacity(0.22), lineWidth: 0.75)
+            )
+            .shadow(color: LarTheme.brandFill.opacity(isOverDarkHero ? 0.52 : 0.30), radius: 10, y: 3)
+        }
+        .buttonStyle(.plain)
 
-            Button {
-                Task { await appState.toggleFavorite(gameID: libraryGame.id) }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: libraryGame.game.isFavorite ? "star.fill" : "star")
-                        .foregroundStyle(libraryGame.game.isFavorite ? Color.yellow : secondaryText)
-                    Text(libraryGame.game.isFavorite ? "Favorited" : "Favorite")
-                        .foregroundStyle(secondaryText)
-                }
+        let favoriteButton = Button {
+            Task { await appState.toggleFavorite(gameID: libraryGame.id) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: libraryGame.game.isFavorite ? "star.fill" : "star")
+                    .foregroundStyle(libraryGame.game.isFavorite ? Color.yellow : secondaryText)
+                Text(libraryGame.game.isFavorite ? "Favorited" : "Favorite")
+                    .foregroundStyle(secondaryText)
+            }
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+
+        let artworkButton = Button {
+            showingArtworkPicker = true
+        } label: {
+            Label("Change Artwork…", systemImage: "photo.on.rectangle.angled")
                 .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(secondaryText)
                 .padding(.horizontal, 14)
                 .frame(height: 36)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                showingOverrides = true
-            } label: {
-                Label("Game Options…", systemImage: "slider.horizontal.3")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(secondaryText)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
-            }
-            .buttonStyle(.plain)
-
-            if !libraryGame.isInstalled {
-                Button(role: .destructive) {
-                    Task {
-                        await appState.hideGame(gameID: libraryGame.id)
-                        onBack()
-                    }
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(secondaryText.opacity(0.9))
-                        .frame(width: 36, height: 36)
-                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
-                }
-                .buttonStyle(.plain)
-                .help("Remove from Library")
-            }
-
-            Spacer(minLength: 0)
         }
+        .buttonStyle(.plain)
+
+        let optionsButton = Button {
+            showingOverrides = true
+        } label: {
+            Label("Game Options…", systemImage: "slider.horizontal.3")
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(secondaryText)
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                playButton
+                favoriteButton
+                artworkButton
+                optionsButton
+                if !libraryGame.isInstalled {
+                    removeActionButton(secondaryBg: secondaryBg, secondaryStroke: secondaryStroke, secondaryText: secondaryText)
+                }
+                Spacer(minLength: 0)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    playButton
+                    favoriteButton
+                    if !libraryGame.isInstalled {
+                        removeActionButton(secondaryBg: secondaryBg, secondaryStroke: secondaryStroke, secondaryText: secondaryText)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 10) {
+                    artworkButton
+                    optionsButton
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
+    private func removeActionButton(secondaryBg: Color, secondaryStroke: Color, secondaryText: Color) -> some View {
+        Button(role: .destructive) {
+            Task {
+                await appState.hideGame(gameID: libraryGame.id)
+                onBack()
+            }
+        } label: {
+            Image(systemName: "trash")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(secondaryText.opacity(0.9))
+                .frame(width: 36, height: 36)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(secondaryBg))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(secondaryStroke, lineWidth: 0.75))
+        }
+        .buttonStyle(.plain)
+        .help("Remove from Library")
     }
 
     private func launchNoteBanner(_ note: String) -> some View {
