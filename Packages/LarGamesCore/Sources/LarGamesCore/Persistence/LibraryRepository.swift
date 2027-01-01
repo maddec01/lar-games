@@ -638,16 +638,27 @@ public actor LibraryRepository {
                 """
                 SELECT g.*,
                        COALESCE(ps.total_seconds, 0) AS derived_playtime_seconds,
+                       COALESCE(ps_post.post_seconds, 0) AS post_steam_sync_seconds,
                        ps.last_played_at AS derived_last_played_at
                 FROM games g
                 LEFT JOIN (
                     SELECT game_id,
                            SUM(duration_seconds) AS total_seconds,
-                           MAX(COALESCE(ended_at, started_at)) AS last_played_at
+                           MAX(CASE WHEN status IN ('running', 'completed') OR duration_seconds > 0 THEN COALESCE(ended_at, started_at) END) AS last_played_at
                     FROM play_sessions
                     WHERE deleted_at IS NULL
                     GROUP BY game_id
                 ) ps ON ps.game_id = g.id
+                LEFT JOIN (
+                    SELECT s.game_id,
+                           SUM(s.duration_seconds) AS post_seconds
+                    FROM play_sessions s
+                    JOIN games gg ON gg.id = s.game_id
+                    WHERE s.deleted_at IS NULL
+                      AND gg.steam_playtime_synced_at IS NOT NULL
+                      AND COALESCE(s.ended_at, s.started_at) > gg.steam_playtime_synced_at
+                    GROUP BY s.game_id
+                ) ps_post ON ps_post.game_id = g.id
                 WHERE g.deleted_at IS NULL
                 ORDER BY g.title COLLATE NOCASE ASC;
                 """
@@ -678,14 +689,24 @@ public actor LibraryRepository {
             return gameRows.compactMap { row -> LibraryGame? in
                 guard let game = Self.parseGame(row) else { return nil }
                 let playtime = row.int("derived_playtime_seconds") ?? 0
-                let lastPlayed = row.double("derived_last_played_at").map { Date(timeIntervalSince1970: $0) }
+                let postSteamPlaytime = row.int("post_steam_sync_seconds") ?? 0
+                let sessionLastPlayed = row.double("derived_last_played_at").map { Date(timeIntervalSince1970: $0) }
+                let effectiveLastPlayed: Date? = {
+                    switch (sessionLastPlayed, game.steamLastPlayedAt) {
+                    case let (a?, b?): return max(a, b)
+                    case let (a?, nil): return a
+                    case let (nil, b?): return b
+                    case (nil, nil): return nil
+                    }
+                }()
                 return LibraryGame(
                     game: game,
                     installations: installsByGame[game.id] ?? [],
                     override: overridesByGame[game.id],
                     artwork: artworkByGame[game.id] ?? [:],
                     totalPlaytimeSeconds: playtime,
-                    lastPlayedAt: lastPlayed
+                    postSteamSyncPlaytimeSeconds: postSteamPlaytime,
+                    lastPlayedAt: effectiveLastPlayed
                 )
             }
         }
@@ -1227,30 +1248,146 @@ public actor LibraryRepository {
         )
     }
 
-    /// Upserts owned uninstalled Steam games from `IPlayerService/GetOwnedGames` without overwriting
-    /// local installations, favorites, or user overrides.
-    public func upsertOwnedSteamGames(_ ownedGames: [SteamOwnedGame], now: Date = Date()) async throws {
-        guard !ownedGames.isEmpty else { return }
+    /// Upserts owned Steam games from `IPlayerService/GetOwnedGames` for `accountID`, persisting
+    /// Steam playtime baselines, `rtime_last_played`, and account ownership without overwriting
+    /// local installations, favorites, or user overrides. When switching accounts, prunes uninstalled
+    /// Steam catalog entries that belonged strictly to a different Steam account.
+    public func upsertOwnedSteamGames(
+        _ ownedGames: [SteamOwnedGame],
+        accountID: String? = nil,
+        now: Date = Date()
+    ) async throws {
         let ts = now.timeIntervalSince1970
         let devID = self.deviceID
+        let normalizedAccount = accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeAccount: String? = (normalizedAccount?.isEmpty == false) ? normalizedAccount : nil
+        let syncedAppIDs = Set(ownedGames.map(\.appID))
+
         try await database.inTransaction { tx in
+            // If we know the active Steam account, prune uninstalled Steam catalog entries owned by a
+            // different account (or removed from this account's owned list) ONLY when they have zero
+            // durable user data (installations, favorites, sessions, overrides, custom artwork, or save snapshots).
+            if let activeAccount {
+                let candidateRows = try tx.query(
+                    """
+                    SELECT g.id, g.steam_app_id, g.steam_owner_account_id
+                    FROM games g
+                    WHERE g.source = 'steam'
+                      AND g.deleted_at IS NULL
+                      AND g.is_favorite = 0
+                      AND NOT EXISTS (SELECT 1 FROM game_installations gi WHERE gi.game_id = g.id)
+                      AND NOT EXISTS (SELECT 1 FROM play_sessions ps WHERE ps.game_id = g.id AND ps.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_overrides go WHERE go.game_id = g.id AND go.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_artwork ga WHERE ga.game_id = g.id AND ga.is_user_override = 1)
+                      AND NOT EXISTS (SELECT 1 FROM save_snapshots ss WHERE ss.game_id = g.id AND ss.deleted_at IS NULL);
+                    """
+                )
+                for row in candidateRows {
+                    guard let gid = row.string("id") else { continue }
+                    let owner = row.string("steam_owner_account_id")
+                    let appID = row.int("steam_app_id")
+                    if let owner, owner != activeAccount {
+                        try tx.execute("DELETE FROM games WHERE id = ?;", parameters: [.text(gid)])
+                    } else if let appID, !ownedGames.isEmpty, !syncedAppIDs.contains(appID), owner == activeAccount {
+                        try tx.execute("DELETE FROM games WHERE id = ?;", parameters: [.text(gid)])
+                    }
+                }
+                // For preserved Steam games (installed/favorited/snapshots/custom art) previously linked
+                // to a DIFFERENT Steam account, clear that other account's remote playtime & last-played metadata
+                // while preserving all local sessions, artwork, and snapshots intact!
+                try tx.execute(
+                    """
+                    UPDATE games
+                    SET steam_playtime_seconds = NULL,
+                        steam_last_played_at = NULL,
+                        steam_owner_account_id = NULL,
+                        steam_playtime_synced_at = NULL,
+                        updated_at = ?, revision = revision + 1, device_id = ?
+                    WHERE source = 'steam'
+                      AND steam_owner_account_id IS NOT NULL
+                      AND steam_owner_account_id != ?;
+                    """,
+                    parameters: [.real(ts), .text(devID), .text(activeAccount)]
+                )
+            }
+
             for item in ownedGames {
                 let canonicalKey = "steam:\(item.appID)"
+                let incomingLastPlayed = item.lastPlayedAt?.timeIntervalSince1970
                 let existing = try tx.query(
-                    "SELECT id, steam_playtime_seconds FROM games WHERE canonical_key = ?;",
+                    """
+                    SELECT id, steam_playtime_seconds, steam_last_played_at, steam_owner_account_id, steam_playtime_synced_at
+                    FROM games WHERE canonical_key = ?;
+                    """,
                     parameters: [.text(canonicalKey)]
                 ).first
                 if let existing, let gameID = existing.string("id") {
                     let prevPlaytime = existing.int("steam_playtime_seconds")
-                    if prevPlaytime != item.playtimeSeconds {
+                    let prevLastPlayed = existing.double("steam_last_played_at")
+                    let prevOwner = existing.string("steam_owner_account_id")
+                    let prevSyncedAt = existing.double("steam_playtime_synced_at")
+                    let sameOwner = (activeAccount == nil || prevOwner == nil || prevOwner == activeAccount)
+                    let effectiveLastPlayed: Double? = {
+                        if !sameOwner {
+                            return incomingLastPlayed
+                        }
+                        switch (prevLastPlayed, incomingLastPlayed) {
+                        case let (a?, b?): return max(a, b)
+                        case let (nil, b?): return b
+                        case let (a?, nil): return a
+                        case (nil, nil): return nil
+                        }
+                    }()
+                    // Only advance `steam_playtime_seconds` & `steam_playtime_synced_at` when:
+                    //   (a) this is the first Steam playtime sync or an account switch, OR
+                    //   (b) Steam playtime strictly increased AND has caught up to all local sessions
+                    //       recorded since `prevSyncedAt` (`item.playtimeSeconds >= prevPlaytime + postSyncLocal`).
+                    // On unchanged syncs OR partial catch-ups (`prevPlaytime < item < prevPlaytime + postSyncLocal`),
+                    // keep the existing baseline & watermark so displayed total neither regresses nor double-counts!
+                    let effectiveSteamPlaytime: Int
+                    let effectiveSyncedAt: Double
+                    if sameOwner, let prevPlaytime, let prevSyncedAt {
+                        let postSyncLocal = try tx.query(
+                            """
+                            SELECT COALESCE(SUM(duration_seconds), 0) AS post_seconds
+                            FROM play_sessions
+                            WHERE game_id = ?
+                              AND deleted_at IS NULL
+                              AND COALESCE(ended_at, started_at) > ?;
+                            """,
+                            parameters: [.text(gameID), .real(prevSyncedAt)]
+                        ).first?.int("post_seconds") ?? 0
+                        if item.playtimeSeconds > prevPlaytime && item.playtimeSeconds >= prevPlaytime + postSyncLocal {
+                            effectiveSteamPlaytime = item.playtimeSeconds
+                            effectiveSyncedAt = ts
+                        } else {
+                            effectiveSteamPlaytime = prevPlaytime
+                            effectiveSyncedAt = prevSyncedAt
+                        }
+                    } else {
+                        effectiveSteamPlaytime = item.playtimeSeconds
+                        effectiveSyncedAt = ts
+                    }
+                    let changed = prevPlaytime != effectiveSteamPlaytime
+                        || prevLastPlayed != effectiveLastPlayed
+                        || (activeAccount != nil && prevOwner != activeAccount)
+                        || prevSyncedAt != effectiveSyncedAt
+                    if changed {
                         try tx.execute(
                             """
                             UPDATE games
-                            SET steam_playtime_seconds = ?, updated_at = ?, revision = revision + 1, device_id = ?
+                            SET steam_playtime_seconds = ?,
+                                steam_last_played_at = ?,
+                                steam_owner_account_id = COALESCE(?, steam_owner_account_id),
+                                steam_playtime_synced_at = ?,
+                                updated_at = ?, revision = revision + 1, device_id = ?
                             WHERE id = ?;
                             """,
                             parameters: [
-                                .integer(Int64(item.playtimeSeconds)),
+                                .integer(Int64(effectiveSteamPlaytime)),
+                                effectiveLastPlayed.map(SQLiteValue.real) ?? .null,
+                                activeAccount.map(SQLiteValue.text) ?? .null,
+                                .real(effectiveSyncedAt),
                                 .real(ts),
                                 .text(devID),
                                 .text(gameID),
@@ -1264,8 +1401,9 @@ public actor LibraryRepository {
                         INSERT INTO games (
                             id, sync_id, canonical_key, title, source, platform_system,
                             steam_app_id, supported_builds_json, is_favorite, preferred_build,
-                            steam_playtime_seconds, updated_at, deleted_at, revision, device_id
-                        ) VALUES (?, ?, ?, ?, 'steam', 'windows', ?, '[]', 0, 'auto', ?, ?, NULL, 1, ?);
+                            steam_playtime_seconds, steam_last_played_at, steam_owner_account_id,
+                            steam_playtime_synced_at, updated_at, deleted_at, revision, device_id
+                        ) VALUES (?, ?, ?, ?, 'steam', 'windows', ?, '[]', 0, 'auto', ?, ?, ?, ?, ?, NULL, 1, ?);
                         """,
                         parameters: [
                             .text(UUID().uuidString.lowercased()),
@@ -1274,11 +1412,81 @@ public actor LibraryRepository {
                             .text(item.title),
                             .integer(Int64(item.appID)),
                             .integer(Int64(item.playtimeSeconds)),
+                            incomingLastPlayed.map(SQLiteValue.real) ?? .null,
+                            activeAccount.map(SQLiteValue.text) ?? .null,
+                            .real(ts),
                             .real(ts),
                             .text(devID),
                         ]
                     )
                 }
+            }
+        }
+    }
+
+    /// Removes uninstalled Steam catalog rows with zero durable user data (installations, favorites,
+    /// sessions, overrides, custom artwork, or Save Vault snapshots) after signing out of Steam, and clears
+    /// remote Steam account playtime/last-played metadata from preserved titles so no private account data remains.
+    public func clearUninstalledOwnedSteamGames(forAccountID accountID: String? = nil, now: Date = Date()) async throws {
+        let trimmed = accountID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ts = now.timeIntervalSince1970
+        let devID = self.deviceID
+        try await database.inTransaction { tx in
+            if let trimmed, !trimmed.isEmpty {
+                try tx.execute(
+                    """
+                    DELETE FROM games
+                    WHERE source = 'steam'
+                      AND deleted_at IS NULL
+                      AND (steam_owner_account_id = ? OR steam_owner_account_id IS NULL)
+                      AND is_favorite = 0
+                      AND NOT EXISTS (SELECT 1 FROM game_installations gi WHERE gi.game_id = games.id)
+                      AND NOT EXISTS (SELECT 1 FROM play_sessions ps WHERE ps.game_id = games.id AND ps.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_overrides go WHERE go.game_id = games.id AND go.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_artwork ga WHERE ga.game_id = games.id AND ga.is_user_override = 1)
+                      AND NOT EXISTS (SELECT 1 FROM save_snapshots ss WHERE ss.game_id = games.id AND ss.deleted_at IS NULL);
+                    """,
+                    parameters: [.text(trimmed)]
+                )
+                try tx.execute(
+                    """
+                    UPDATE games
+                    SET steam_playtime_seconds = NULL,
+                        steam_last_played_at = NULL,
+                        steam_owner_account_id = NULL,
+                        steam_playtime_synced_at = NULL,
+                        updated_at = ?, revision = revision + 1, device_id = ?
+                    WHERE source = 'steam'
+                      AND (steam_owner_account_id = ? OR steam_owner_account_id IS NULL);
+                    """,
+                    parameters: [.real(ts), .text(devID), .text(trimmed)]
+                )
+            } else {
+                try tx.execute(
+                    """
+                    DELETE FROM games
+                    WHERE source = 'steam'
+                      AND deleted_at IS NULL
+                      AND is_favorite = 0
+                      AND NOT EXISTS (SELECT 1 FROM game_installations gi WHERE gi.game_id = games.id)
+                      AND NOT EXISTS (SELECT 1 FROM play_sessions ps WHERE ps.game_id = games.id AND ps.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_overrides go WHERE go.game_id = games.id AND go.deleted_at IS NULL)
+                      AND NOT EXISTS (SELECT 1 FROM game_artwork ga WHERE ga.game_id = games.id AND ga.is_user_override = 1)
+                      AND NOT EXISTS (SELECT 1 FROM save_snapshots ss WHERE ss.game_id = games.id AND ss.deleted_at IS NULL);
+                    """
+                )
+                try tx.execute(
+                    """
+                    UPDATE games
+                    SET steam_playtime_seconds = NULL,
+                        steam_last_played_at = NULL,
+                        steam_owner_account_id = NULL,
+                        steam_playtime_synced_at = NULL,
+                        updated_at = ?, revision = revision + 1, device_id = ?
+                    WHERE source = 'steam';
+                    """,
+                    parameters: [.real(ts), .text(devID)]
+                )
             }
         }
     }
@@ -1770,6 +1978,9 @@ public actor LibraryRepository {
             isFavorite: row.bool("is_favorite"),
             preferredBuild: row.string("preferred_build").flatMap(PreferredBuild.init(rawValue:)) ?? .auto,
             steamPlaytimeSeconds: row.int("steam_playtime_seconds"),
+            steamLastPlayedAt: row.double("steam_last_played_at").map { Date(timeIntervalSince1970: $0) },
+            steamOwnerAccountID: row.string("steam_owner_account_id"),
+            steamPlaytimeSyncedAt: row.double("steam_playtime_synced_at").map { Date(timeIntervalSince1970: $0) },
             updatedAt: Date(timeIntervalSince1970: updatedAt),
             deletedAt: row.double("deleted_at").map { Date(timeIntervalSince1970: $0) },
             revision: row.int("revision") ?? 1,
@@ -1880,8 +2091,16 @@ public actor LibraryRepository {
                 if let existing, let existingID = existing.string("id") {
                     let prevUnlocked = existing.double("unlocked_at")
                     let prevHardcore = existing.double("hardcore_unlocked_at")
-                    let newUnlocked = rec.unlockedAt?.timeIntervalSince1970 ?? prevUnlocked
-                    let newHardcore = rec.hardcoreUnlockedAt?.timeIntervalSince1970 ?? prevHardcore
+                    func mergeTimestamp(previous: Double?, incoming: Double?) -> Double? {
+                        guard let incoming else { return previous }
+                        // Never overwrite an accurate prior earn timestamp (> 1000) with a token-only sentinel (<= 1000).
+                        if let previous, previous > 1000, incoming <= 1000 {
+                            return previous
+                        }
+                        return incoming
+                    }
+                    let newUnlocked = mergeTimestamp(previous: prevUnlocked, incoming: rec.unlockedAt?.timeIntervalSince1970)
+                    let newHardcore = mergeTimestamp(previous: prevHardcore, incoming: rec.hardcoreUnlockedAt?.timeIntervalSince1970)
                     let changed = existing.string("title") != rec.title
                         || existing.string("description") != rec.description
                         || existing.string("icon_url") != rec.iconURL
@@ -1990,6 +2209,27 @@ public actor LibraryRepository {
             params.append(.text(r))
         }
         return (" AND (" + parts.joined(separator: " OR ") + ")", params)
+    }
+
+    public func fetchAchievements(
+        forGameID gameID: String,
+        steamAccountID: String? = nil,
+        raAccountID: String? = nil
+    ) async throws -> [AchievementRecord] {
+        let scope = Self.buildAccountScopeClause(alias: "", steamAccountID: steamAccountID, raAccountID: raAccountID)
+        let rows = try await database.query(
+            """
+            SELECT *
+            FROM achievements
+            WHERE game_id = ? AND deleted_at IS NULL\(scope.clause)
+            ORDER BY
+                CASE WHEN hardcore_unlocked_at IS NOT NULL THEN 0 WHEN unlocked_at IS NOT NULL THEN 1 ELSE 2 END ASC,
+                MAX(COALESCE(hardcore_unlocked_at, 0), COALESCE(unlocked_at, 0)) DESC,
+                title ASC;
+            """,
+            parameters: [.text(gameID)] + scope.params
+        )
+        return rows.compactMap(Self.parseAchievement)
     }
 
     public func fetchUnifiedAchievementFeed(

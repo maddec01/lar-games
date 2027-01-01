@@ -354,8 +354,11 @@ public actor ArtworkManager {
                     skippedOverrides.append(slot)
                     continue
                 }
-                if !overwriteNonUser && existing.localCachePath != nil {
-                    continue
+                if !overwriteNonUser, let rel = existing.localCachePath, !rel.isEmpty {
+                    let abs = cache.rootDirectory.appendingPathComponent(rel).path
+                    if FileManager.default.fileExists(atPath: abs) {
+                        continue
+                    }
                 }
             }
 
