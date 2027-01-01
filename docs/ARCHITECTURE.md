@@ -276,11 +276,11 @@ Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approxima
 | Runner | Desktop Window | Fullscreen + Menu Bar | Couch Fullscreen |
 | --- | --- | --- | --- |
 | **RetroArch** | Supported (`video_fullscreen="false"`) | Approximate (windowed-maximized below menu bar via `video_fullscreen="false"` + explicit `video_windowed_position_*`/`video_window_custom_size_*`, because upstream macOS `ui_cocoa.m` enters a native fullscreen Space whenever `video_fullscreen="true"`) | Supported (`video_fullscreen="true"`) |
-| **Dolphin** | Supported (`Fullscreen=False`) | Approximate (sized windowed frame below menu bar, because Qt's `showFullScreen()` enters a macOS Space even with `BorderlessFullscreen=True`) | Supported (`Fullscreen=True`) |
-| **PPSSPP** | Supported (windowed) | Approximate (windowed fallback; PPSSPP CLI only exposes windowed vs `--fullscreen`) | Supported (`--fullscreen`) |
-| **Windows Proton/FEX** | Supported (windowed / Wine desktop) | Approximate until live-verified in PR 4 (Wine virtual desktop / borderless sized below menu bar) | Supported (fullscreen) |
-| **Native macOS** | Supported (app default) | Approximate (best-effort CLI/config + optional Accessibility `AXUIElement` positioning below menu bar when permission is granted; graceful fallback when ungranted) | Approximate (best-effort CLI/config or app fullscreen) |
-| **Switch (detected)** | Supported (windowed) | Approximate (windowed fallback) | Supported (`--fullscreen`) |
+| **Dolphin** | Supported (`Fullscreen=False`) | Approximate (sized windowed frame below menu bar via `RenderWindowXPos`/`YPos`/`Width`/`Height`, because Qt's `showFullScreen()` enters a macOS Space even with `BorderlessFullscreen=True`) | Supported (`Fullscreen=True`) |
+| **PPSSPP** | Supported (`--windowed`) | Approximate (windowed sized below menu bar via `--windowed --xres <W> --yres <H>`) | Supported (`--fullscreen`) |
+| **Windows Proton/FEX** | Approximate (games control their own windowing inside the ARM64 Wine runtime) | Approximate (games manage their own borderless/windowed presentation inside the ARM64 Wine runtime; configure in-game) | Approximate (games manage their own fullscreen presentation inside the ARM64 Wine runtime; configure in-game) |
+| **Native macOS** | Approximate (native macOS apps control their own windowing) | Approximate (native macOS apps control their own windowing; configure in-game) | Approximate (native macOS apps control their own fullscreen mode; toggle in-game) |
+| **Switch (detected)** | Approximate (launches without `--fullscreen`; emulator remembers its own windowing preference) | Approximate (launches without `--fullscreen` so the menu bar stays reachable) | Supported (`--fullscreen`) |
 
 `LaunchPlan` returns `requestedDisplayPolicy`, `effectiveDisplayPolicy`, `displayPolicySupport`, and a concise `displayPolicyNote`. Settings displays **interactive visual previews** of all three modes on a Mac display, and the Game Detail view transparently surfaces any runner approximation/fallback before launch.
 

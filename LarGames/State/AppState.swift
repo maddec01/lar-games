@@ -80,6 +80,14 @@ extension PlatformSystem {
     }
 }
 
+enum InstallAttemptPhase: Equatable {
+    case idle
+    case running(UUID)
+    case succeeded(String)
+    case failed(String)
+    case cancelled
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -87,12 +95,20 @@ final class AppState {
     private static let gridAspectModeKey = "works.lar.games.gridAspectMode"
     private static let artworkProvidersKey = "works.lar.games.artworkProviders"
     private static let customConsoleArtFolderKey = "works.lar.games.customConsoleArtFolder"
+    private static let steamID64Key = "works.lar.games.steamID64"
 
     let paths: LarGamesPaths
+    let hostCapabilities: HostCapabilities
     private let secretStore: any SecretStore
+    private let workspaceBridge: any WorkspaceSessionBridge
+    private let profileStore: CompatibilityProfileStore
     private var repository: LibraryRepository?
     private var scanner: LibraryScannerCoordinator?
     private var artworkManager: ArtworkManager?
+    private var runtimeManager: RuntimeManager?
+    private var runnerRegistry: RunnerRegistry?
+    private var sessionMonitor: ProcessSessionMonitor?
+    private let steamClient: SteamWebAPIClient
     private var pendingRescan = false
 
     var games: [LibraryGame] = []
@@ -105,6 +121,8 @@ final class AppState {
     var isScanning: Bool = false
     var isScrapingArtwork: Bool = false
     var isHydratingArtwork: Bool = false
+    var isRefreshingRuntimes: Bool = false
+    var isSyncingSteamOwned: Bool = false
     var lastScanSummary: LibraryScanSummary?
     var statusMessage: String?
     var errorMessage: String?
@@ -113,10 +131,42 @@ final class AppState {
     var artworkCustomOverrideBytes: Int64 = 0
     var unhydratedRemoteArtworkCount: Int = 0
     var artworkCacheBytes: Int64 { artworkAutomatedCacheBytes + artworkCustomOverrideBytes }
+    /// Live runtime verification summaries for `RuntimesView`.
+    var runtimeSummaries: [DetectedRuntimeSummary] = []
+    var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Run `brew tap steamre/tools && brew install depotdownloader` to download Windows Steam depots directly.")
+    /// Live active/launching sessions keyed by `gameID`.
+    var activeSessionsByGameID: [String: ActiveSessionState] = [:]
+    /// Games currently preparing a launch (disables double-click reentrancy).
+    var launchingGameIDs: Set<String> = []
+    /// Live install status text keyed by `gameID` (STRICTLY while an install is actively running).
+    var installProgressByGameID: [String: String] = [:]
+    /// Dismissible post-install outcome notice keyed by `gameID` (never disables Play/Install!).
+    var installStatusBannerByGameID: [String: String] = [:]
+    /// Active interactive install sheet & streaming terminal/QR lines.
+    var activeInstallSheet: InstallSheetContext?
+    var installingGameID: String?
+    var activeInstallID: UUID?
+    var activeInstallPhase: InstallAttemptPhase = .idle
+    var installTerminalLines: [String] = []
+    private var activeInstallTask: Task<Void, Never>?
+    /// Set when a launch finds multiple candidate executables so the user can choose once.
+    var ambiguousExecutablePrompt: AmbiguousExecutablePrompt?
     /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
     var providerCredentialStatus: [ArtworkProviderID: Bool] = [:]
+    var hasSteamWebAPIKey: Bool = false
     /// Incremented whenever Keychain credentials change so Settings UI refreshes cleanly.
     var credentialsRevision: Int = 0
+
+    var steamID64: String {
+        didSet {
+            let trimmed = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                UserDefaults.standard.removeObject(forKey: Self.steamID64Key)
+            } else {
+                UserDefaults.standard.set(trimmed, forKey: Self.steamID64Key)
+            }
+        }
+    }
 
     var globalDisplayPolicy: DisplayPolicy {
         didSet {
@@ -150,7 +200,11 @@ final class AppState {
 
     init(paths: LarGamesPaths = .defaultLocal(), secretStore: any SecretStore = KeychainStore()) {
         self.paths = paths
+        self.hostCapabilities = .current
         self.secretStore = secretStore
+        self.workspaceBridge = WorkspaceSessionBridgeImpl()
+        self.profileStore = CompatibilityProfileStore(userOverridesURL: paths.compatibilityOverridesURL)
+        self.steamClient = SteamWebAPIClient()
         let savedPolicy = UserDefaults.standard.string(forKey: Self.displayPolicyKey)
             .flatMap(DisplayPolicy.init(rawValue:)) ?? .fullscreenWithMenuBar
         let savedAspect = UserDefaults.standard.string(forKey: Self.gridAspectModeKey)
@@ -162,12 +216,29 @@ final class AppState {
             return ArtworkProviderConfig.reconciled(decoded)
         }()
         let savedConsoleArt = UserDefaults.standard.string(forKey: Self.customConsoleArtFolderKey)
+        let savedSteamID = UserDefaults.standard.string(forKey: Self.steamID64Key) ?? ""
 
         self.globalDisplayPolicy = savedPolicy
         self.gridAspectMode = savedAspect
         self.artworkProviderConfigs = savedConfigs
         self.customConsoleArtFolderPath = savedConsoleArt
+        self.steamID64 = savedSteamID
         self.providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+        self.hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+
+        let rtManager = RuntimeManager(paths: paths, hostCapabilities: hostCapabilities)
+        self.runtimeManager = rtManager
+        self.runnerRegistry = RunnerRegistry(
+            runtimeManager: rtManager,
+            paths: paths,
+            hostCapabilities: hostCapabilities,
+            profileStore: profileStore,
+            screenMetricsProvider: {
+                await MainActor.run {
+                    WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
+                }
+            }
+        )
 
         do {
             let db = try SQLiteDatabase(path: paths.databaseURL.path)
@@ -176,6 +247,18 @@ final class AppState {
             self.scanner = LibraryScannerCoordinator(repository: repo)
             let cache = ArtworkDiskCache(rootDirectory: paths.artworkCacheDirectory)
             self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: secretStore)
+            self.sessionMonitor = ProcessSessionMonitor(
+                repository: repo,
+                runtimeManager: rtManager,
+                paths: paths,
+                workspace: workspaceBridge,
+                onSessionChange: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        await self?.refreshActiveSessions()
+                        await self?.reloadFromDatabase()
+                    }
+                }
+            )
         } catch {
             self.errorMessage = "Could not open local library database: \(error.localizedDescription)"
         }
@@ -192,14 +275,25 @@ final class AppState {
         previewAutomatedCacheBytes: Int64 = 38_400_000,
         previewCustomOverrideBytes: Int64 = 4_400_000,
         previewUnhydratedRemoteCount: Int = 0,
-        customConsoleArtFolderPath: String? = nil
+        customConsoleArtFolderPath: String? = nil,
+        previewHostCapabilities: HostCapabilities = HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 3, isAppleSilicon: true),
+        previewRuntimeSummaries: [DetectedRuntimeSummary] = [],
+        previewDepotDownloaderStatus: RuntimeStatus = .ready(version: "3.4.0", path: "/opt/homebrew/bin/DepotDownloader", source: .systemApplication),
+        previewActiveSessions: [ActiveSessionState] = []
     ) {
         self.paths = .defaultLocal()
+        self.hostCapabilities = previewHostCapabilities
         let memStore = InMemorySecretStore(initial: previewSecrets)
         self.secretStore = memStore
+        self.workspaceBridge = HeadlessWorkspaceBridge()
+        self.profileStore = CompatibilityProfileStore()
+        self.steamClient = SteamWebAPIClient()
         self.repository = nil
         self.scanner = nil
         self.artworkManager = nil
+        self.runtimeManager = nil
+        self.runnerRegistry = nil
+        self.sessionMonitor = nil
         self.games = previewGames
         self.folders = previewFolders
         self.globalDisplayPolicy = displayPolicy
@@ -209,12 +303,21 @@ final class AppState {
         self.artworkCustomOverrideBytes = previewCustomOverrideBytes
         self.unhydratedRemoteArtworkCount = previewUnhydratedRemoteCount
         self.customConsoleArtFolderPath = customConsoleArtFolderPath
+        self.steamID64 = ""
         self.providerCredentialStatus = Self.computeCredentialStatus(using: memStore)
+        self.hasSteamWebAPIKey = memStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
+        self.runtimeSummaries = previewRuntimeSummaries
+        self.depotDownloaderStatus = previewDepotDownloaderStatus
+        self.activeSessionsByGameID = Dictionary(uniqueKeysWithValues: previewActiveSessions.map { ($0.gameID, $0) })
     }
 
     func bootstrap() async {
+        // Reconcile any unfinished sessions BEFORE admitting launches!
+        await sessionMonitor?.startupReconcile()
+        await refreshActiveSessions()
         await reloadFromDatabase()
         await refreshArtworkCacheUsage()
+        await refreshRuntimes()
         await scanLibrary()
     }
 
@@ -504,6 +607,7 @@ final class AppState {
                 writtenAccounts.append(item.account)
             }
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
             credentialsRevision += 1
             return nil
         } catch {
@@ -516,6 +620,7 @@ final class AppState {
                 }
             }
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
             credentialsRevision += 1
             return error.localizedDescription
         }
@@ -531,10 +636,414 @@ final class AppState {
                 try secretStore.deleteSecret(forAccount: account)
             }
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
+            hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
             credentialsRevision += 1
             return nil
         } catch {
             return error.localizedDescription
+        }
+    }
+
+    // MARK: - Execution Engine, Runtimes & Steam Sync
+
+    func activeSession(for gameID: String) -> ActiveSessionState? {
+        activeSessionsByGameID[gameID]
+    }
+
+    func resolvedRunnerID(for game: LibraryGame) -> RunnerID {
+        if let explicit = game.override?.runnerID {
+            return explicit
+        }
+        if let inst = preferredInstallation(for: game) {
+            switch inst.buildVariant {
+            case .macOS: return .nativeMacOS
+            case .windows: return .windowsProton
+            case .rom: break
+            }
+        }
+        if let profileRunner = profileStore.mergedProfile(for: game.game)?.runnerID {
+            return profileRunner
+        }
+        switch game.game.platformSystem {
+        case .macOS: return .nativeMacOS
+        case .windows: return .windowsProton
+        case .psp: return .ppsspp
+        case .gameCube, .wii: return .dolphin
+        case .nintendoSwitch: return .switchMetal
+        default: return .retroArch
+        }
+    }
+
+    func effectiveDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
+        if let overridePolicy = game.override?.displayPolicy {
+            return overridePolicy
+        }
+        if let profilePolicy = profileStore.mergedProfile(for: game.game)?.displayPolicy {
+            return profilePolicy
+        }
+        return globalDisplayPolicy
+    }
+
+    func displayPolicySourceCaption(for game: LibraryGame) -> String {
+        if game.override?.displayPolicy != nil {
+            return "Per-game override"
+        }
+        if profileStore.mergedProfile(for: game.game)?.displayPolicy != nil {
+            return "Compatibility profile"
+        }
+        return "Global default"
+    }
+
+    /// Selects the active installation honoring per-game override, game preference, and compatibility profile `preferredBuild`.
+    func preferredInstallation(for libraryGame: LibraryGame) -> GameInstallation? {
+        guard libraryGame.installations.count > 1 else {
+            return libraryGame.primaryInstallation
+        }
+        if libraryGame.override?.preferredBuild != nil || libraryGame.game.preferredBuild != .auto {
+            return libraryGame.primaryInstallation
+        }
+        if let profilePref = profileStore.mergedProfile(for: libraryGame.game)?.preferredBuild,
+           profilePref != .auto,
+           let match = libraryGame.installation(for: profilePref) {
+            return match
+        }
+        return libraryGame.primaryInstallation
+    }
+
+    func resolvedDisplayPolicy(for game: LibraryGame) -> ResolvedDisplayPolicy {
+        DisplayPolicyEngine.resolve(
+            requested: effectiveDisplayPolicy(for: game),
+            runnerID: resolvedRunnerID(for: game)
+        )
+    }
+
+    func refreshActiveSessions() async {
+        guard let sessionMonitor else { return }
+        let live = await sessionMonitor.currentActiveSessions()
+        activeSessionsByGameID = Dictionary(
+            live.map { ($0.gameID, $0) },
+            uniquingKeysWith: { existing, _ in existing }
+        )
+    }
+
+    func flushSessionTimestampsForTermination() async {
+        await sessionMonitor?.flushActiveSessionTimestamps()
+    }
+
+    func refreshRuntimes() async {
+        guard let runtimeManager else { return }
+        isRefreshingRuntimes = true
+        defer { isRefreshingRuntimes = false }
+        runtimeSummaries = await runtimeManager.inspectAllRuntimes()
+        depotDownloaderStatus = await runtimeManager.resolveDepotDownloaderBinary()
+    }
+
+    func rollbackRuntime(runtimeID: String) async -> String {
+        guard let runtimeManager else { return "Runtime manager is unavailable." }
+        do {
+            let target = try await runtimeManager.rollback(runtimeID: runtimeID)
+            await refreshRuntimes()
+            return "Rolled back \(runtimeID) to version \(target)."
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// Launches a game through its resolved `GameRunner` and `ProcessSessionMonitor`.
+    /// Returns a human-readable error/status note if launch could not proceed, or `nil` on success.
+    func launchGame(_ libraryGame: LibraryGame) async -> String? {
+        guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
+        guard installingGameID != libraryGame.id else { return nil }
+        guard let runnerRegistry, let sessionMonitor else {
+            return "Launch engine is unavailable in preview mode."
+        }
+        guard let installation = preferredInstallation(for: libraryGame) else {
+            return await presentInstallSheet(for: libraryGame)
+        }
+
+        launchingGameIDs.insert(libraryGame.id)
+        defer { launchingGameIDs.remove(libraryGame.id) }
+
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        guard let runner = runnerRegistry.resolveRunner(
+            for: libraryGame.game,
+            installation: installation,
+            override: libraryGame.override,
+            profile: mergedProfile
+        ) else {
+            return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
+        }
+
+        let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
+
+        do {
+            let plan = try await runner.prepareLaunch(
+                game: libraryGame.game,
+                installation: installation,
+                displayPolicy: requestedPolicy,
+                profile: mergedProfile,
+                override: libraryGame.override,
+                credentialHandoff: nil
+            )
+            _ = try await sessionMonitor.launch(plan: plan)
+            await refreshActiveSessions()
+            return nil
+        } catch let RunnerError.ambiguousExecutable(candidates) {
+            ambiguousExecutablePrompt = AmbiguousExecutablePrompt(
+                game: libraryGame,
+                installation: installation,
+                candidates: candidates
+            )
+            return nil
+        } catch {
+            let msg = error.localizedDescription
+            self.errorMessage = msg
+            return msg
+        }
+    }
+
+    func confirmAmbiguousExecutable(prompt: AmbiguousExecutablePrompt, chosenPath: String) async {
+        ambiguousExecutablePrompt = nil
+        guard let repository else { return }
+        do {
+            try await repository.setCustomExecutablePath(installationID: prompt.installation.id, path: chosenPath)
+            await reloadFromDatabase()
+            if let refreshed = games.first(where: { $0.id == prompt.game.id }) {
+                _ = await launchGame(refreshed)
+            }
+        } catch {
+            self.errorMessage = "Could not save chosen executable: \(error.localizedDescription)"
+        }
+    }
+
+    func stopGame(_ gameID: String) async {
+        await sessionMonitor?.stopSession(gameID: gameID)
+        await refreshActiveSessions()
+    }
+
+    func cancelLaunch(_ gameID: String, confirmAbort: Bool) async {
+        await sessionMonitor?.cancelLaunchingUI(gameID: gameID, confirmAbortedByUser: confirmAbort)
+        await refreshActiveSessions()
+    }
+
+    func presentInstallSheet(for libraryGame: LibraryGame) async -> String? {
+        guard let appID = libraryGame.game.steamAppID else {
+            return "Add local ROM or standalone macOS folders in Settings → Library."
+        }
+
+        var supportedBuilds = libraryGame.game.supportedBuilds
+        var isOfflineOrUnknown = false
+        if supportedBuilds.isEmpty {
+            if let support = try? await steamClient.fetchPlatformAvailability(appID: appID),
+               !support.buildVariants.isEmpty {
+                supportedBuilds = support.buildVariants
+                try? await repository?.updateSupportedBuilds(gameID: libraryGame.id, builds: supportedBuilds)
+                await reloadFromDatabase()
+            } else {
+                isOfflineOrUnknown = true
+            }
+        }
+
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferred = libraryGame.override?.preferredBuild
+            ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
+            ?? mergedProfile?.preferredBuild
+            ?? .auto
+
+        let defaultBuild: BuildVariant = {
+            switch preferred {
+            case .windows:
+                return .windows
+            case .macOS:
+                return .macOS
+            case .auto:
+                if supportedBuilds.contains(.macOS) { return .macOS }
+                return .windows
+            }
+        }()
+
+        installTerminalLines = []
+        activeInstallPhase = .idle
+        activeInstallSheet = InstallSheetContext(
+            game: libraryGame,
+            availableBuilds: supportedBuilds,
+            defaultBuild: defaultBuild,
+            isOfflineOrUnknown: isOfflineOrUnknown
+        )
+        return nil
+    }
+
+    func dismissInstallStatusBanner(for gameID: String) {
+        installStatusBannerByGameID.removeValue(forKey: gameID)
+    }
+
+    func startInstall(for libraryGame: LibraryGame, buildVariant: BuildVariant) {
+        activeInstallTask?.cancel()
+        let attemptID = UUID()
+        activeInstallID = attemptID
+        installingGameID = libraryGame.id
+        activeInstallPhase = .running(attemptID)
+        installTerminalLines = []
+        installStatusBannerByGameID.removeValue(forKey: libraryGame.id)
+        installProgressByGameID[libraryGame.id] = "Preparing installation…"
+
+        activeInstallTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.performInstall(libraryGame, preferredBuild: buildVariant, attemptID: attemptID)
+            guard self.activeInstallID == attemptID else { return }
+            self.installProgressByGameID.removeValue(forKey: libraryGame.id)
+            self.installingGameID = nil
+            switch result {
+            case let .succeeded(msg):
+                self.activeInstallPhase = .succeeded(msg)
+                self.installStatusBannerByGameID[libraryGame.id] = msg
+            case let .failed(msg):
+                self.activeInstallPhase = .failed(msg)
+                self.installStatusBannerByGameID[libraryGame.id] = msg
+            case .cancelled:
+                self.activeInstallPhase = .cancelled
+                self.installStatusBannerByGameID[libraryGame.id] = "Installation cancelled."
+            }
+        }
+    }
+
+    func cancelActiveInstall() {
+        activeInstallTask?.cancel()
+        activeInstallTask = nil
+        activeInstallID = nil
+        if let id = installingGameID {
+            installProgressByGameID.removeValue(forKey: id)
+            installStatusBannerByGameID[id] = "Installation cancelled."
+        }
+        installingGameID = nil
+        activeInstallPhase = .cancelled
+    }
+
+    private enum InstallExecutionResult {
+        case succeeded(String)
+        case failed(String)
+        case cancelled
+    }
+
+    private func performInstall(
+        _ libraryGame: LibraryGame,
+        preferredBuild: BuildVariant?,
+        attemptID: UUID
+    ) async -> InstallExecutionResult {
+        guard let runnerRegistry, let repository else {
+            return .failed("Installation is unavailable in preview mode.")
+        }
+        guard let appID = libraryGame.game.steamAppID else {
+            return .failed("Add local ROM or standalone macOS folders in Settings → Library.")
+        }
+        if Task.isCancelled { return .cancelled }
+
+        // Lazily check Valve Store platform availability if not already populated (never swallow cancellation!).
+        var supportedBuilds = libraryGame.game.supportedBuilds
+        if supportedBuilds.isEmpty {
+            do {
+                if let support = try await steamClient.fetchPlatformAvailability(appID: appID) {
+                    if Task.isCancelled { return .cancelled }
+                    supportedBuilds = support.buildVariants
+                    try? await repository.updateSupportedBuilds(gameID: libraryGame.id, builds: supportedBuilds)
+                    await reloadFromDatabase()
+                }
+            } catch is CancellationError {
+                return .cancelled
+            } catch {
+                if Task.isCancelled { return .cancelled }
+            }
+        }
+        if Task.isCancelled { return .cancelled }
+
+        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferred = libraryGame.override?.preferredBuild
+            ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
+            ?? mergedProfile?.preferredBuild
+            ?? .auto
+
+        let targetVariant: BuildVariant
+        if let preferredBuild {
+            targetVariant = preferredBuild
+        } else if preferred == .windows {
+            targetVariant = .windows
+        } else if preferred == .macOS {
+            targetVariant = .macOS
+        } else if supportedBuilds.contains(.macOS) {
+            targetVariant = .macOS
+        } else {
+            targetVariant = .windows
+        }
+
+        let runnerID: RunnerID = (targetVariant == .macOS) ? .nativeMacOS : .windowsProton
+        guard let runner = runnerRegistry.runner(for: runnerID) else {
+            return .failed("Runner \(runnerID.rawValue) is unavailable.")
+        }
+
+        let gameID = libraryGame.id
+
+        do {
+            try Task.checkCancellation()
+            let outcome = try await runner.install(
+                request: InstallRequest(game: libraryGame.game, preferredBuild: targetVariant)
+            ) { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeInstallID == attemptID else { return }
+                    self.installProgressByGameID[gameID] = progress.message
+                    if let line = progress.terminalLine {
+                        self.installTerminalLines.append(line)
+                        if self.installTerminalLines.count > 400 {
+                            self.installTerminalLines.removeFirst(self.installTerminalLines.count - 400)
+                        }
+                    }
+                }
+            }
+
+            if Task.isCancelled { return .cancelled }
+
+            switch outcome {
+            case let .installed(installation):
+                try await repository.upsertManagedInstallation(installation)
+                await reloadFromDatabase()
+                return .succeeded("Installed \(libraryGame.game.title) ready to play.")
+            case let .handedOffToSteam(handedAppID):
+                if Task.isCancelled { return .cancelled }
+                if let url = URL(string: "steam://install/\(handedAppID)") {
+                    _ = await workspaceBridge.openURL(url)
+                }
+                return .succeeded("Opened Steam to install \(libraryGame.game.title). Rescan Library once Steam finishes.")
+            case .cancelled:
+                return .cancelled
+            }
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            if Task.isCancelled { return .cancelled }
+            let msg = error.localizedDescription
+            self.errorMessage = msg
+            return .failed(msg)
+        }
+    }
+
+    func syncOwnedSteamGames() async -> String {
+        guard let repository else { return "Library database unavailable." }
+        let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else { return "Enter your SteamID64 first." }
+        guard let apiKey = try? secretStore.secret(forAccount: KeychainAccount.steamWebAPIKey),
+              !apiKey.isEmpty
+        else { return "Save your Steam Web API key in Keychain first." }
+
+        isSyncingSteamOwned = true
+        defer { isSyncingSteamOwned = false }
+        do {
+            let owned = try await steamClient.fetchOwnedGames(steamID64: trimmedID, apiKey: apiKey)
+            try await repository.upsertOwnedSteamGames(owned)
+            await reloadFromDatabase()
+            return "Synced \(owned.count) owned Steam title\(owned.count == 1 ? "" : "s")."
+        } catch {
+            let msg = "Steam sync failed: \(error.localizedDescription)"
+            self.errorMessage = msg
+            return msg
         }
     }
 

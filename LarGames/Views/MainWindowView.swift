@@ -143,7 +143,7 @@ struct MainWindowView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if detailGameID == nil {
+                    if detailGameID == nil && isLibrarySection(appState.selectedSection) {
                         viewOptionsMenu
                     }
 
@@ -274,6 +274,28 @@ struct MainWindowView: View {
         .sheet(item: $artworkPickerGame) { game in
             ChangeArtworkSheet(appState: appState, libraryGame: game)
         }
+        .sheet(item: $appState.ambiguousExecutablePrompt) { prompt in
+            ExecutablePickerSheet(
+                prompt: prompt,
+                onSelect: { chosenPath in
+                    Task {
+                        await appState.confirmAmbiguousExecutable(prompt: prompt, chosenPath: chosenPath)
+                    }
+                },
+                onCancel: {
+                    appState.ambiguousExecutablePrompt = nil
+                }
+            )
+        }
+        .sheet(item: $appState.activeInstallSheet) { context in
+            InstallProgressSheet(
+                appState: appState,
+                context: context,
+                onDismiss: {
+                    appState.activeInstallSheet = nil
+                }
+            )
+        }
         .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .task {
             gamepad.onCommand = { command in
@@ -288,6 +310,15 @@ struct MainWindowView: View {
         }
         .onDisappear {
             gamepad.onCommand = nil
+        }
+    }
+
+    private func isLibrarySection(_ section: SidebarSection) -> Bool {
+        switch section {
+        case .allGames, .recentlyPlayed, .favorites, .platform:
+            return true
+        case .achievements, .saveVault, .runtimes:
+            return false
         }
     }
 
@@ -498,11 +529,7 @@ struct MainWindowView: View {
                     description: Text("Automatic save snapshots and one-click rollback across your Macs are coming soon.")
                 )
             case .runtimes:
-                ContentUnavailableView(
-                    "Runtimes & Updates",
-                    systemImage: "shippingbox",
-                    description: Text("Managed ARM64 Windows runtimes, emulator cores, and dependency updates will appear here.")
-                )
+                RuntimesView(appState: appState)
             }
         }
     }
@@ -658,6 +685,7 @@ private struct CouchModeOverlayView: View {
     @State private var backdropImage: NSImage?
     @State private var probedAspects: [String: Double] = [:]
     @State private var couchLaunchNote: String?
+    @State private var pendingReleaseConfirmGameID: String?
 
     private let darkAccent = LarTheme.accent(for: .dark)
 
@@ -788,6 +816,7 @@ private struct CouchModeOverlayView: View {
         .environment(\.colorScheme, .dark)
         .onChange(of: couchDetailGameID) { _, _ in
             couchLaunchNote = nil
+            pendingReleaseConfirmGameID = nil
         }
         .onChange(of: confirmTrigger) { _, newValue in
             guard newValue > 0, let detailGame else { return }
@@ -831,11 +860,36 @@ private struct CouchModeOverlayView: View {
     }
 
     private func triggerCouchPlay(for game: LibraryGame) {
-        if let primary = game.primaryInstallation {
-            let target = primary.customExecutablePath ?? primary.executablePath ?? primary.installPath
-            couchLaunchNote = "Game launching is coming soon. Target: \(target)"
-        } else {
-            couchLaunchNote = "Remote installation is coming soon."
+        guard appState.installingGameID != game.id else { return }
+        if let active = appState.activeSession(for: game.id) {
+            Task {
+                if active.status == .launching {
+                    if active.uiDismissedLaunchBanner {
+                        if pendingReleaseConfirmGameID == game.id {
+                            pendingReleaseConfirmGameID = nil
+                            await appState.cancelLaunch(game.id, confirmAbort: true)
+                            couchLaunchNote = "Save lock released."
+                        } else {
+                            pendingReleaseConfirmGameID = game.id
+                            couchLaunchNote = "Press again to confirm Steam aborted and release the save lock."
+                        }
+                    } else {
+                        await appState.cancelLaunch(game.id, confirmAbort: false)
+                        couchLaunchNote = "Dismissed launch banner (save locks stay active until game exits)."
+                    }
+                } else {
+                    await appState.stopGame(game.id)
+                    couchLaunchNote = "Stopping \(game.game.title)…"
+                }
+            }
+            return
+        }
+        Task {
+            if let note = await appState.launchGame(game) {
+                couchLaunchNote = note
+            } else {
+                couchLaunchNote = nil
+            }
         }
     }
 
@@ -983,7 +1037,7 @@ private struct CouchModeOverlayView: View {
                         Text("Last played \(last.formatted(date: .abbreviated, time: .omitted))")
                     }
                     Text("·")
-                    Text((game.override?.displayPolicy ?? appState.globalDisplayPolicy).title)
+                    Text(appState.effectiveDisplayPolicy(for: game).title)
                 }
                 .font(.callout)
                 .foregroundStyle(.white.opacity(0.76))
@@ -998,6 +1052,7 @@ private struct CouchModeOverlayView: View {
                 }
 
                 HStack(spacing: 12) {
+                    let activeSession = appState.activeSession(for: game.id)
                     couchActionButton(
                         action: .primary,
                         isPrimaryStyle: true,
@@ -1006,11 +1061,32 @@ private struct CouchModeOverlayView: View {
                             triggerCouchPlay(for: game)
                         }
                     ) {
-                        Label(
-                            game.isInstalled ? "Play" : "Install",
-                            systemImage: game.isInstalled ? "play.fill" : "arrow.down.circle"
-                        )
-                        .font(.headline)
+                        if let activeSession {
+                            if activeSession.status == .launching {
+                                if activeSession.uiDismissedLaunchBanner {
+                                    Label(
+                                        pendingReleaseConfirmGameID == game.id ? "Confirm Release Lock" : "Release Save Lock",
+                                        systemImage: "lock.open"
+                                    )
+                                    .font(.headline)
+                                } else {
+                                    Label("Launching…", systemImage: "hourglass")
+                                        .font(.headline)
+                                }
+                            } else {
+                                Label("Stop", systemImage: "stop.fill")
+                                    .font(.headline)
+                            }
+                        } else if appState.installingGameID == game.id {
+                            Label("Installing…", systemImage: "arrow.down.circle")
+                                .font(.headline)
+                        } else {
+                            Label(
+                                game.isInstalled ? "Play" : "Install",
+                                systemImage: game.isInstalled ? "play.fill" : "arrow.down.circle"
+                            )
+                            .font(.headline)
+                        }
                     }
 
                     couchActionButton(

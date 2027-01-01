@@ -258,6 +258,12 @@ struct GameOverridesSheet: View {
                 saveError = "Invalid environment variable key in \"\(trimmed)\"."
                 return
             }
+            do {
+                try EnvironmentAllowlist.validate(key: key, value: val)
+            } catch {
+                saveError = error.localizedDescription
+                return
+            }
             env[key] = val
         }
 

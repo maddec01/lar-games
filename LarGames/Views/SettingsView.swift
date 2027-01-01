@@ -27,6 +27,8 @@ struct SettingsView: View {
     @State private var credentialFeedback: String?
     @State private var confirmingClearCache = false
     @State private var cacheActionMessage: String?
+    @State private var steamAPIKeyInput: String = ""
+    @State private var steamSyncFeedback: String?
 
     init(
         appState: AppState,
@@ -163,6 +165,7 @@ struct SettingsView: View {
                     }
                 }
             }
+            .frame(minHeight: 110, maxHeight: 210)
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
@@ -181,6 +184,83 @@ struct SettingsView: View {
                 }
                 Spacer()
             }
+
+            Divider()
+                .padding(.vertical, 6)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text("Steam Account (Optional Owned Games Sync)")
+                        .font(.headline)
+                    if appState.hasSteamWebAPIKey {
+                        Text("API Key Saved")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(colorScheme == .dark ? .green : Color(red: 0.06, green: 0.44, blue: 0.18))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule().fill((colorScheme == .dark ? Color.green : Color(red: 0.06, green: 0.44, blue: 0.18)).opacity(colorScheme == .dark ? 0.18 : 0.11))
+                            )
+                        Spacer()
+                        Button("Remove Key", role: .destructive) {
+                            if let err = appState.deleteSecrets(forAccounts: [KeychainAccount.steamWebAPIKey]) {
+                                steamSyncFeedback = err
+                            } else {
+                                steamAPIKeyInput = ""
+                                steamSyncFeedback = "Steam Web API key removed from Keychain."
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                Text("Uses Valve's official read-only Steam Web API to list owned uninstalled games. Never modifies Steam config.vdf.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Text("SteamID64")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 96, alignment: .leading)
+                    TextField("e.g. 76561198012345678", text: $appState.steamID64)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                HStack(spacing: 10) {
+                    Text("Web API Key")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 96, alignment: .leading)
+                    SecureField(appState.hasSteamWebAPIKey ? "Enter new key to replace saved Keychain item" : "Steam Web API Key", text: $steamAPIKeyInput)
+                        .textFieldStyle(.roundedBorder)
+                    Button("Save Key") {
+                        if let err = appState.saveSecret(steamAPIKeyInput, forAccount: KeychainAccount.steamWebAPIKey) {
+                            steamSyncFeedback = err
+                        } else {
+                            steamAPIKeyInput = ""
+                            steamSyncFeedback = "Steam Web API key saved to Keychain."
+                        }
+                    }
+                    .disabled(steamAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button(appState.isSyncingSteamOwned ? "Syncing…" : "Sync Owned") {
+                        Task {
+                            steamSyncFeedback = await appState.syncOwnedSteamGames()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(LarTheme.brandFill)
+                    .disabled(appState.isSyncingSteamOwned || !appState.hasSteamWebAPIKey || appState.steamID64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let steamSyncFeedback {
+                    Text(steamSyncFeedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(24)
     }

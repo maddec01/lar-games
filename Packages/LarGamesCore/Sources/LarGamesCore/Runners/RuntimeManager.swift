@@ -1,0 +1,921 @@
+import CryptoKit
+import Darwin
+import Foundation
+
+/// Per-binary signature & entitlement requirement for signed runtime bundles (e.g. `bin/wine` carries
+/// Apple restricted FEX entitlements while `bin/wineserver` and `lsteamclient.so` carry Team ID signatures only).
+public struct RequiredCodeSignBinary: Codable, Sendable, Equatable {
+    public let path: String
+    public let requiredEntitlements: [String]
+
+    public init(path: String, requiredEntitlements: [String] = []) {
+        self.path = path
+        self.requiredEntitlements = requiredEntitlements
+    }
+}
+
+public struct RuntimeCatalogEntry: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let version: String
+    public let displayName: String
+    public let downloadURL: String?
+    public let sha256: String?
+    public let requiredCodeSignBinaries: [RequiredCodeSignBinary]
+    public let expectedTeamID: String?
+    public let notes: String
+
+    public init(
+        id: String,
+        version: String,
+        displayName: String,
+        downloadURL: String? = nil,
+        sha256: String? = nil,
+        requiredCodeSignBinaries: [RequiredCodeSignBinary] = [],
+        expectedTeamID: String? = nil,
+        notes: String
+    ) {
+        self.id = id
+        self.version = version
+        self.displayName = displayName
+        self.downloadURL = downloadURL
+        self.sha256 = sha256
+        self.requiredCodeSignBinaries = requiredCodeSignBinaries
+        self.expectedTeamID = expectedTeamID
+        self.notes = notes
+    }
+}
+
+public struct DetectedRuntimeSummary: Sendable, Equatable, Identifiable {
+    public var id: String { runnerID.rawValue }
+    public let runnerID: RunnerID
+    public let displayName: String
+    public let status: RuntimeStatus
+    public let detail: String
+    public let canRollback: Bool
+
+    public init(
+        runnerID: RunnerID,
+        displayName: String,
+        status: RuntimeStatus,
+        detail: String,
+        canRollback: Bool = false
+    ) {
+        self.runnerID = runnerID
+        self.displayName = displayName
+        self.status = status
+        self.detail = detail
+        self.canRollback = canRollback
+    }
+}
+
+public enum RuntimeManagerError: Error, LocalizedError, Sendable, Equatable {
+    case hashMismatch(expected: String, actual: String)
+    case unsafeArchiveEntry(String)
+    case extractionFailed(String)
+    case codeSignatureInvalid(String)
+    case runtimeInUse(String)
+    case noPreviousVersion(String)
+    case invalidDownloadURL(String)
+    case invalidIdentifier(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .hashMismatch(expected, actual):
+            return "SHA-256 verification failed (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+        case let .unsafeArchiveEntry(entry):
+            return "Blocked unsafe archive path '\(entry)' (zip-slip protection)."
+        case let .extractionFailed(msg):
+            return "Archive extraction failed: \(msg)"
+        case let .codeSignatureInvalid(msg):
+            return "Code signature verification failed: \(msg)"
+        case let .runtimeInUse(id):
+            return "Cannot modify runtime '\(id)' while an active game session is using it."
+        case let .noPreviousVersion(id):
+            return "No previous managed version available to roll back for '\(id)'."
+        case let .invalidDownloadURL(url):
+            return "Blocked non-HTTPS runtime download URL: \(url)"
+        case let .invalidIdentifier(value):
+            return "Invalid runtime identifier or version: '\(value)'."
+        }
+    }
+}
+
+/// Shared component-walking symlink confinement verifier defeating multi-hop and dangling symlink escapes.
+public enum PathConfinement: Sendable {
+    private static let maxSymlinkHops = 32
+
+    /// Returns `true` ONLY if following `rawTarget` starting from `linkURL`'s parent directory
+    /// (recursively expanding every intermediate symlink up to `maxSymlinkHops` even when trailing
+    /// path components do not exist on disk) stays strictly within `canonicalRoot` at every step.
+    public static func isSymlinkContained(
+        linkURL: URL,
+        rawTarget: String,
+        inside canonicalRoot: URL
+    ) -> Bool {
+        let fm = FileManager.default
+        let rootPath = canonicalRoot.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+
+        guard !rawTarget.isEmpty, !rawTarget.hasPrefix("/") else {
+            return false
+        }
+
+        let parentPath = linkURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+        guard parentPath == rootPath || parentPath.hasPrefix(rootPrefix) else {
+            return false
+        }
+
+        var currentPath = parentPath
+        var pendingComponents = rawTarget.split(separator: "/").map(String.init)
+        var hops = 0
+
+        while !pendingComponents.isEmpty {
+            let comp = pendingComponents.removeFirst()
+            if comp.isEmpty || comp == "." {
+                continue
+            }
+            if comp == ".." {
+                if currentPath == rootPath {
+                    return false
+                }
+                let nextPath = URL(fileURLWithPath: currentPath).deletingLastPathComponent().standardizedFileURL.path
+                guard nextPath == rootPath || nextPath.hasPrefix(rootPrefix) else {
+                    return false
+                }
+                currentPath = nextPath
+                continue
+            }
+
+            let candidatePath = URL(fileURLWithPath: currentPath).appendingPathComponent(comp).standardizedFileURL.path
+            guard candidatePath == rootPath || candidatePath.hasPrefix(rootPrefix) else {
+                return false
+            }
+
+            // Check with `lstat` (via `attributesOfItem`) whether `candidatePath` is an existing symlink.
+            if let attrs = try? fm.attributesOfItem(atPath: candidatePath),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                hops += 1
+                guard hops <= maxSymlinkHops else {
+                    return false
+                }
+                guard let nestedDest = try? fm.destinationOfSymbolicLink(atPath: candidatePath),
+                      !nestedDest.isEmpty,
+                      !nestedDest.hasPrefix("/")
+                else {
+                    return false
+                }
+                let nestedComps = nestedDest.split(separator: "/").map(String.init)
+                pendingComponents.insert(contentsOf: nestedComps, at: 0)
+                // Stay in `currentPath` because relative symlink targets resolve from the symlink's parent!
+            } else {
+                currentPath = candidatePath
+            }
+        }
+
+        return currentPath == rootPath || currentPath.hasPrefix(rootPrefix)
+    }
+}
+
+public struct CodeSignCheckResult: Sendable, Equatable {
+    public let isValid: Bool
+    public let teamID: String?
+    public let entitlements: Set<String>
+    public let detail: String
+
+    public init(isValid: Bool, teamID: String?, entitlements: Set<String>, detail: String) {
+        self.isValid = isValid
+        self.teamID = teamID
+        self.entitlements = entitlements
+        self.detail = detail
+    }
+}
+
+public protocol CodeSignVerifying: Sendable {
+    func verifyBinary(
+        atPath path: String,
+        expectedTeamID: String?,
+        requiredEntitlements: [String]
+    ) async -> CodeSignCheckResult
+}
+
+/// Verifies macOS code signatures, Developer ID certificate chain / Team ID (`-R`), and XML plist
+/// entitlements directly via `/usr/bin/codesign` without ever modifying or re-signing binaries.
+public struct SystemCodeSignVerifier: CodeSignVerifying, Sendable {
+    public init() {}
+
+    public func verifyBinary(
+        atPath path: String,
+        expectedTeamID: String?,
+        requiredEntitlements: [String]
+    ) async -> CodeSignCheckResult {
+        await Task.detached(priority: .utility) {
+            let resolvedPath = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+            guard FileManager.default.fileExists(atPath: resolvedPath) else {
+                return CodeSignCheckResult(
+                    isValid: false,
+                    teamID: nil,
+                    entitlements: [],
+                    detail: "Binary not found at \(resolvedPath)"
+                )
+            }
+
+            // Defeat ad-hoc `--team-identifier` spoofing by enforcing an Apple-anchored certificate requirement!
+            var verifyArgs = ["--verify", "--strict"]
+            if let expectedTeamID {
+                let sanitized = expectedTeamID.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+                guard !sanitized.isEmpty, sanitized == expectedTeamID else {
+                    return CodeSignCheckResult(
+                        isValid: false,
+                        teamID: nil,
+                        entitlements: [],
+                        detail: "Invalid expected Team ID format."
+                    )
+                }
+                verifyArgs.append(contentsOf: [
+                    "-R=anchor apple generic and certificate leaf[subject.OU] = \"\(sanitized)\"",
+                ])
+            }
+            verifyArgs.append(resolvedPath)
+
+            let verifyOut = Self.runCodesign(verifyArgs)
+            guard verifyOut.exitCode == 0 else {
+                let detail = verifyOut.stderr.isEmpty
+                    ? "codesign --verify failed (\(verifyOut.exitCode))"
+                    : verifyOut.stderr
+                return CodeSignCheckResult(
+                    isValid: false,
+                    teamID: nil,
+                    entitlements: [],
+                    detail: detail
+                )
+            }
+
+            let infoOut = Self.runCodesign(["-dvv", resolvedPath])
+            let combinedInfo = infoOut.stdout + "\n" + infoOut.stderr
+            let teamID = Self.parseTeamID(from: combinedInfo)
+
+            if let expectedTeamID, teamID != expectedTeamID {
+                return CodeSignCheckResult(
+                    isValid: false,
+                    teamID: teamID,
+                    entitlements: [],
+                    detail: "Team ID mismatch: expected \(expectedTeamID), got \(teamID ?? "none")."
+                )
+            }
+
+            var foundEntitlements: Set<String> = []
+            if !requiredEntitlements.isEmpty {
+                let entOut = Self.runCodesign(["-d", "--entitlements", "-", "--xml", resolvedPath])
+                guard entOut.exitCode == 0 else {
+                    return CodeSignCheckResult(
+                        isValid: false,
+                        teamID: teamID,
+                        entitlements: [],
+                        detail: "Could not read entitlements (\(entOut.exitCode)): \(entOut.stderr)"
+                    )
+                }
+                guard let plistData = entOut.stdout.data(using: .utf8),
+                      !plistData.isEmpty,
+                      let plistObj = try? PropertyListSerialization.propertyList(from: plistData, format: nil),
+                      let dict = plistObj as? [String: Any]
+                else {
+                    return CodeSignCheckResult(
+                        isValid: false,
+                        teamID: teamID,
+                        entitlements: [],
+                        detail: "Binary does not carry a valid XML entitlements plist."
+                    )
+                }
+
+                for key in requiredEntitlements {
+                    if let flag = dict[key] as? Bool, flag == true {
+                        foundEntitlements.insert(key)
+                    }
+                }
+                let missing = requiredEntitlements.filter { !foundEntitlements.contains($0) }
+                if !missing.isEmpty {
+                    return CodeSignCheckResult(
+                        isValid: false,
+                        teamID: teamID,
+                        entitlements: foundEntitlements,
+                        detail: "Missing required Apple entitlements: \(missing.joined(separator: ", "))."
+                    )
+                }
+            }
+
+            return CodeSignCheckResult(
+                isValid: true,
+                teamID: teamID,
+                entitlements: foundEntitlements,
+                detail: "Verified signed binary\(teamID.map { " (Team \($0))" } ?? "")."
+            )
+        }.value
+    }
+
+    private static func runCodesign(_ args: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        proc.arguments = args
+        return ProcessPipeReader.runAndDrain(proc)
+    }
+
+    private static func parseTeamID(from text: String) -> String? {
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("TeamIdentifier=") {
+                let value = String(trimmed.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+                return value == "not set" ? nil : value
+            }
+        }
+        return nil
+    }
+}
+
+/// Drains `stdout` and `stderr` pipes concurrently before `waitUntilExit()` to eliminate 64 KB pipe deadlocks.
+enum ProcessPipeReader: Sendable {
+    static func runAndDrain(_ proc: Process) -> (exitCode: Int32, stdout: String, stderr: String) {
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        final class Box: @unchecked Sendable {
+            var outData = Data()
+            var errData = Data()
+        }
+        let box = Box()
+
+        do {
+            try proc.run()
+            let group = DispatchGroup()
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                box.outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.enter()
+            DispatchQueue.global(qos: .utility).async {
+                box.errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                group.leave()
+            }
+            group.wait()
+            proc.waitUntilExit()
+            return (
+                proc.terminationStatus,
+                String(data: box.outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                String(data: box.errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            )
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+    }
+}
+
+/// Manages runtime discovery, binary signature verification, SHA-256 verified staging, zip-slip–safe extraction,
+/// reference-counted active-session pinning, and atomic `current` / `previous` rollback (`docs/ARCHITECTURE.md` §3).
+public actor RuntimeManager {
+    public static let protiumRuntimeDefaultPath = "/Applications/Protium.app/Contents/SharedSupport/runtime"
+    public static let protiumExpectedTeamID = "922Z3D8FB9"
+    public static let protiumRequiredEntitlements = [
+        "com.apple.developer.cross-architecture-support",
+        "com.apple.security.custom-x18-abi-toggle",
+    ]
+
+    public let paths: LarGamesPaths
+    public let hostCapabilities: HostCapabilities
+    private let codeSignVerifier: any CodeSignVerifying
+    private let protiumRuntimeOverridePath: String?
+    private let applicationsDirectory: URL
+    private let retroArchCoresDirectory: URL
+    /// Reference-counted active-session pins: canonical runtime path -> set of owning sessionIDs.
+    private var pinnedSessionsByPath: [String: Set<String>] = [:]
+
+    /// Trusted bundled catalog shipped inside the Developer ID–signed app bundle (never unsigned remote JSON).
+    public static let bundledCatalog: [RuntimeCatalogEntry] = [
+        RuntimeCatalogEntry(
+            id: "proton-arm64",
+            version: "protium-signed",
+            displayName: "ARM64 Proton / FEX + Metal",
+            requiredCodeSignBinaries: [
+                RequiredCodeSignBinary(path: "bin/wine", requiredEntitlements: protiumRequiredEntitlements),
+                RequiredCodeSignBinary(path: "bin/wineserver", requiredEntitlements: []),
+                RequiredCodeSignBinary(path: "lib/wine/aarch64-unix/lsteamclient.so", requiredEntitlements: []),
+            ],
+            expectedTeamID: protiumExpectedTeamID,
+            notes: "Intact signed ARM64 Wine + FEX + Metal runtime (never re-signed; requires macOS 27+ Apple silicon)."
+        ),
+        RuntimeCatalogEntry(
+            id: "depotdownloader-arm64",
+            version: "3.4.0",
+            displayName: "DepotDownloader (ARM64)",
+            notes: "ARM64 DepotDownloader for Windows Steam depot downloads with QR / Steam Guard (install via Homebrew or managed archive)."
+        ),
+        RuntimeCatalogEntry(
+            id: "retroarch",
+            version: "local",
+            displayName: "RetroArch + libretro Cores",
+            notes: "Multi-console emulator with isolated per-session configs."
+        ),
+        RuntimeCatalogEntry(
+            id: "ppsspp",
+            version: "local",
+            displayName: "PPSSPP",
+            notes: "PlayStation Portable emulator."
+        ),
+        RuntimeCatalogEntry(
+            id: "dolphin",
+            version: "local",
+            displayName: "Dolphin",
+            notes: "GameCube and Wii emulator."
+        ),
+    ]
+
+    public init(
+        paths: LarGamesPaths = .defaultLocal(),
+        hostCapabilities: HostCapabilities = .current,
+        codeSignVerifier: any CodeSignVerifying = SystemCodeSignVerifier(),
+        protiumRuntimeOverridePath: String? = nil,
+        applicationsDirectory: URL = URL(fileURLWithPath: "/Applications", isDirectory: true),
+        retroArchCoresDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
+    ) {
+        self.paths = paths
+        self.hostCapabilities = hostCapabilities
+        self.codeSignVerifier = codeSignVerifier
+        self.protiumRuntimeOverridePath = protiumRuntimeOverridePath
+        self.applicationsDirectory = applicationsDirectory
+        self.retroArchCoresDirectory = retroArchCoresDirectory
+    }
+
+    /// Reference-counted pin tied to a specific `sessionID` so two concurrent sessions sharing a runtime
+    /// never prematurely unpin each other.
+    public func pinRuntimePath(_ path: String, sessionID: String = "__manual__") {
+        let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        pinnedSessionsByPath[canonical, default: []].insert(sessionID)
+    }
+
+    public func unpinRuntimePath(_ path: String, sessionID: String = "__manual__") {
+        let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        pinnedSessionsByPath[canonical]?.remove(sessionID)
+        if pinnedSessionsByPath[canonical]?.isEmpty == true {
+            pinnedSessionsByPath.removeValue(forKey: canonical)
+        }
+    }
+
+    /// Returns `true` if `path` matches, contains, or is contained inside ANY actively pinned runtime path
+    /// (so pinning `<version>/RetroArch.app` protects `<version>` from overwrite/deletion).
+    public func isRuntimePathPinned(_ path: String) -> Bool {
+        let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = canonical.hasSuffix("/") ? canonical : canonical + "/"
+        for (pinned, owners) in pinnedSessionsByPath where !owners.isEmpty {
+            let pinnedPrefix = pinned.hasSuffix("/") ? pinned : pinned + "/"
+            if pinned == canonical || pinned.hasPrefix(prefix) || canonical.hasPrefix(pinnedPrefix) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves and verifies the intact signed ARM64 Proton/FEX + Metal runtime.
+    /// Order: (1) managed `Runtimes/proton-arm64/current`, (2) auto-detected signed Protium runtime.
+    /// Requires and individually verifies `bin/wine` (Developer ID Team + Apple FEX entitlements),
+    /// `bin/wineserver` (Developer ID Team), AND `lib/wine/aarch64-unix/lsteamclient.so` (Developer ID Team).
+    public func resolveWindowsProtonRuntime() async -> RuntimeStatus {
+        guard hostCapabilities.supportsWindowsARM64Runtime else {
+            return .unsupportedHost(
+                reason: "Native ARM64 Windows runtime requires Apple silicon and macOS 27+ (current: macOS \(hostCapabilities.macOSMajorVersion).\(hostCapabilities.macOSMinorVersion))."
+            )
+        }
+
+        let managedCurrent = paths.runtimesDirectory
+            .appendingPathComponent("proton-arm64/current", isDirectory: true)
+        let protiumPath = protiumRuntimeOverridePath ?? Self.protiumRuntimeDefaultPath
+
+        let candidates: [(path: String, source: RuntimeSource, version: String)] = [
+            (managedCurrent.path, .managed, "managed"),
+            (protiumPath, .externalProtium, "Protium Signed"),
+        ]
+
+        var lastSignatureFailure: String?
+        for cand in candidates {
+            let rootURL = URL(fileURLWithPath: cand.path, isDirectory: true).resolvingSymlinksInPath()
+            let winePath = rootURL.appendingPathComponent("bin/wine").path
+            let wineserverPath = rootURL.appendingPathComponent("bin/wineserver").path
+            let lsteamclientPath = rootURL.appendingPathComponent("lib/wine/aarch64-unix/lsteamclient.so").path
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: winePath), fm.fileExists(atPath: wineserverPath) else {
+                continue
+            }
+            guard fm.fileExists(atPath: lsteamclientPath) else {
+                lastSignatureFailure = "Missing required signed Steam bridge: lib/wine/aarch64-unix/lsteamclient.so."
+                continue
+            }
+
+            let wineCheck = await codeSignVerifier.verifyBinary(
+                atPath: winePath,
+                expectedTeamID: Self.protiumExpectedTeamID,
+                requiredEntitlements: Self.protiumRequiredEntitlements
+            )
+            guard wineCheck.isValid else {
+                lastSignatureFailure = "wine: \(wineCheck.detail)"
+                continue
+            }
+
+            let serverCheck = await codeSignVerifier.verifyBinary(
+                atPath: wineserverPath,
+                expectedTeamID: Self.protiumExpectedTeamID,
+                requiredEntitlements: []
+            )
+            guard serverCheck.isValid else {
+                lastSignatureFailure = "wineserver: \(serverCheck.detail)"
+                continue
+            }
+
+            let steamBridgeCheck = await codeSignVerifier.verifyBinary(
+                atPath: lsteamclientPath,
+                expectedTeamID: Self.protiumExpectedTeamID,
+                requiredEntitlements: []
+            )
+            guard steamBridgeCheck.isValid else {
+                lastSignatureFailure = "lsteamclient.so: \(steamBridgeCheck.detail)"
+                continue
+            }
+
+            return .ready(version: cand.version, path: rootURL.path, source: cand.source, isCodeSignVerified: true)
+        }
+
+        if let failure = lastSignatureFailure {
+            return .invalidSignature(detail: failure)
+        }
+        return .missing(
+            guidance: "Install Protium.app or a signed ARM64 Proton/FEX runtime to play Windows Steam games natively on Apple silicon."
+        )
+    }
+
+    public func resolveEmulatorApp(names: [String], managedID: String) -> RuntimeStatus {
+        let fm = FileManager.default
+        let managedCurrent = paths.runtimesDirectory
+            .appendingPathComponent("\(managedID)/current", isDirectory: true)
+        if fm.fileExists(atPath: managedCurrent.path) {
+            // Resolve symlink BEFORE calling `contentsOfDirectory` so macOS enumerates the versioned target dir!
+            let resolvedCurrent = managedCurrent.resolvingSymlinksInPath()
+            if let apps = try? fm.contentsOfDirectory(at: resolvedCurrent, includingPropertiesForKeys: nil),
+               let app = apps.first(where: { $0.pathExtension.lowercased() == "app" && Self.hasBundleExecutable(at: $0) }) {
+                let ver = Self.bundleShortVersion(at: app) ?? resolvedCurrent.lastPathComponent
+                return .ready(version: ver, path: app.path, source: .managed, isCodeSignVerified: false)
+            }
+        }
+
+        for name in names {
+            let appURL = applicationsDirectory.appendingPathComponent("\(name).app", isDirectory: true)
+            if fm.fileExists(atPath: appURL.path), Self.hasBundleExecutable(at: appURL) {
+                let ver = Self.bundleShortVersion(at: appURL) ?? "Installed"
+                return .ready(version: ver, path: appURL.path, source: .systemApplication, isCodeSignVerified: false)
+            }
+        }
+
+        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications to launch games for this platform.")
+    }
+
+    public func resolveDepotDownloaderBinary() -> RuntimeStatus {
+        let fm = FileManager.default
+        let managedLink = paths.runtimesDirectory
+            .appendingPathComponent("depotdownloader-arm64/current", isDirectory: true)
+        if fm.fileExists(atPath: managedLink.path) {
+            let resolved = managedLink.resolvingSymlinksInPath().appendingPathComponent("DepotDownloader")
+            if fm.isExecutableFile(atPath: resolved.path) {
+                return .ready(version: "managed", path: resolved.path, source: .managed, isCodeSignVerified: false)
+            }
+        }
+        for systemCandidate in ["/opt/homebrew/bin/DepotDownloader", "/usr/local/bin/DepotDownloader"] {
+            if fm.isExecutableFile(atPath: systemCandidate) {
+                return .ready(version: "Homebrew", path: systemCandidate, source: .systemApplication, isCodeSignVerified: false)
+            }
+        }
+        return .missing(guidance: "Install DepotDownloader (`brew tap steamre/tools && brew install depotdownloader`) to download Windows Steam depots directly.")
+    }
+
+    public func installedRetroArchCoreNames() -> [String] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: retroArchCoresDirectory.path) else {
+            return []
+        }
+        return entries.filter { $0.hasSuffix("_libretro.dylib") }.sorted()
+    }
+
+    /// Detects every runner's live runtime readiness for the Runtimes & Updates view.
+    public func inspectAllRuntimes() async -> [DetectedRuntimeSummary] {
+        let nativeStatus: RuntimeStatus = hostCapabilities.supportsNativeAndEmulators
+            ? .ready(
+                version: "macOS \(hostCapabilities.macOSMajorVersion).\(hostCapabilities.macOSMinorVersion)",
+                path: "/System/Library/CoreServices",
+                source: .builtin,
+                isCodeSignVerified: false
+            )
+            : .unsupportedHost(reason: "Requires Apple silicon and macOS 15+.")
+
+        let protonStatus = await resolveWindowsProtonRuntime()
+        let retroArchStatus = resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")
+        let ppssppStatus = resolveEmulatorApp(names: ["PPSSPPSDL", "PPSSPP"], managedID: "ppsspp")
+        let dolphinStatus = resolveEmulatorApp(names: ["Dolphin"], managedID: "dolphin")
+        let switchStatus = resolveEmulatorApp(names: ["Ryujinx", "Eden", "Sudachi"], managedID: "switch-metal")
+        let coreCount = installedRetroArchCoreNames().count
+
+        func canRollbackManaged(_ status: RuntimeStatus, runtimeID: String) -> Bool {
+            if case let .ready(_, _, source, _) = status, source == .managed {
+                return hasPreviousVersion(runtimeID: runtimeID)
+            }
+            return false
+        }
+
+        return [
+            DetectedRuntimeSummary(
+                runnerID: .nativeMacOS,
+                displayName: "Native macOS",
+                status: nativeStatus,
+                detail: "Direct macOS .app and Steam macOS build execution (zero Steam hacks)."
+            ),
+            DetectedRuntimeSummary(
+                runnerID: .windowsProton,
+                displayName: "ARM64 Windows Proton / FEX + Metal",
+                status: protonStatus,
+                detail: protonDetail(for: protonStatus),
+                canRollback: canRollbackManaged(protonStatus, runtimeID: "proton-arm64")
+            ),
+            DetectedRuntimeSummary(
+                runnerID: .retroArch,
+                displayName: "RetroArch",
+                status: retroArchStatus,
+                detail: retroArchStatus.isReady
+                    ? "\(coreCount) libretro core\(coreCount == 1 ? "" : "s") detected; isolated per-session configs enabled."
+                    : "Install RetroArch.app to play Nintendo, Sega, PlayStation, Arcade, and handheld ROMs.",
+                canRollback: canRollbackManaged(retroArchStatus, runtimeID: "retroarch")
+            ),
+            DetectedRuntimeSummary(
+                runnerID: .ppsspp,
+                displayName: "PPSSPP",
+                status: ppssppStatus,
+                detail: "PlayStation Portable native Apple silicon emulator.",
+                canRollback: canRollbackManaged(ppssppStatus, runtimeID: "ppsspp")
+            ),
+            DetectedRuntimeSummary(
+                runnerID: .dolphin,
+                displayName: "Dolphin",
+                status: dolphinStatus,
+                detail: "GameCube and Wii native Apple silicon emulator.",
+                canRollback: canRollbackManaged(dolphinStatus, runtimeID: "dolphin")
+            ),
+            DetectedRuntimeSummary(
+                runnerID: .switchMetal,
+                displayName: "Switch Emulator (Detection Only)",
+                status: switchStatus,
+                detail: "Detects user-installed Ryujinx, Eden, or Sudachi in /Applications. Never downloads emulators, keys, or firmware."
+            ),
+        ]
+    }
+
+    private func protonDetail(for status: RuntimeStatus) -> String {
+        switch status {
+        case let .ready(_, _, source, _):
+            if source == .externalProtium {
+                return "Verified intact Protium runtime (Developer ID Team \(Self.protiumExpectedTeamID), Apple FEX entitlements confirmed)."
+            }
+            return "Verified managed ARM64 Proton/FEX + Metal runtime."
+        case let .invalidSignature(detail):
+            return "Signature verification failed: \(detail)"
+        case let .unsupportedHost(reason):
+            return reason
+        case let .missing(guidance):
+            return guidance
+        }
+    }
+
+    public func hasPreviousVersion(runtimeID: String) -> Bool {
+        let prev = paths.runtimesDirectory
+            .appendingPathComponent("\(runtimeID)/previous", isDirectory: true)
+        return FileManager.default.fileExists(atPath: prev.path)
+    }
+
+    // MARK: - Safe SHA-256 Verified Staging, Zip-Slip Protection & Atomic Swap / Rollback
+
+    /// Validates an archive's SHA-256 digest, inspects all entries for zip-slip / multi-hop symlink escapes,
+    /// extracts into `Runtimes/.staging/<uuid>`, verifies per-binary code signatures & entitlements, and atomically
+    /// promotes to `Runtimes/<runtimeID>/current` while preserving `previous` for one-click rollback.
+    public func installVerifiedArchive(
+        archiveURL: URL,
+        expectedSHA256: String,
+        runtimeID: String,
+        version: String,
+        requiredCodeSignBinaries: [RequiredCodeSignBinary] = [],
+        expectedTeamID: String? = nil
+    ) async throws -> URL {
+        try Self.validateSafePathSegment(runtimeID)
+        try Self.validateSafePathSegment(version)
+        guard version != "current" && version != "previous" else {
+            throw RuntimeManagerError.invalidIdentifier(version)
+        }
+
+        let actualHash = try Self.sha256Hex(ofFileAt: archiveURL)
+        guard actualHash.lowercased() == expectedSHA256.lowercased() else {
+            throw RuntimeManagerError.hashMismatch(expected: expectedSHA256, actual: actualHash)
+        }
+
+        let fm = FileManager.default
+        let stagingDir = paths.runtimesDirectory
+            .appendingPathComponent(".staging/\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: stagingDir) }
+
+        try Self.extractArchiveSafely(archiveURL: archiveURL, into: stagingDir)
+
+        for spec in requiredCodeSignBinaries {
+            let binURL = stagingDir.appendingPathComponent(spec.path)
+            let check = await codeSignVerifier.verifyBinary(
+                atPath: binURL.path,
+                expectedTeamID: expectedTeamID,
+                requiredEntitlements: spec.requiredEntitlements
+            )
+            guard check.isValid else {
+                throw RuntimeManagerError.codeSignatureInvalid("\(spec.path): \(check.detail)")
+            }
+        }
+
+        let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        try fm.createDirectory(at: runtimeRoot, withIntermediateDirectories: true)
+
+        let versionedDest = runtimeRoot.appendingPathComponent(version, isDirectory: true)
+        if fm.fileExists(atPath: versionedDest.path) {
+            if isRuntimePathPinned(versionedDest.path) {
+                throw RuntimeManagerError.runtimeInUse(runtimeID)
+            }
+            try fm.removeItem(at: versionedDest)
+        }
+        try fm.moveItem(at: stagingDir, to: versionedDest)
+
+        let currentLink = runtimeRoot.appendingPathComponent("current")
+        let previousLink = runtimeRoot.appendingPathComponent("previous")
+
+        if let existingTarget = try? fm.destinationOfSymbolicLink(atPath: currentLink.path),
+           existingTarget != version {
+            try Self.atomicReplaceSymlink(at: previousLink, destination: existingTarget)
+        }
+        try Self.atomicReplaceSymlink(at: currentLink, destination: version)
+        return versionedDest
+    }
+
+    /// Atomically rolls back `Runtimes/<runtimeID>/current` to `previous`.
+    public func rollback(runtimeID: String) throws -> String {
+        try Self.validateSafePathSegment(runtimeID)
+        let fm = FileManager.default
+        let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
+        let currentLink = runtimeRoot.appendingPathComponent("current")
+        let previousLink = runtimeRoot.appendingPathComponent("previous")
+
+        guard let prevTarget = try? fm.destinationOfSymbolicLink(atPath: previousLink.path) else {
+            throw RuntimeManagerError.noPreviousVersion(runtimeID)
+        }
+        let prevAbs = runtimeRoot.appendingPathComponent(prevTarget).standardizedFileURL
+        guard fm.fileExists(atPath: prevAbs.path) else {
+            throw RuntimeManagerError.noPreviousVersion(runtimeID)
+        }
+
+        let oldCurrent = try? fm.destinationOfSymbolicLink(atPath: currentLink.path)
+        try Self.atomicReplaceSymlink(at: currentLink, destination: prevTarget)
+        if let oldCurrent, oldCurrent != prevTarget {
+            try? Self.atomicReplaceSymlink(at: previousLink, destination: oldCurrent)
+        }
+        return prevTarget
+    }
+
+    private static func validateSafePathSegment(_ segment: String) throws {
+        guard !segment.isEmpty,
+              segment != ".",
+              segment != "..",
+              !segment.contains("/"),
+              !segment.contains("\\"),
+              !segment.contains("\0")
+        else {
+            throw RuntimeManagerError.invalidIdentifier(segment)
+        }
+    }
+
+    private static func atomicReplaceSymlink(at linkURL: URL, destination: String) throws {
+        let fm = FileManager.default
+        let tempLink = linkURL.deletingLastPathComponent()
+            .appendingPathComponent(".\(linkURL.lastPathComponent).tmp-\(UUID().uuidString.lowercased())")
+        try? fm.removeItem(at: tempLink)
+        try fm.createSymbolicLink(atPath: tempLink.path, withDestinationPath: destination)
+        let rc = tempLink.path.withCString { src in
+            linkURL.path.withCString { dst in
+                Darwin.rename(src, dst)
+            }
+        }
+        if rc != 0 {
+            let err = String(cString: strerror(errno))
+            try? fm.removeItem(at: tempLink)
+            throw RuntimeManagerError.extractionFailed("Atomic symlink swap failed: \(err)")
+        }
+    }
+
+    /// Inspects every entry in a `.zip` or `.tar*` archive BEFORE extraction to block absolute paths,
+    /// `..` traversal, non-allowlisted entry types (hardlinks/devices/FIFOs), and multi-hop/dangling symlinks
+    /// escaping `stagingDir` (zip-slip protection).
+    public static func extractArchiveSafely(archiveURL: URL, into stagingDir: URL) throws {
+        // 1. Inspect exact entry paths via `tar -tf` (handles spaces in filenames cleanly).
+        let nameOut = try runTar(["-tf", archiveURL.path])
+        let exactNames = nameOut.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        for entryPath in exactNames {
+            try validateRelativeArchiveEntry(entryPath)
+        }
+
+        // 2. Inspect entry types via `tar -tvf` with an explicit allowlist: ONLY regular files (-),
+        //    directories (d), and relative symlinks (l). Rejects hardlinks (h), devices (b/c), FIFOs (p), etc.
+        let verboseOut = try runTar(["-tvf", archiveURL.path])
+        let verboseLines = verboseOut.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+        for line in verboseLines {
+            guard let firstChar = line.first else { continue }
+            guard firstChar == "-" || firstChar == "d" || firstChar == "l" else {
+                throw RuntimeManagerError.unsafeArchiveEntry(line)
+            }
+        }
+
+        _ = try runTar(["-xf", archiveURL.path, "-C", stagingDir.path])
+
+        // 3. Post-extraction component-walking confinement audit across EVERY extracted symlink
+        //    (defeats 2-hop and dangling symlink chains like `a/hop1 -> ..` + `a/escape -> hop1/../outside`!).
+        let fm = FileManager.default
+        let canonicalStaging = stagingDir.resolvingSymlinksInPath().standardizedFileURL
+        if let enumerator = fm.enumerator(at: canonicalStaging, includingPropertiesForKeys: nil) {
+            for case let itemURL as URL in enumerator {
+                let attrs = try fm.attributesOfItem(atPath: itemURL.path)
+                if (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                    let rawTarget = try fm.destinationOfSymbolicLink(atPath: itemURL.path)
+                    guard PathConfinement.isSymlinkContained(
+                        linkURL: itemURL,
+                        rawTarget: rawTarget,
+                        inside: canonicalStaging
+                    ) else {
+                        throw RuntimeManagerError.unsafeArchiveEntry("\(itemURL.lastPathComponent) -> \(rawTarget)")
+                    }
+                }
+            }
+        }
+    }
+
+    private static func runTar(_ args: [String]) throws -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        proc.arguments = args
+        let res = ProcessPipeReader.runAndDrain(proc)
+        guard res.exitCode == 0 else {
+            let msg = res.stderr.isEmpty ? "tar exited with status \(res.exitCode)" : res.stderr
+            throw RuntimeManagerError.extractionFailed(msg)
+        }
+        return res.stdout
+    }
+
+    private static func validateRelativeArchiveEntry(_ entry: String) throws {
+        guard !entry.isEmpty, !entry.hasPrefix("/") else {
+            throw RuntimeManagerError.unsafeArchiveEntry(entry)
+        }
+        for comp in entry.split(separator: "/") {
+            if comp == ".." {
+                throw RuntimeManagerError.unsafeArchiveEntry(entry)
+            }
+        }
+    }
+
+    public static func sha256Hex(ofFileAt url: URL) throws -> String {
+        let fh = try FileHandle(forReadingFrom: url)
+        defer { try? fh.close() }
+        var hasher = SHA256()
+        while let chunk = try fh.read(upToCount: 256 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func bundleShortVersion(at appURL: URL) -> String? {
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let data = try? Data(contentsOf: plistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return nil }
+        return (plist["CFBundleShortVersionString"] as? String) ?? (plist["CFBundleVersion"] as? String)
+    }
+
+    private static func hasBundleExecutable(at appURL: URL) -> Bool {
+        let fm = FileManager.default
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        if let data = try? Data(contentsOf: plistURL),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let execName = plist["CFBundleExecutable"] as? String,
+           !execName.isEmpty {
+            return fm.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/MacOS/\(execName)").path)
+        }
+        let macOSDir = appURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(at: macOSDir, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        return entries.contains { fm.isExecutableFile(atPath: $0.path) }
+    }
+}
