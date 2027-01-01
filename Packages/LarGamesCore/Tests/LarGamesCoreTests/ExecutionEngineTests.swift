@@ -1638,18 +1638,10 @@ struct ExecutionEngineTests {
             }
         }
 
-        // Build an actual zip-slip archive containing `../escape.dylib` and verify pre-extraction rejection!
+        // Build an actual zip-slip archive containing `../escape.dylib` in pure Swift (no external python3 dependency)
+        // and verify pre-extraction rejection!
         let badCoreArchive = root.appendingPathComponent("zipslip.zip")
-        let py = Process()
-        py.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        py.arguments = [
-            "-c",
-            "import zipfile, sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.writestr('../escape.dylib','bad'); z.close()",
-            badCoreArchive.path,
-        ]
-        try py.run()
-        py.waitUntilExit()
-        #expect(py.terminationStatus == 0)
+        try Self.writeStoredZipArchive(entryName: "../escape.dylib", content: Data("bad".utf8), to: badCoreArchive)
 
         let coresDest = root.appendingPathComponent("Cores", isDirectory: true)
         do {
@@ -2548,5 +2540,79 @@ struct ExecutionEngineTests {
         try proc.run()
         proc.waitUntilExit()
         #expect(proc.terminationStatus == 0)
+    }
+
+    /// Writes a minimal valid stored (method 0) ZIP archive containing a single entry with arbitrary name
+    /// (used for deterministic zip-slip tests without relying on `/usr/bin/python3` on CI runners).
+    private static func writeStoredZipArchive(entryName: String, content: Data, to url: URL) throws {
+        let nameBytes = Data(entryName.utf8)
+        // IEEE 802.3 CRC-32
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in content {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? ((crc >> 1) ^ 0xEDB8_8320) : (crc >> 1)
+            }
+        }
+        crc ^= 0xFFFF_FFFF
+
+        func appendLE16(_ data: inout Data, _ v: UInt16) {
+            var le = v.littleEndian
+            data.append(Data(bytes: &le, count: 2))
+        }
+        func appendLE32(_ data: inout Data, _ v: UInt32) {
+            var le = v.littleEndian
+            data.append(Data(bytes: &le, count: 4))
+        }
+
+        var zip = Data()
+        // Local file header
+        appendLE32(&zip, 0x0403_4B50)
+        appendLE16(&zip, 20) // version needed
+        appendLE16(&zip, 0)  // flags
+        appendLE16(&zip, 0)  // compression = stored
+        appendLE16(&zip, 0)  // mod time
+        appendLE16(&zip, 0)  // mod date
+        appendLE32(&zip, crc)
+        appendLE32(&zip, UInt32(content.count))
+        appendLE32(&zip, UInt32(content.count))
+        appendLE16(&zip, UInt16(nameBytes.count))
+        appendLE16(&zip, 0)  // extra len
+        zip.append(nameBytes)
+        zip.append(content)
+
+        let centralOffset = UInt32(zip.count)
+        // Central directory header
+        appendLE32(&zip, 0x0201_4B50)
+        appendLE16(&zip, 20) // version made by
+        appendLE16(&zip, 20) // version needed
+        appendLE16(&zip, 0)  // flags
+        appendLE16(&zip, 0)  // compression = stored
+        appendLE16(&zip, 0)  // mod time
+        appendLE16(&zip, 0)  // mod date
+        appendLE32(&zip, crc)
+        appendLE32(&zip, UInt32(content.count))
+        appendLE32(&zip, UInt32(content.count))
+        appendLE16(&zip, UInt16(nameBytes.count))
+        appendLE16(&zip, 0)  // extra len
+        appendLE16(&zip, 0)  // comment len
+        appendLE16(&zip, 0)  // disk number
+        appendLE16(&zip, 0)  // internal attrs
+        appendLE32(&zip, 0)  // external attrs
+        appendLE32(&zip, 0)  // local header offset
+        zip.append(nameBytes)
+
+        let centralSize = UInt32(zip.count) - centralOffset
+        // End of central directory record
+        appendLE32(&zip, 0x0605_4B50)
+        appendLE16(&zip, 0)  // disk number
+        appendLE16(&zip, 0)  // central dir disk
+        appendLE16(&zip, 1)  // entries on this disk
+        appendLE16(&zip, 1)  // total entries
+        appendLE32(&zip, centralSize)
+        appendLE32(&zip, centralOffset)
+        appendLE16(&zip, 0)  // comment len
+
+        try zip.write(to: url, options: .atomic)
     }
 }
