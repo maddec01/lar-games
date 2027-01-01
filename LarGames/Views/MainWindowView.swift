@@ -168,6 +168,8 @@ struct MainWindowView: View {
                         viewOptionsMenu
                     }
 
+                    displayModeToolbarMenu
+
                     Button {
                         appState.showingSetupAssistant = true
                     } label: {
@@ -423,6 +425,28 @@ struct MainWindowView: View {
         .help("Layout, filter, sort, and refresh library")
     }
 
+    private var displayModeToolbarMenu: some View {
+        Menu {
+            Section("Global Default Display Mode") {
+                ForEach(DisplayPolicy.allCases) { policy in
+                    Button {
+                        appState.globalDisplayPolicy = policy
+                    } label: {
+                        if appState.globalDisplayPolicy == policy {
+                            Label(policy.title, systemImage: "checkmark")
+                        } else {
+                            Text(policy.title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(appState.globalDisplayPolicy.title, systemImage: "macwindow")
+                .labelStyle(.titleAndIcon)
+        }
+        .help("Global default display mode for all games (individual titles can override in Game Details)")
+    }
+
     private func errorBanner(_ message: String) -> some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -586,7 +610,9 @@ struct MainWindowView: View {
                 .focusEffectDisabled()
                 .focused($activeFocus, equals: .library)
             case .achievements:
-                AchievementsView(appState: appState)
+                AchievementsView(appState: appState) { selected in
+                    detailGameID = selected.id
+                }
             case .saveVault:
                 SaveVaultView(appState: appState)
             case .runtimes:

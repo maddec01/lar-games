@@ -157,7 +157,9 @@ struct HomeOverviewView: View {
             }
             .padding(.top, 18)
             .padding(.bottom, 36)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var backgroundInstallsStrip: some View {

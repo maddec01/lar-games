@@ -63,6 +63,7 @@ struct InstallProgressSheet: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedBuild: BuildVariant
+    @State private var showTechnicalLog = false
 
     init(
         appState: AppState,
@@ -145,101 +146,105 @@ struct InstallProgressSheet: View {
 
             Divider()
 
-            VStack(alignment: .leading, spacing: 14) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
                 if !isInstalling && !didSucceed {
                     let knownBuilds = context.availableBuilds.isEmpty ? context.game.game.supportedBuilds : context.availableBuilds
                     let macAvailable = knownBuilds.isEmpty || knownBuilds.contains(.macOS)
                     let windowsAvailable = knownBuilds.isEmpty || knownBuilds.contains(.windows)
+                    let protiumReady = appState.runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status.isReady ?? false
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Build Variant")
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Choose How to Install")
                             .font(.subheadline.weight(.semibold))
-                        if macAvailable && windowsAvailable {
-                            Picker("Build Variant", selection: $selectedBuild) {
-                                Text("macOS Native (via Steam)").tag(BuildVariant.macOS)
-                                Text("Windows ARM64 Depot (DepotDownloader)").tag(BuildVariant.windows)
+
+                        HStack(spacing: 12) {
+                            if macAvailable {
+                                buildOptionCard(
+                                    variant: .macOS,
+                                    icon: "desktopcomputer",
+                                    title: "Mac Version",
+                                    badge: "Native",
+                                    description: "Runs natively on your Mac. Installs and plays through Steam."
+                                )
                             }
-                            .pickerStyle(.segmented)
-                            .labelsHidden()
-                        } else {
-                            HStack(spacing: 8) {
-                                Image(systemName: macAvailable ? "desktopcomputer" : "bolt.shield")
-                                    .foregroundStyle(accent)
-                                Text(macAvailable
-                                     ? "macOS Native build only (via Steam)"
-                                     : "Windows ARM64 Depot only (no native macOS build available on Steam)")
-                                    .font(.callout.weight(.medium))
+                            if windowsAvailable {
+                                buildOptionCard(
+                                    variant: .windows,
+                                    icon: "bolt.shield.fill",
+                                    title: "Windows Version",
+                                    badge: "Compatibility Layer",
+                                    description: "Downloads directly inside Lar Games and runs on Apple silicon using Metal + Proton/FEX."
+                                )
                             }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color.primary.opacity(0.05))
-                            )
                         }
 
                         if selectedBuild == .windows && !appState.depotDownloaderStatus.isReady {
-                            let isInstallingDepot = appState.activeRuntimeInstalls["depotdownloader-arm64"] != nil
-                            HStack(alignment: .center, spacing: 10) {
-                                if isInstallingDepot {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .foregroundStyle(accent)
-                                }
-                                Text(isInstallingDepot
-                                     ? (appState.activeRuntimeInstalls["depotdownloader-arm64"]?.message ?? "Installing DepotDownloader…")
-                                     : "DepotDownloader is needed for Windows Steam downloads. Lar Games can install it automatically in one click.")
+                            HStack(spacing: 8) {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(accent)
+                                Text("Lar Games will automatically set up its Windows download tool when you start.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Spacer()
-                                if !isInstallingDepot {
-                                    Button("Install Now") {
-                                        Task { _ = await appState.installOrUpdateRuntime(id: "depotdownloader-arm64") }
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(LarTheme.brandFill)
-                                    .controlSize(.small)
-                                }
                             }
-                            .padding(10)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(accent.opacity(colorScheme == .dark ? 0.14 : 0.09))
-                            )
-                        } else if selectedBuild == .windows {
-                            Text("DepotDownloader uses QR / Steam Guard sign-in inside an isolated 0700 session directory and never passes passwords in command arguments.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Opens Steam's official installer (`steam://install/\(context.game.game.steamAppID ?? 0)`) without modifying Steam configuration.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        }
+
+                        if selectedBuild == .windows && !protiumReady {
+                            HStack(spacing: 8) {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(.orange)
+                                Text("Playing Windows games requires Protium. You can download this game now and install Protium anytime from Runtimes & Updates.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }
 
                 if let statusMessage {
-                    HStack(spacing: 8) {
-                        if isInstalling {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else if didSucceed {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
-                        } else if didFail {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color(red: 0.78, green: 0.12, blue: 0.12))
-                        } else {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            if isInstalling {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else if didSucceed {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
+                            } else if didFail {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color(red: 0.78, green: 0.12, blue: 0.12))
+                            } else {
+                                Image(systemName: "info.circle.fill")
+                                    .foregroundStyle(accent)
+                            }
+                            Text(statusMessage)
+                                .font(.callout.weight(.medium))
+                                .lineLimit(2)
+                            Spacer()
+                            if isInstalling, let frac = appState.installProgressFractionByGameID[context.game.id] {
+                                Text("\(Int((min(max(frac, 0), 1) * 100).rounded()))%")
+                                    .font(.callout.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(accent)
+                            }
                         }
-                        Text(statusMessage)
-                            .font(.callout.weight(.medium))
-                            .lineLimit(2)
-                        Spacer()
+                        if isInstalling {
+                            if let frac = appState.installProgressFractionByGameID[context.game.id] {
+                                ProgressView(value: min(max(frac, 0), 1))
+                                    .progressViewStyle(.linear)
+                                    .tint(accent)
+                            } else {
+                                ProgressView()
+                                    .progressViewStyle(.linear)
+                                    .tint(accent)
+                            }
+                        }
                     }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.primary.opacity(0.05))
+                    )
                 }
 
                 if let qrImage = renderedQRImage {
@@ -248,7 +253,7 @@ struct InstallProgressSheet: View {
                             .interpolation(.none)
                             .resizable()
                             .aspectRatio(1, contentMode: .fit)
-                            .frame(width: 220, height: 220)
+                            .frame(width: 210, height: 210)
                             .background(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             .overlay(
@@ -258,13 +263,13 @@ struct InstallProgressSheet: View {
                             .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("Sign In with Steam Mobile App")
+                            Text("Confirm in Steam Mobile App")
                                 .font(.headline)
-                            Text("Open the Steam app on your phone, tap the Steam Guard QR scanner, and scan this code to authorize the Windows depot download.")
+                            Text("Open the Steam app on your phone and scan this QR code to start downloading \(context.game.game.title) directly into Lar Games.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("Session credentials stay isolated in a 0700 app-private directory.")
+                            Text("Your login stays private and is never saved as a password.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -282,11 +287,7 @@ struct InstallProgressSheet: View {
                 }
 
                 if !nonQRLogLines.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Installer Log")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-
+                    DisclosureGroup("Technical Details", isExpanded: $showTechnicalLog) {
                         ScrollViewReader { proxy in
                             ScrollView {
                                 Text(nonQRLogLines.joined(separator: "\n"))
@@ -297,7 +298,7 @@ struct InstallProgressSheet: View {
                                     .padding(10)
                                     .id("bottom")
                             }
-                            .frame(minHeight: renderedQRImage == nil ? 120 : 88, maxHeight: renderedQRImage == nil ? 180 : 112)
+                            .frame(minHeight: 100, maxHeight: 140)
                             .background(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color(nsColor: .textBackgroundColor))
@@ -310,18 +311,21 @@ struct InstallProgressSheet: View {
                                 proxy.scrollTo("bottom", anchor: .bottom)
                             }
                         }
+                        .padding(.top, 6)
                     }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            }
 
-            Spacer(minLength: 0)
             Divider()
 
             HStack {
                 Spacer()
                 if isInstalling {
-                    // Explicit single destructive cancel action while installing (no ambiguous "Close" that silently cancels!).
                     Button("Cancel Install", role: .destructive) {
                         appState.cancelActiveInstall()
                     }
@@ -340,13 +344,12 @@ struct InstallProgressSheet: View {
                     }
                     .keyboardShortcut(.cancelAction)
 
-                    Button(selectedBuild == .macOS ? "Install via Steam" : (logLines.isEmpty ? "Start Download" : "Retry Download")) {
+                    Button(selectedBuild == .macOS ? "Install Mac Version" : (logLines.isEmpty ? "Install Windows Version" : "Retry Download")) {
                         appState.startInstall(for: context.game, buildVariant: selectedBuild)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(LarTheme.brandFill)
                     .keyboardShortcut(.defaultAction)
-                    .disabled(selectedBuild == .windows && !appState.depotDownloaderStatus.isReady)
                 }
             }
             .padding(.horizontal, 20)
@@ -355,21 +358,72 @@ struct InstallProgressSheet: View {
         .frame(width: 620, height: sheetHeight)
     }
 
-    private var sheetHeight: CGFloat {
-        if renderedQRImage != nil { return 568 }
-        if !nonQRLogLines.isEmpty {
-            return (!isInstalling && !didSucceed) ? 520 : 440
+    private func buildOptionCard(
+        variant: BuildVariant,
+        icon: String,
+        title: String,
+        badge: String,
+        description: String
+    ) -> some View {
+        let isSelected = selectedBuild == variant
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                selectedBuild = variant
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(isSelected ? accent : .secondary)
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(isSelected ? accent : .secondary)
+                }
+                Text(badge)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isSelected ? accent : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill((isSelected ? accent : Color.secondary).opacity(colorScheme == .dark ? 0.20 : 0.12)))
+                Text(description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isSelected
+                          ? accent.opacity(colorScheme == .dark ? 0.16 : 0.09)
+                          : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(isSelected ? accent : Color.primary.opacity(0.09), lineWidth: isSelected ? 1.5 : 1)
+            )
         }
-        return 360
+        .buttonStyle(.plain)
+    }
+
+    private var sheetHeight: CGFloat {
+        if renderedQRImage != nil { return showTechnicalLog ? 610 : 500 }
+        if showTechnicalLog && !nonQRLogLines.isEmpty { return 480 }
+        return 380
     }
 
     private var headerSubtitle: String {
         if context.isOfflineOrUnknown {
-            return "Could not query Valve Store platform metadata. Choose whether to install the macOS or Windows build."
+            return "Choose whether to install the Mac or Windows version of this game."
         }
-        let buildsText = context.availableBuilds.map { $0 == .macOS ? "macOS" : "Windows" }.joined(separator: " & ")
+        let buildsText = context.availableBuilds.map { $0 == .macOS ? "Mac" : "Windows" }.joined(separator: " & ")
         return buildsText.isEmpty
-            ? "Choose the build variant to install for this Steam title."
-            : "Available builds: \(buildsText)."
+            ? "Choose how you want to install and play this game."
+            : "Available versions: \(buildsText)."
     }
 }

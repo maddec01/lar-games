@@ -72,11 +72,13 @@ struct SetupAssistantSheet: View {
     @State private var showingRASheet = false
     @State private var ssUsername = ""
     @State private var ssPassword = ""
-    @State private var ssDevID = ""
-    @State private var ssDevPassword = ""
-    @State private var showingSSDevKeys = false
     @State private var ssFeedback: String?
     @State private var isSavingSS = false
+    @State private var alsoMoveSaveVaultToPortable = true
+    @State private var pendingCustomRuntimesPath: String?
+    @State private var hasInitializedStorageChoice = false
+    @State private var portableScanSummary: String?
+    @State private var portableVolumeWarning: String?
 
     private var accent: Color {
         LarTheme.accent(for: colorScheme)
@@ -163,7 +165,7 @@ struct SetupAssistantSheet: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
         }
-        .frame(width: 720, height: 590)
+        .frame(width: 720, height: 660)
         .sheet(isPresented: $showingSteamSheet) {
             SteamQRSignInSheet(appState: appState) {
                 showingSteamSheet = false
@@ -305,70 +307,58 @@ struct SetupAssistantSheet: View {
                     .controlSize(.small)
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack {
-                        Image(systemName: "photo.stack")
-                            .foregroundStyle(accent)
-                        Text("ScreenScraper Retro Box Art (Optional)")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        if let user = appState.screenScraperUsername {
-                            Text("Signed in as \(user)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.green)
-                        }
-                    }
-                    Text("Sign in with just your ScreenScraper username and password for rich retro box art and fanart.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        TextField("Username", text: $ssUsername)
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("Password", text: $ssPassword)
-                            .textFieldStyle(.roundedBorder)
-                        Button(isSavingSS ? "Signing In…" : "Sign In") {
-                            Task {
-                                isSavingSS = true
-                                let err = await appState.signInScreenScraper(
-                                    username: ssUsername,
-                                    password: ssPassword,
-                                    customDevID: ssDevID.isEmpty ? nil : ssDevID,
-                                    customDevPassword: ssDevPassword.isEmpty ? nil : ssDevPassword
-                                )
-                                isSavingSS = false
-                                if let err {
-                                    ssFeedback = err
-                                } else {
-                                    ssPassword = ""
-                                    ssFeedback = "Signed in to ScreenScraper."
-                                }
+                if appState.hasBundledScreenScraperDevCreds {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Image(systemName: "photo.stack")
+                                .foregroundStyle(accent)
+                            Text("ScreenScraper Retro Box Art (Optional)")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if let user = appState.screenScraperUsername {
+                                Text("Signed in as \(user)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.green)
                             }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isSavingSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
-                    }
-                    if !appState.hasBundledScreenScraperDevCreds {
-                        DisclosureGroup("Advanced: Developer Keys (local self-builds only)", isExpanded: $showingSSDevKeys) {
-                            HStack(spacing: 8) {
-                                TextField("Developer ID", text: $ssDevID)
-                                    .textFieldStyle(.roundedBorder)
-                                SecureField("Developer Password", text: $ssDevPassword)
-                                    .textFieldStyle(.roundedBorder)
-                            }
-                            .padding(.top, 4)
-                        }
-                        .font(.caption)
-                    }
-                    if let ssFeedback {
-                        Text(ssFeedback)
+                        Text("Sign in with just your ScreenScraper username and password for rich retro box art and fanart.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("Username", text: $ssUsername)
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("Password", text: $ssPassword)
+                                .textFieldStyle(.roundedBorder)
+                            Button(isSavingSS ? "Signing In…" : "Sign In") {
+                                Task {
+                                    isSavingSS = true
+                                    let err = await appState.signInScreenScraper(
+                                        username: ssUsername,
+                                        password: ssPassword
+                                    )
+                                    isSavingSS = false
+                                    if let err {
+                                        ssFeedback = err
+                                    } else {
+                                        ssPassword = ""
+                                        ssFeedback = "Signed in to ScreenScraper."
+                                    }
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isSavingSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
+                        }
+                        if let ssFeedback {
+                            Text(ssFeedback)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .padding(14)
+                    .background(cardBackground)
+                    .overlay(cardBorder)
                 }
-                .padding(14)
-                .background(cardBackground)
-                .overlay(cardBorder)
             }
 
             if selectedCategories.contains(.nintendoSwitch) {
@@ -407,7 +397,7 @@ struct SetupAssistantSheet: View {
     // MARK: - Step 2: Display Policy & Automatic Background Runtime Setup
 
     private var displayAndFinishStep: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Default Display Policy")
                     .font(.headline)
@@ -430,13 +420,122 @@ struct SetupAssistantSheet: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
+            VStack(alignment: .leading, spacing: 10) {
+                let isPortablePending = pendingCustomRuntimesPath != nil && !(pendingCustomRuntimesPath?.isEmpty ?? true)
+                HStack {
+                    Image(systemName: isPortablePending ? "externaldrive.fill" : "internaldrive.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Where Should Runtimes & Cores Be Stored?")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Keep them on this Mac, or pick a portable drive so you can plug into any Mac and play immediately.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+
+                HStack(spacing: 10) {
+                    if !isPortablePending {
+                        Button {
+                            pendingCustomRuntimesPath = nil
+                            portableScanSummary = nil
+                            portableVolumeWarning = nil
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text("This Mac (Standard)")
+                            }
+                            .font(.callout.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+
+                        Button {
+                            pickPortableRuntimesFolder()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "externaldrive.badge.plus")
+                                Text("Choose Portable Drive…")
+                            }
+                            .font(.callout.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            pendingCustomRuntimesPath = nil
+                            portableScanSummary = nil
+                            portableVolumeWarning = nil
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "internaldrive")
+                                Text("This Mac (Standard)")
+                            }
+                            .font(.callout.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button {
+                            pickPortableRuntimesFolder()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text("Change Portable Folder…")
+                            }
+                            .font(.callout.weight(.medium))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+                    }
+                }
+
+                if let customPath = pendingCustomRuntimesPath, !customPath.isEmpty {
+                    Text(customPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Toggle("Also store Save Vault on this portable drive", isOn: $alsoMoveSaveVaultToPortable)
+                        .font(.caption)
+                }
+                if let portableScanSummary {
+                    Text(portableScanSummary)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(accent)
+                }
+                if let portableVolumeWarning {
+                    Text(portableVolumeWarning)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(cardBackground)
+            .overlay(cardBorder)
+            .onAppear {
+                if !hasInitializedStorageChoice {
+                    hasInitializedStorageChoice = true
+                    pendingCustomRuntimesPath = appState.customRuntimesPath
+                    if let existingPath = appState.customRuntimesPath, !existingPath.isEmpty {
+                        let inspection = appState.inspectPortableFolder(at: URL(fileURLWithPath: existingPath, isDirectory: true))
+                        portableScanSummary = inspection.summaryText
+                        if let vaultPath = appState.customSaveVaultPath {
+                            alsoMoveSaveVaultToPortable = vaultPath.hasPrefix(existingPath)
+                        }
+                    }
+                }
+            }
+
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Automatically install missing emulators, cores & DepotDownloader in the background", isOn: $appState.autoInstallMissingRuntimes)
+                Toggle("Automatically install missing emulators, cores & game tools in the background", isOn: $appState.autoInstallMissingRuntimes)
                     .toggleStyle(.switch)
-                Text("Lar Games will silently fetch only the missing managed tools needed for your chosen systems (Switch emulators remain suggestion-only).")
+                Text("Lar Games will silently download only what is missing for your chosen systems — with zero popups (Switch emulators remain suggestion-only).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             .background(cardBackground)
             .overlay(cardBorder)
@@ -492,14 +591,54 @@ struct SetupAssistantSheet: View {
         }
     }
 
+    private func pickPortableRuntimesFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Portable Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            pendingCustomRuntimesPath = url.path
+            let inspection = appState.inspectPortableFolder(at: url)
+            portableScanSummary = inspection.summaryText
+            let supportsSymlinks = (try? url.resourceValues(forKeys: [.volumeSupportsSymbolicLinksKey]).volumeSupportsSymbolicLinks) ?? true
+            portableVolumeWarning = supportsSymlinks
+                ? nil
+                : "This volume reports limited symlink support. An APFS-formatted portable drive is recommended for portable emulators."
+        }
+    }
+
     private func finishSetup() {
         appState.hasCompletedOnboarding = true
         let wantedSystems = selectedCategories.reduce(into: Set<PlatformSystem>()) { acc, cat in
             acc.formUnion(cat.targetSystems)
         }
         let wantsSteam = selectedCategories.contains(.steam)
-        if appState.autoInstallMissingRuntimes {
-            Task {
+        let chosenPortablePath = pendingCustomRuntimesPath
+        let shouldMoveVault = (chosenPortablePath != nil && !(chosenPortablePath?.isEmpty ?? true)) && alsoMoveSaveVaultToPortable
+        let vaultCurrentlyInChosenRoot: Bool = {
+            guard let existingRoot = appState.customRuntimesPath, !existingRoot.isEmpty,
+                  let existingVault = appState.customSaveVaultPath, !existingVault.isEmpty
+            else { return false }
+            let normRoot = URL(fileURLWithPath: existingRoot, isDirectory: true).standardizedFileURL.path
+            let normVault = URL(fileURLWithPath: existingVault, isDirectory: true).standardizedFileURL.path
+            let prefix = normRoot.hasSuffix("/") ? normRoot : normRoot + "/"
+            return normVault == normRoot || normVault.hasPrefix(prefix)
+        }()
+        let needsStorageUpdate = (chosenPortablePath != appState.customRuntimesPath)
+            || shouldMoveVault
+            || (vaultCurrentlyInChosenRoot && !alsoMoveSaveVaultToPortable)
+        let shouldAutoInstall = appState.autoInstallMissingRuntimes
+
+        Task {
+            var storageFailed = false
+            if needsStorageUpdate {
+                if await appState.setCustomRuntimesRoot(chosenPortablePath, alsoMoveSaveVault: shouldMoveVault) != nil {
+                    storageFailed = true
+                }
+            }
+            if shouldAutoInstall && !storageFailed {
                 await appState.autoInstallMissingDependenciesInBackground(
                     for: wantedSystems,
                     includeWindowsSteam: wantsSteam

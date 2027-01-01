@@ -100,6 +100,19 @@ enum InstallAttemptPhase: Equatable {
     case cancelled
 }
 
+struct GameRuntimeDetails: Sendable, Equatable {
+    let runnerID: RunnerID
+    let runtimeName: String
+    let version: String?
+    let coreDisplayName: String?
+    let coreFilename: String?
+    let isCoreInstalled: Bool
+    let locationLabel: String
+    let locationPath: String?
+    let status: RuntimeStatus
+    let autoInstallRuntimeID: String?
+}
+
 @MainActor
 @Observable
 final class AppState {
@@ -110,10 +123,12 @@ final class AppState {
     private static let steamID64Key = "works.lar.games.steamID64"
     private static let raHardcoreKey = "works.lar.games.raHardcore"
     private static let saveVaultPathKey = "works.lar.games.saveVaultPath"
+    private static let customRuntimesPathKey = "works.lar.games.customRuntimesPath"
+    private static let artworkCheckedSignaturesKey = "works.lar.games.artworkCheckedSignatures"
     private static let autoInstallRuntimesKey = "works.lar.games.autoInstallMissingRuntimes"
     private static let onboardingCompletedKey = "works.lar.games.onboardingCompleted"
 
-    let paths: LarGamesPaths
+    private(set) var paths: LarGamesPaths
     let hostCapabilities: HostCapabilities
     private let secretStore: any SecretStore
     private let steamCredentialCoordinator: SteamCredentialCoordinator
@@ -145,7 +160,7 @@ final class AppState {
     var isHydratingArtwork: Bool = false
     var backgroundArtworkProgressText: String? = nil
     private var backgroundArtworkTask: Task<Void, Never>?
-    private var artworkHydrationAttemptedGameIDs: Set<String> = []
+    private var artworkCheckedSignatureByGameID: [String: String] = [:]
     private var suppressAutoHydrationAfterClear: Bool = false
     private var steamPlatformProbeTask: Task<Void, Never>?
     private var steamPlatformProbedAppIDs: Set<Int> = []
@@ -171,6 +186,7 @@ final class AppState {
     var launchingGameIDs: Set<String> = []
     /// Live install status text keyed by `gameID` (STRICTLY while an install is actively running).
     var installProgressByGameID: [String: String] = [:]
+    var installProgressFractionByGameID: [String: Double] = [:]
     /// Dismissible post-install outcome notice keyed by `gameID` (never disables Play/Install!).
     var installStatusBannerByGameID: [String: String] = [:]
     /// Active interactive install sheet & streaming terminal/QR lines.
@@ -232,6 +248,7 @@ final class AppState {
     var activeRuntimeInstalls: [String: RuntimeInstallProgress] = [:]
     private var activeRuntimeInstallGenerations: [String: Int] = [:]
     private var inFlightRuntimeInstallTasks: [String: Task<String, Never>] = [:]
+    private var detailArtworkHydratedGameIDs: Set<String> = []
     private var achievementsAccountEpoch: Int = 0
     private var needsResyncAchievements: Bool = false
     private var steamPlatformProbeGeneration: Int = 0
@@ -331,6 +348,16 @@ final class AppState {
         }
     }
 
+    var customRuntimesPath: String? {
+        didSet {
+            if let path = customRuntimesPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Self.customRuntimesPathKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.customRuntimesPathKey)
+            }
+        }
+    }
+
     var customConsoleArtFolderPath: String? {
         didSet {
             if let path = customConsoleArtFolderPath, !path.isEmpty {
@@ -341,13 +368,18 @@ final class AppState {
         }
     }
 
-    init(paths: LarGamesPaths = .defaultLocal(), secretStore: any SecretStore = KeychainStore()) {
-        self.paths = paths
+    init(paths: LarGamesPaths? = nil, secretStore: any SecretStore = KeychainStore()) {
+        let savedCustomRuntimesPath = UserDefaults.standard.string(forKey: Self.customRuntimesPathKey)
+        let customRuntimesURL: URL? = savedCustomRuntimesPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(customRuntimesRoot: customRuntimesURL)
+        self.paths = resolvedPaths
+        self.customRuntimesPath = savedCustomRuntimesPath
+        self.artworkCheckedSignatureByGameID = (UserDefaults.standard.dictionary(forKey: Self.artworkCheckedSignaturesKey) as? [String: String]) ?? [:]
         self.hostCapabilities = .current
         self.secretStore = secretStore
         self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: secretStore)
         self.workspaceBridge = WorkspaceSessionBridgeImpl()
-        self.profileStore = CompatibilityProfileStore(userOverridesURL: paths.compatibilityOverridesURL)
+        self.profileStore = CompatibilityProfileStore(userOverridesURL: resolvedPaths.compatibilityOverridesURL)
         self.steamClient = SteamWebAPIClient()
         let savedPolicy = UserDefaults.standard.string(forKey: Self.displayPolicyKey)
             .flatMap(DisplayPolicy.init(rawValue:)) ?? .fullscreenWithMenuBar
@@ -387,12 +419,12 @@ final class AppState {
         self.screenScraperUsername = try? secretStore.secret(forAccount: KeychainAccount.screenScraperUsername)
         self.localSteamUserHints = SteamWebAPIClient.detectLocalSteamUsers()
 
-        let rtManager = RuntimeManager(paths: paths, hostCapabilities: hostCapabilities)
+        let rtManager = RuntimeManager(paths: resolvedPaths, hostCapabilities: hostCapabilities)
         self.runtimeManager = rtManager
         self.runtimeUpdateService = RuntimeUpdateService(runtimeManager: rtManager)
         let registry = RunnerRegistry(
             runtimeManager: rtManager,
-            paths: paths,
+            paths: resolvedPaths,
             hostCapabilities: hostCapabilities,
             profileStore: profileStore,
             screenMetricsProvider: {
@@ -405,20 +437,20 @@ final class AppState {
         self.savePathResolver = SavePathResolver(
             runnerRegistry: registry,
             manifestStore: .bundled(),
-            paths: paths
+            paths: resolvedPaths
         )
 
         do {
-            let db = try SQLiteDatabase(path: paths.databaseURL.path)
+            let db = try SQLiteDatabase(path: resolvedPaths.databaseURL.path)
             let repo = LibraryRepository(database: db)
             self.repository = repo
             self.scanner = LibraryScannerCoordinator(repository: repo)
-            let cache = ArtworkDiskCache(rootDirectory: paths.artworkCacheDirectory)
+            let cache = ArtworkDiskCache(rootDirectory: resolvedPaths.artworkCacheDirectory)
             self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: secretStore)
             let monitor = ProcessSessionMonitor(
                 repository: repo,
                 runtimeManager: rtManager,
-                paths: paths,
+                paths: resolvedPaths,
                 workspace: workspaceBridge,
                 onSessionChange: { [weak self] in
                     Task { @MainActor [weak self] in
@@ -439,11 +471,11 @@ final class AppState {
                 repository: repo
             )
             let effectiveVaultURL = savedVaultPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
-                ?? paths.defaultSaveVaultDirectory
+                ?? resolvedPaths.defaultSaveVaultDirectory
             self.saveVaultManager = SaveVaultManager(
                 repository: repo,
                 sessionMonitor: monitor,
-                paths: paths,
+                paths: resolvedPaths,
                 vaultRootURL: effectiveVaultURL
             )
         } catch {
@@ -629,28 +661,52 @@ final class AppState {
         startBackgroundArtworkHydrationIfNeeded()
     }
 
+    private var currentArtworkProviderSignature: String {
+        let enabled = ArtworkProviderConfig.reconciled(artworkProviderConfigs)
+            .filter(\.isEnabled)
+            .map { cfg -> String in
+                let credReady = hasCredentials(for: cfg.providerID) ? "1" : "0"
+                return "\(cfg.providerID.rawValue):\(credReady)"
+            }
+        return enabled.joined(separator: "|")
+    }
+
+    private func persistArtworkCheckedSignatures() {
+        UserDefaults.standard.set(artworkCheckedSignatureByGameID, forKey: Self.artworkCheckedSignaturesKey)
+    }
+
     /// Gently fetches missing covers (Steam CDN, Libretro Thumbnails, ScreenScraper if signed in)
-    /// into local `ArtworkCache/` after a library scan finishes — zero idle polling!
-    /// Skips games already attempted this session and respects explicit "Clear Automated Cache".
+    /// into local `ArtworkCache/` after a library scan finishes — zero idle polling and ZERO
+    /// redundant re-fetching across app restarts! Only re-checks when a new game appears, a new
+    /// artwork provider is enabled/signed in, or the user explicitly triggers a refresh.
     func startBackgroundArtworkHydrationIfNeeded(forceRetryAttempted: Bool = false) {
         guard let artworkManager else { return }
         if suppressAutoHydrationAfterClear && !forceRetryAttempted {
             return
         }
         if forceRetryAttempted {
-            artworkHydrationAttemptedGameIDs.removeAll()
+            artworkCheckedSignatureByGameID.removeAll()
+            persistArtworkCheckedSignatures()
             suppressAutoHydrationAfterClear = false
         }
+        let providerSig = currentArtworkProviderSignature
         let cacheRoot = paths.artworkCacheDirectory
         let candidates = games.filter { game in
-            guard !artworkHydrationAttemptedGameIDs.contains(game.id) else { return false }
-            guard let cover = game.artwork[.cover] else { return true }
-            if let rel = cover.localCachePath, !rel.isEmpty {
-                let abs = cacheRoot.appendingPathComponent(rel).path
-                return !FileManager.default.fileExists(atPath: abs)
+            // Check local disk cache FIRST: if a cover record exists and its cached file is intact, skip it.
+            // If the local cache file was deleted/evicted on disk, re-fetch even if previously marked checked!
+            if let cover = game.artwork[.cover] {
+                if let rel = cover.localCachePath, !rel.isEmpty {
+                    let abs = cacheRoot.appendingPathComponent(rel).path
+                    if FileManager.default.fileExists(atPath: abs) { return false }
+                }
+                if let src = cover.sourceURL, src.hasPrefix("/"),
+                   FileManager.default.fileExists(atPath: src) {
+                    return false
+                }
+                return true
             }
-            if let src = cover.sourceURL, src.hasPrefix("/") {
-                return !FileManager.default.fileExists(atPath: src)
+            if !forceRetryAttempted && artworkCheckedSignatureByGameID[game.id] == providerSig {
+                return false
             }
             return true
         }
@@ -671,35 +727,48 @@ final class AppState {
             var updatedSinceReload = 0
             self.backgroundArtworkProgressText = "Fetching cover art (0/\(total))…"
 
-            // Process in small batches of 3 so UI stays buttery smooth and remote servers aren't hammered;
-            // batch DB reloads to at most once per 12 updated titles + once on completion.
-            let batchSize = 3
+            // Fast single-slot `.cover` hydration in batches of 4; hero/logo/icon hydrate lazily when opening Game Details.
+            let batchSize = 4
             var idx = 0
             while idx < candidates.count {
                 if Task.isCancelled { break }
                 let end = min(idx + batchSize, candidates.count)
                 let slice = Array(candidates[idx..<end])
                 idx = end
-                for item in slice {
-                    self.artworkHydrationAttemptedGameIDs.insert(item.id)
-                }
 
-                let updatedCount = await withTaskGroup(of: Bool.self) { group in
+                let outcomes = await withTaskGroup(of: (String, ArtworkManager.CoverHydrationOutcome).self) { group in
                     for item in slice {
                         group.addTask {
-                            let summary = await artworkManager.scrapeAllSlots(
-                                for: item,
-                                configs: configs,
-                                overwriteNonUser: false
-                            )
-                            return !summary.updatedSlots.isEmpty
+                            let outcome = await artworkManager.scrapeCoverOnly(for: item, configs: configs)
+                            return (item.id, outcome)
                         }
                     }
-                    var hits = 0
-                    for await didUpdate in group {
-                        if didUpdate { hits += 1 }
+                    var results: [(String, ArtworkManager.CoverHydrationOutcome)] = []
+                    for await pair in group {
+                        results.append(pair)
                     }
-                    return hits
+                    return results
+                }
+
+                guard !Task.isCancelled else { break }
+                var updatedCount = 0
+                var signaturesChanged = false
+                for (gameID, outcome) in outcomes {
+                    switch outcome {
+                    case .updated:
+                        updatedCount += 1
+                        self.artworkCheckedSignatureByGameID[gameID] = providerSig
+                        signaturesChanged = true
+                    case .definitiveNotFound:
+                        self.artworkCheckedSignatureByGameID[gameID] = providerSig
+                        signaturesChanged = true
+                    case .transientFailure:
+                        // Offline, timeout, rate-limit, or 5xx: leave unchecked so next launch retries automatically!
+                        break
+                    }
+                }
+                if signaturesChanged {
+                    self.persistArtworkCheckedSignatures()
                 }
 
                 completed += slice.count
@@ -1333,7 +1402,10 @@ final class AppState {
         }
 
         // Automatically install missing managed runtime/core on demand when enabled (Switch is suggestion-only).
-        if autoInstallMissingRuntimes && runner.id != .switchMetal && runner.id != .windowsProton && runner.id != .nativeMacOS {
+        // Skip auto-install when the configured portable drive is unplugged so the user immediately sees
+        // clear "Reconnect your portable drive" guidance instead of downloading into a disconnected mount.
+        let portableDriveDisconnected = paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable
+        if !portableDriveDisconnected && autoInstallMissingRuntimes && runner.id != .switchMetal && runner.id != .windowsProton && runner.id != .nativeMacOS {
             let status = await runner.runtimeStatus()
             if !status.isReady {
                 await autoInstallMissingDependenciesInBackground(for: [libraryGame.game.platformSystem], includeWindowsSteam: false)
@@ -1494,12 +1566,14 @@ final class AppState {
         installTerminalLines = []
         installStatusBannerByGameID.removeValue(forKey: libraryGame.id)
         installProgressByGameID[libraryGame.id] = "Preparing installation…"
+        installProgressFractionByGameID[libraryGame.id] = 0.05
 
         activeInstallTask = Task { [weak self] in
             guard let self else { return }
             let result = await self.performInstall(libraryGame, preferredBuild: buildVariant, attemptID: attemptID)
             guard self.activeInstallID == attemptID else { return }
             self.installProgressByGameID.removeValue(forKey: libraryGame.id)
+            self.installProgressFractionByGameID.removeValue(forKey: libraryGame.id)
             self.installingGameID = nil
             switch result {
             case let .succeeded(msg):
@@ -1521,6 +1595,7 @@ final class AppState {
         activeInstallID = nil
         if let id = installingGameID {
             installProgressByGameID.removeValue(forKey: id)
+            installProgressFractionByGameID.removeValue(forKey: id)
             installStatusBannerByGameID[id] = "Installation cancelled."
         }
         installingGameID = nil
@@ -1590,6 +1665,17 @@ final class AppState {
 
         let gameID = libraryGame.id
 
+        // If installing a Windows game and the download helper isn't ready yet, install it silently as Step 1!
+        if targetVariant == .windows && !depotDownloaderStatus.isReady {
+            installProgressByGameID[gameID] = "Setting up Windows game downloader…"
+            installProgressFractionByGameID[gameID] = 0.08
+            let setupMsg = await installOrUpdateRuntime(id: "depotdownloader-arm64")
+            if Task.isCancelled { return .cancelled }
+            guard depotDownloaderStatus.isReady else {
+                return .failed("Could not prepare the Windows game downloader: \(setupMsg)")
+            }
+        }
+
         do {
             try Task.checkCancellation()
             let outcome = try await runner.install(
@@ -1597,7 +1683,12 @@ final class AppState {
             ) { [weak self] progress in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeInstallID == attemptID else { return }
-                    self.installProgressByGameID[gameID] = progress.message
+                    self.installProgressByGameID[gameID] = Self.friendlyInstallMessage(progress.message)
+                    if let frac = progress.fractionCompleted {
+                        self.installProgressFractionByGameID[gameID] = frac
+                    } else if let parsed = Self.parseInstallPercentage(from: progress.terminalLine ?? progress.message) {
+                        self.installProgressFractionByGameID[gameID] = parsed
+                    }
                     if let line = progress.terminalLine {
                         self.installTerminalLines.append(line)
                         if self.installTerminalLines.count > 400 {
@@ -1792,6 +1883,11 @@ final class AppState {
     }
 
     func installOrUpdateRuntime(id: String) async -> String {
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            let msg = "Your portable drive is disconnected. Reconnect it or switch runtime storage back to This Mac in Runtimes & Updates."
+            self.errorMessage = msg
+            return msg
+        }
         if let existingTask = inFlightRuntimeInstallTasks[id] {
             return await existingTask.value
         }
@@ -1884,6 +1980,11 @@ final class AppState {
         guard id != RunnerID.windowsProton.rawValue && id != RunnerID.switchMetal.rawValue && id != RunnerID.nativeMacOS.rawValue else {
             return "This runtime is managed outside Lar Games."
         }
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            let msg = "Your portable drive is disconnected. Reconnect it or switch runtime storage back to This Mac in Runtimes & Updates."
+            self.errorMessage = msg
+            return msg
+        }
         if let existingTask = inFlightRuntimeInstallTasks[id] {
             return await existingTask.value
         }
@@ -1961,6 +2062,200 @@ final class AppState {
         return await task.value
     }
 
+    /// Updates the managed runtimes & RetroArch cores root (e.g. a portable SSD `/Volumes/PORTABLE/LarGames`
+    /// or `nil` for standard local storage) live without needing an app restart!
+    /// When a Save Vault migration is also required (moving into `<root>/SaveVault` or reverting an in-root
+    /// portable Save Vault back to local Application Support), performs the vault migration FIRST so a
+    /// disconnected drive or busy Save Vault never splits runtime storage from Save Vault or loses the
+    /// prior portable-root association. Returns an error message on failure, or `nil` on success.
+    @discardableResult
+    func setCustomRuntimesRoot(_ path: String?, alsoMoveSaveVault: Bool = false) async -> String? {
+        let previousCustomRoot = paths.customRuntimesRoot?.standardizedFileURL.path
+        let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newURL = (trimmed?.isEmpty == false) ? URL(fileURLWithPath: trimmed!, isDirectory: true) : nil
+
+        // Determine whether Save Vault must migrate alongside this storage change BEFORE mutating runtime paths.
+        if alsoMoveSaveVault, let newURL {
+            let vaultURL = newURL.appendingPathComponent("SaveVault", isDirectory: true)
+            let ok = await setCustomSaveVaultPath(vaultURL.path)
+            if !ok {
+                let reason = saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress."
+                let msg = "Could not move Save Vault to the portable folder (\(reason)). Runtime storage was kept unchanged so you can retry."
+                self.errorMessage = msg
+                return msg
+            }
+        } else if let previousCustomRoot,
+                  let currentVault = customSaveVaultPath,
+                  !currentVault.isEmpty {
+            let normalizedVault = URL(fileURLWithPath: currentVault, isDirectory: true).standardizedFileURL.path
+            let prefix = previousCustomRoot.hasSuffix("/") ? previousCustomRoot : previousCustomRoot + "/"
+            if normalizedVault == previousCustomRoot || normalizedVault.hasPrefix(prefix) {
+                let ok = await useDefaultLocalSaveVault()
+                if !ok {
+                    let reason = saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress."
+                    let msg = "Could not move Save Vault back to This Mac (\(reason)). Reconnect your portable drive and try again — runtime storage was kept unchanged so automatic recovery stays available."
+                    self.errorMessage = msg
+                    return msg
+                }
+            }
+        }
+
+        let newPaths = paths.withCustomRuntimesRoot(newURL)
+        self.paths = newPaths
+        self.customRuntimesPath = newURL?.path
+
+        if let runtimeManager {
+            await runtimeManager.updatePaths(newPaths)
+            let registry = RunnerRegistry(
+                runtimeManager: runtimeManager,
+                paths: newPaths,
+                hostCapabilities: hostCapabilities,
+                profileStore: profileStore,
+                screenMetricsProvider: {
+                    await MainActor.run {
+                        WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
+                    }
+                }
+            )
+            self.runnerRegistry = registry
+            self.savePathResolver = SavePathResolver(
+                runnerRegistry: registry,
+                manifestStore: .bundled(),
+                paths: newPaths
+            )
+        }
+        await refreshRuntimes()
+        await checkAllRuntimeAndAppUpdates()
+        return nil
+    }
+
+    func inspectPortableFolder(at url: URL) -> PortableDriveInspection {
+        RuntimeManager.inspectPortableFolder(at: url)
+    }
+
+    /// Returns exact runtime, version, core, and storage details used to launch `game` for `GameDetailView`.
+    func runtimeDetails(for game: LibraryGame) -> GameRuntimeDetails {
+        let runnerID = resolvedRunnerID(for: game)
+        let summary = runtimeSummaries.first { $0.runnerID == runnerID }
+        let status = summary?.status ?? .missing(guidance: "")
+
+        let runtimeName: String = {
+            switch runnerID {
+            case .nativeMacOS: return "Native macOS"
+            case .windowsProton: return "Windows Compatibility Layer (Proton / FEX + Metal)"
+            case .retroArch: return "RetroArch"
+            case .ppsspp: return "PPSSPP"
+            case .dolphin: return "Dolphin"
+            case .switchMetal:
+                if let path = status.resolvedPath {
+                    let appName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                    if !appName.isEmpty { return "\(appName) (Switch)" }
+                }
+                return "MacGlantine (Recommended)"
+            }
+        }()
+
+        let coreFilename: String? = (runnerID == .retroArch) ? RetroArchRunner.coreFilename(for: game.game.platformSystem) : nil
+        let coreDisplayName: String? = coreFilename.map(Self.friendlyCoreName(for:))
+        let isCoreInstalled: Bool = coreFilename.map { installedRetroArchCores.contains($0) } ?? true
+
+        let version: String?
+        let locationLabel: String
+        let locationPath: String?
+        switch status {
+        case let .ready(ver, path, source, _):
+            version = ver
+            locationPath = (runnerID == .nativeMacOS) ? nil : path
+            switch source {
+            case .builtin:
+                locationLabel = "Built-in macOS"
+            case .managed:
+                locationLabel = paths.isUsingCustomRuntimesRoot ? "Portable Drive" : "Managed by Lar Games"
+            case .systemApplication:
+                locationLabel = "Applications"
+            case .externalProtium:
+                locationLabel = "Protium Runtime"
+            }
+        case .missing, .invalidSignature, .unsupportedHost:
+            version = nil
+            locationPath = nil
+            locationLabel = "Not Installed"
+        }
+
+        let autoInstallID: String? = {
+            switch runnerID {
+            case .retroArch, .ppsspp, .dolphin: return runnerID.rawValue
+            default: return nil
+            }
+        }()
+
+        return GameRuntimeDetails(
+            runnerID: runnerID,
+            runtimeName: runtimeName,
+            version: version,
+            coreDisplayName: coreDisplayName,
+            coreFilename: coreFilename,
+            isCoreInstalled: isCoreInstalled,
+            locationLabel: locationLabel,
+            locationPath: locationPath,
+            status: status,
+            autoInstallRuntimeID: autoInstallID
+        )
+    }
+
+    static func friendlyCoreName(for coreFilename: String) -> String {
+        switch coreFilename {
+        case "gambatte_libretro.dylib": return "Gambatte (GB / GBC)"
+        case "mgba_libretro.dylib": return "mGBA (Game Boy Advance)"
+        case "snes9x_libretro.dylib": return "Snes9x (SNES)"
+        case "mesen_libretro.dylib": return "Mesen (NES)"
+        case "mupen64plus_next_libretro.dylib": return "Mupen64Plus-Next (N64)"
+        case "melondsds_libretro.dylib": return "melonDS DS (Nintendo DS)"
+        case "swanstation_libretro.dylib": return "SwanStation (PlayStation)"
+        case "mednafen_saturn_libretro.dylib": return "Beetle Saturn"
+        case "flycast_libretro.dylib": return "Flycast (Dreamcast)"
+        case "genesis_plus_gx_libretro.dylib": return "Genesis Plus GX"
+        case "mednafen_pce_fast_libretro.dylib": return "Beetle PCE Fast"
+        case "stella_libretro.dylib": return "Stella (Atari 2600)"
+        case "fbneo_libretro.dylib": return "FinalBurn Neo (Arcade / Neo Geo)"
+        case "mednafen_ngp_libretro.dylib": return "Beetle NeoPop"
+        default:
+            return coreFilename.replacingOccurrences(of: "_libretro.dylib", with: "")
+        }
+    }
+
+    private static func friendlyInstallMessage(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("qr") || lower.contains("steam guard") || lower.contains("scan") {
+            return "Scan the QR code in the Steam Mobile App to authorize this download…"
+        }
+        if lower.contains("depotdownloader") {
+            return "Downloading game files from Steam…"
+        }
+        if lower.contains("pre-allocat") || lower.contains("allocating") {
+            return "Preparing disk space for game files…"
+        }
+        if lower.contains("validat") || lower.contains("verify") {
+            return "Verifying downloaded game files…"
+        }
+        if lower.contains("downloading") || lower.contains("%") {
+            return "Downloading game files…"
+        }
+        return raw.replacingOccurrences(of: "DepotDownloader", with: "Steam Downloader")
+            .replacingOccurrences(of: "Windows depot", with: "Windows game")
+    }
+
+    private static func parseInstallPercentage(from line: String) -> Double? {
+        // Matches patterns like `42.5%` or `42.50%` emitted during download progress.
+        guard let regex = try? NSRegularExpression(pattern: #"(\d{1,3}(?:\.\d{1,2})?)%"#),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let range = Range(match.range(at: 1), in: line),
+              let pct = Double(line[range]),
+              pct >= 0 && pct <= 100
+        else { return nil }
+        return pct / 100.0
+    }
+
     private func refreshSingleRuntimeUpdateInfo(id: String) async {
         guard let runtimeUpdateService else { return }
         let updated: RuntimeUpdateInfo?
@@ -1983,6 +2278,11 @@ final class AppState {
 
     @discardableResult
     func ensureRetroArchCoreInstalled(for system: PlatformSystem) async -> String? {
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            let msg = "Your portable drive is disconnected. Reconnect it to install RetroArch cores."
+            self.errorMessage = msg
+            return msg
+        }
         guard let coreFilename = RetroArchRunner.coreFilename(for: system) else { return nil }
         let key = "retroarch-core:\(coreFilename)"
         if let existingTask = inFlightRuntimeInstallTasks[key] {
@@ -2022,6 +2322,9 @@ final class AppState {
         includeWindowsSteam: Bool
     ) async {
         guard runtimeUpdateService != nil else { return }
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return
+        }
         await refreshRuntimes()
 
         // 1. Ensure DepotDownloader if Steam / Windows games are used.
@@ -2085,7 +2388,9 @@ final class AppState {
         backgroundArtworkTask?.cancel()
         backgroundArtworkProgressText = nil
         suppressAutoHydrationAfterClear = true
-        artworkHydrationAttemptedGameIDs.removeAll()
+        artworkCheckedSignatureByGameID.removeAll()
+        detailArtworkHydratedGameIDs.removeAll()
+        persistArtworkCheckedSignatures()
         do {
             try await artworkManager.clearAutomatedCache()
             await reloadFromDatabase()
@@ -2098,7 +2403,9 @@ final class AppState {
     func hydrateClearedRemoteArtwork() async -> Int {
         guard let artworkManager else { return 0 }
         suppressAutoHydrationAfterClear = false
-        artworkHydrationAttemptedGameIDs.removeAll()
+        artworkCheckedSignatureByGameID.removeAll()
+        detailArtworkHydratedGameIDs.removeAll()
+        persistArtworkCheckedSignatures()
         isHydratingArtwork = true
         defer { isHydratingArtwork = false }
         let restored = await artworkManager.hydrateClearedRemoteArtwork()
@@ -2451,8 +2758,16 @@ final class AppState {
         }
     }
 
-    func setCustomSaveVaultPath(_ path: String) async {
-        guard let saveVaultManager, !isPerformingSaveVaultOp else { return }
+    @discardableResult
+    func setCustomSaveVaultPath(_ path: String) async -> Bool {
+        guard let saveVaultManager else {
+            saveVaultStatusMessage = "Save Vault is unavailable."
+            return false
+        }
+        guard !isPerformingSaveVaultOp else {
+            saveVaultStatusMessage = "Another Save Vault operation is currently in progress."
+            return false
+        }
         isPerformingSaveVaultOp = true
         defer { isPerformingSaveVaultOp = false }
         do {
@@ -2464,19 +2779,29 @@ final class AppState {
             saveVaultStatusMessage = migrated > 0
                 ? "Migrated \(migrated) Save Vault \(iWord) to \(path)."
                 : "Save Vault location updated to \(path)."
+            return true
         } catch {
             saveVaultStatusMessage = error.localizedDescription
+            return false
         }
     }
 
     func useICloudSaveVault() async {
         let iCloudBase = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Mobile Documents/com~apple~CloudDocs/Lar Games Vault", isDirectory: true)
-        await setCustomSaveVaultPath(iCloudBase.path)
+        _ = await setCustomSaveVaultPath(iCloudBase.path)
     }
 
-    func useDefaultLocalSaveVault() async {
-        guard let saveVaultManager, !isPerformingSaveVaultOp else { return }
+    @discardableResult
+    func useDefaultLocalSaveVault() async -> Bool {
+        guard let saveVaultManager else {
+            saveVaultStatusMessage = "Save Vault is unavailable."
+            return false
+        }
+        guard !isPerformingSaveVaultOp else {
+            saveVaultStatusMessage = "Another Save Vault operation is currently in progress."
+            return false
+        }
         isPerformingSaveVaultOp = true
         defer { isPerformingSaveVaultOp = false }
         do {
@@ -2488,8 +2813,10 @@ final class AppState {
             saveVaultStatusMessage = migrated > 0
                 ? "Migrated \(migrated) Save Vault \(iWord) back to local Application Support."
                 : "Save Vault reset to local Application Support."
+            return true
         } catch {
             saveVaultStatusMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -2504,10 +2831,49 @@ final class AppState {
         saveVaultRefreshToken += 1
     }
 
+    /// Lazily hydrates hero, logo, and icon artwork the first time a user opens `GameDetailView`
+    /// for a game whose startup scan only cached its `.cover`. Never overwrites user artwork overrides.
+    private func hydrateDetailArtworkIfNeeded(for libraryGame: LibraryGame) {
+        guard let artworkManager, !suppressAutoHydrationAfterClear else { return }
+        guard !detailArtworkHydratedGameIDs.contains(libraryGame.id) else { return }
+        let cacheRoot = paths.artworkCacheDirectory
+        func hasCachedSlot(_ slot: ArtworkSlot) -> Bool {
+            guard let rec = libraryGame.artwork[slot] else { return false }
+            if let rel = rec.localCachePath, !rel.isEmpty {
+                return FileManager.default.fileExists(atPath: cacheRoot.appendingPathComponent(rel).path)
+            }
+            if let src = rec.sourceURL, src.hasPrefix("/") {
+                return FileManager.default.fileExists(atPath: src)
+            }
+            return false
+        }
+        let needsHero = !hasCachedSlot(.hero)
+        let needsLogo = !hasCachedSlot(.logo)
+        guard needsHero || needsLogo else {
+            detailArtworkHydratedGameIDs.insert(libraryGame.id)
+            return
+        }
+        detailArtworkHydratedGameIDs.insert(libraryGame.id)
+        let configs = artworkProviderConfigs
+        Task { [weak self] in
+            guard let self else { return }
+            let report = await artworkManager.scrapeAllSlots(for: libraryGame, configs: configs, overwriteNonUser: false)
+            if !report.updatedSlots.isEmpty {
+                await self.reloadFromDatabase()
+                await self.refreshArtworkCacheUsage()
+            } else if !report.failedProviders.isEmpty {
+                // Allow retry later if any provider failed transiently (e.g. offline/timeout/5xx).
+                self.detailArtworkHydratedGameIDs.remove(libraryGame.id)
+            }
+        }
+    }
+
     /// Loads per-game achievements & session history for `GameDetailView`, triggering an on-demand
-    /// achievement fetch if the user is signed in and this game has not been synced yet.
+    /// achievement fetch if the user is signed in and this game has not been synced yet, plus lazy
+    /// hero/logo artwork hydration when opening Game Details for the first time.
     func loadGameDetailsData(for libraryGame: LibraryGame, forceSyncAchievements: Bool = false) async {
         guard let repository else { return }
+        hydrateDetailArtworkIfNeeded(for: libraryGame)
         let epoch = achievementsAccountEpoch
         let steamAcct = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         let activeSteam: String? = (isSteamConnected && !steamAcct.isEmpty) ? steamAcct : nil

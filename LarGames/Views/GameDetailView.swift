@@ -109,6 +109,7 @@ struct GameDetailView: View {
                     }
 
                     overviewStrip
+                    runtimeAndDisplaySection
                     achievementsDetailSection
                     playtimeHistorySection
                     installationsSection
@@ -342,8 +343,8 @@ struct GameDetailView: View {
             .overlay {
                 LinearGradient(
                     stops: [
-                        .init(color: .black.opacity(0.24), location: 0.0),
-                        .init(color: .clear, location: 0.22),
+                        .init(color: .black.opacity(0.46), location: 0.0),
+                        .init(color: .black.opacity(0.14), location: 0.22),
                         .init(color: pageBackground.opacity(0.32), location: 0.55),
                         .init(color: pageBackground.opacity(0.78), location: 0.82),
                         .init(color: pageBackground, location: 1.0),
@@ -852,6 +853,194 @@ struct GameDetailView: View {
                 .foregroundStyle(.secondary)
         }
         .padding(.bottom, 16)
+    }
+
+    // MARK: - Runtime & Display Section (Exact Runtime Transparency)
+
+    private var runtimeAndDisplaySection: some View {
+        let rt = appState.runtimeDetails(for: libraryGame)
+        let activeDisplay = appState.effectiveDisplayPolicy(for: libraryGame)
+        let hasPerGameDisplayOverride = libraryGame.override?.displayPolicy != nil
+        let isInstallingRT = rt.autoInstallRuntimeID.flatMap { appState.activeRuntimeInstalls[$0] } != nil
+        let isInstallingCore = rt.coreFilename.flatMap { appState.activeRuntimeInstalls["retroarch-core:\($0)"] } != nil
+        let successTint: Color = colorScheme == .dark
+            ? Color(red: 0.42, green: 0.88, blue: 0.56)
+            : Color(red: 0.06, green: 0.44, blue: 0.18)
+        let warnTint: Color = colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0)
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Runtime & Display")
+                .font(.title3.weight(.semibold))
+
+            HStack(alignment: .center, spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: rt.runnerID == .nativeMacOS ? "desktopcomputer" : (rt.runnerID == .windowsProton ? "bolt.shield.fill" : "cpu"))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(accentColor)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        let runtimeHeading: String = {
+                            guard let ver = rt.version, !ver.isEmpty else { return rt.runtimeName }
+                            if rt.runnerID == .nativeMacOS && ver.hasPrefix("macOS") {
+                                return "Native \(ver)"
+                            }
+                            return "\(rt.runtimeName) \(ver)"
+                        }()
+                        Text(runtimeHeading)
+                            .font(.subheadline.weight(.semibold))
+
+                        if rt.status.isReady && rt.isCoreInstalled {
+                            Text("Ready")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(successTint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.green.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                        } else if rt.status.isReady && !rt.isCoreInstalled {
+                            Text("Core Missing")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(warnTint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                        } else {
+                            Text("Not Installed")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(warnTint)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
+                        }
+
+                        Text(rt.locationLabel)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    }
+
+                    if let coreName = rt.coreDisplayName {
+                        Text("Emulator Core: \(coreName)\(rt.isCoreInstalled ? "" : " (needs download)")")
+                            .font(.caption)
+                            .foregroundStyle(rt.isCoreInstalled ? .secondary : warnTint)
+                    }
+
+                    if let path = rt.locationPath {
+                        Text(path)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 8) {
+                    if !rt.status.isReady, let installID = rt.autoInstallRuntimeID {
+                        Button {
+                            Task {
+                                launchNote = await appState.installOrUpdateRuntime(id: installID)
+                            }
+                        } label: {
+                            if isInstallingRT {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Installing…")
+                                }
+                            } else {
+                                Label("Install Runtime", systemImage: "arrow.down.circle.fill")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+                        .controlSize(.small)
+                        .disabled(isInstallingRT)
+                    } else if rt.status.isReady && !rt.isCoreInstalled {
+                        Button {
+                            Task {
+                                launchNote = await appState.ensureRetroArchCoreInstalled(for: libraryGame.game.platformSystem)
+                            }
+                        } label: {
+                            if isInstallingCore {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Installing Core…")
+                                }
+                            } else {
+                                Label("Install Core", systemImage: "arrow.down.circle.fill")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LarTheme.brandFill)
+                        .controlSize(.small)
+                        .disabled(isInstallingCore)
+                    }
+
+                    Menu {
+                        Button {
+                            let updated = GameOverride(
+                                id: libraryGame.override?.id ?? UUID().uuidString.lowercased(),
+                                gameID: libraryGame.id,
+                                preferredBuild: libraryGame.override?.preferredBuild,
+                                runnerID: libraryGame.override?.runnerID,
+                                displayPolicy: nil,
+                                launchArgs: libraryGame.override?.launchArgs ?? [],
+                                envVars: libraryGame.override?.envVars ?? [:],
+                                customSavePaths: libraryGame.override?.customSavePaths ?? []
+                            )
+                            Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
+                        } label: {
+                            if !hasPerGameDisplayOverride {
+                                Label("Use Global (\(appState.globalDisplayPolicy.title))", systemImage: "checkmark")
+                            } else {
+                                Text("Use Global (\(appState.globalDisplayPolicy.title))")
+                            }
+                        }
+                        Divider()
+                        ForEach(DisplayPolicy.allCases) { policy in
+                            Button {
+                                let updated = GameOverride(
+                                    id: libraryGame.override?.id ?? UUID().uuidString.lowercased(),
+                                    gameID: libraryGame.id,
+                                    preferredBuild: libraryGame.override?.preferredBuild,
+                                    runnerID: libraryGame.override?.runnerID,
+                                    displayPolicy: policy,
+                                    launchArgs: libraryGame.override?.launchArgs ?? [],
+                                    envVars: libraryGame.override?.envVars ?? [:],
+                                    customSavePaths: libraryGame.override?.customSavePaths ?? []
+                                )
+                                Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
+                            } label: {
+                                if hasPerGameDisplayOverride && activeDisplay == policy {
+                                    Label(policy.title, systemImage: "checkmark")
+                                } else {
+                                    Text(policy.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(activeDisplay.title, systemImage: "macwindow")
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .padding(14)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
     }
 
     // MARK: - Achievements Section (In Game Details)

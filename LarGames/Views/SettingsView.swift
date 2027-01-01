@@ -75,9 +75,6 @@ struct SettingsView: View {
     @State private var showingRASignIn = false
     @State private var ssUsername: String = ""
     @State private var ssPassword: String = ""
-    @State private var ssDevID: String = ""
-    @State private var ssDevPassword: String = ""
-    @State private var showingSSAdvanced = false
     @State private var isSigningInSS = false
     @State private var ssFeedback: String?
 
@@ -89,6 +86,7 @@ struct SettingsView: View {
 
     @State private var confirmingClearCache = false
     @State private var cacheActionMessage: String?
+    @State private var runtimeStorageFeedback: String?
 
     init(
         appState: AppState,
@@ -203,9 +201,6 @@ struct SettingsView: View {
             autoChecks = appDelegate.automaticallyChecksForUpdates
             if let existing = appState.screenScraperUsername {
                 ssUsername = existing
-            }
-            if !appState.hasBundledScreenScraperDevCreds {
-                showingSSAdvanced = true
             }
         }
         .onChange(of: searchQuery) { _, _ in
@@ -433,8 +428,12 @@ struct SettingsView: View {
                                     tint: appState.screenScraperUsername != nil ? successTint : .secondary
                                 )
                             }
-                            Text(appState.screenScraperUsername.map { "Signed in as \($0) for retro box art & fanart." }
-                                 ?? "Sign in with just your ScreenScraper username and password.")
+                            Text(
+                                appState.screenScraperUsername.map { "Signed in as \($0) for retro box art & fanart." }
+                                ?? (appState.hasBundledScreenScraperDevCreds
+                                    ? "Sign in with just your ScreenScraper username and password."
+                                    : "Optional retro artwork service.")
+                            )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -455,52 +454,39 @@ struct SettingsView: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        TextField("", text: $ssUsername, prompt: Text("Username"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                        SecureField("", text: $ssPassword, prompt: Text("Password"))
-                            .labelsHidden()
-                            .textFieldStyle(.roundedBorder)
-                        Button(isSigningInSS ? "Signing In…" : "Sign In") {
-                            Task {
-                                isSigningInSS = true
-                                let err = await appState.signInScreenScraper(
-                                    username: ssUsername,
-                                    password: ssPassword,
-                                    customDevID: ssDevID.isEmpty ? nil : ssDevID,
-                                    customDevPassword: ssDevPassword.isEmpty ? nil : ssDevPassword
-                                )
-                                isSigningInSS = false
-                                if let err {
-                                    ssFeedback = err
-                                } else {
-                                    ssPassword = ""
-                                    ssFeedback = "Saved ScreenScraper credentials securely in Keychain."
+                    if appState.hasBundledScreenScraperDevCreds {
+                        HStack(spacing: 8) {
+                            TextField("", text: $ssUsername, prompt: Text("Username"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                            SecureField("", text: $ssPassword, prompt: Text("Password"))
+                                .labelsHidden()
+                                .textFieldStyle(.roundedBorder)
+                            Button(isSigningInSS ? "Signing In…" : "Sign In") {
+                                Task {
+                                    isSigningInSS = true
+                                    let err = await appState.signInScreenScraper(
+                                        username: ssUsername,
+                                        password: ssPassword
+                                    )
+                                    isSigningInSS = false
+                                    if let err {
+                                        ssFeedback = err
+                                    } else {
+                                        ssPassword = ""
+                                        ssFeedback = "Signed in to ScreenScraper."
+                                    }
                                 }
                             }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LarTheme.brandFill)
+                            .controlSize(.small)
+                            .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-                        .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
-                    }
-
-                    if !appState.hasBundledScreenScraperDevCreds {
-                        DisclosureGroup("Advanced: Custom Developer Credentials (local builds only)", isExpanded: $showingSSAdvanced) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                TextField("Developer ID", text: $ssDevID)
-                                    .textFieldStyle(.roundedBorder)
-                                SecureField("Developer Password", text: $ssDevPassword)
-                                    .textFieldStyle(.roundedBorder)
-                                Text("Official signed releases inject developer credentials automatically at build time.")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.top, 6)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    } else {
+                        Text("ScreenScraper sign-in is enabled automatically in official signed Lar Games releases. Libretro Thumbnails and local artwork are already active.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
 
                     if let ssFeedback {
@@ -943,9 +929,51 @@ struct SettingsView: View {
         return Form {
             Section {
                 Toggle("Automatically install missing runtimes & cores", isOn: $appState.autoInstallMissingRuntimes)
-                Text("Quietly downloads DepotDownloader, RetroArch cores, PPSSPP, or Dolphin in the background when needed. Switch emulators are never auto-downloaded (MacGlantine is suggested).")
+                Text("Quietly downloads RetroArch, cores, PPSSPP, Dolphin, and Windows game tools in the background with zero popups. Switch emulators are never auto-downloaded (MacGlantine is suggested).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Runtime & Core Storage Folder")
+                            .font(.subheadline.weight(.medium))
+                        Text(appState.customRuntimesPath ?? "This Mac (Application Support)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button(appState.paths.isUsingCustomRuntimesRoot ? "Change…" : "Choose Portable Drive…") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseDirectories = true
+                        panel.canChooseFiles = false
+                        panel.canCreateDirectories = true
+                        panel.prompt = "Use Folder"
+                        if panel.runModal() == .OK, let url = panel.url {
+                            Task {
+                                runtimeStorageFeedback = await appState.setCustomRuntimesRoot(url.path)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    if appState.paths.isUsingCustomRuntimesRoot {
+                        Button("Use This Mac") {
+                            Task {
+                                runtimeStorageFeedback = await appState.setCustomRuntimesRoot(nil)
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                if let runtimeStorageFeedback {
+                    Text(runtimeStorageFeedback)
+                        .font(.caption)
+                        .foregroundStyle(warningTint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Installed Runtimes & Emulators")

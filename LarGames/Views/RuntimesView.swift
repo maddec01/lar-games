@@ -28,6 +28,7 @@ struct RuntimesView: View {
             VStack(alignment: .leading, spacing: 24) {
                 headerRow
                 appUpdateAndHostCard
+                runtimeStorageCard
 
                 if !appState.activeRuntimeInstalls.isEmpty {
                     activeInstallsBanner
@@ -116,8 +117,9 @@ struct RuntimesView: View {
                 }
             }
             .padding(28)
-            .frame(maxWidth: 980, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
             if appState.runtimeSummaries.isEmpty {
                 await appState.refreshRuntimes()
@@ -146,7 +148,9 @@ struct RuntimesView: View {
                 pendingUninstallTarget = nil
             }
         } message: {
-            Text("Removes only the Lar-managed copy inside Application Support/Lar Games/Runtimes. System apps in /Applications, ROMs, and saves are never touched.")
+            Text(appState.paths.isUsingCustomRuntimesRoot
+                 ? "Removes only the Lar-managed copy inside your portable runtime folder. System apps in /Applications, ROMs, and saves are never touched."
+                 : "Removes only the Lar-managed copy inside Application Support/Lar Games/Runtimes. System apps in /Applications, ROMs, and saves are never touched.")
         }
         .confirmationDialog(
             "Reinstall \(pendingReinstallTarget?.name ?? "Runtime")?",
@@ -170,6 +174,119 @@ struct RuntimesView: View {
         } message: {
             Text("Downloads and verifies a fresh copy before replacing the current managed installation. If the download fails or you are offline, your existing runtime stays untouched.")
         }
+    }
+
+    private var runtimeStorageCard: some View {
+        let isPortable = appState.paths.isUsingCustomRuntimesRoot
+        let isMounted = appState.paths.isCustomRuntimesRootAvailable
+        let activePath = appState.paths.customRuntimesRoot?.path ?? appState.paths.runtimesDirectory.path
+
+        return HStack(spacing: 14) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill((isPortable ? accent : Color.secondary).opacity(colorScheme == .dark ? 0.22 : 0.12))
+                    .frame(width: 44, height: 44)
+                Image(systemName: isPortable ? "externaldrive.fill" : "internaldrive.fill")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(isPortable ? accent : .secondary)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("Runtime & Core Storage")
+                        .font(.headline)
+                    statusPill(
+                        text: isPortable ? (isMounted ? "Portable Drive" : "Drive Disconnected") : "This Mac",
+                        tone: isPortable ? (isMounted ? .ready : .warning) : .neutral
+                    )
+                }
+                Text(isPortable
+                     ? (isMounted
+                        ? "Managed emulators and RetroArch cores live on this folder so you can plug this drive into another Mac and play immediately."
+                        : "Reconnect your portable drive to access your installed emulators and cores.")
+                     : "Stored in Application Support on this Mac. Choose a portable drive folder to carry your emulators and cores between Macs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(activePath)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 8) {
+                Button(isPortable ? "Change Folder…" : "Choose Portable Drive…") {
+                    let panel = NSOpenPanel()
+                    panel.canChooseDirectories = true
+                    panel.canChooseFiles = false
+                    panel.canCreateDirectories = true
+                    panel.prompt = "Use Folder"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        Task {
+                            if let err = await appState.setCustomRuntimesRoot(url.path) {
+                                feedbackMessage = err
+                            } else {
+                                let scan = appState.inspectPortableFolder(at: url)
+                                feedbackMessage = scan.summaryText
+                            }
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if isPortable {
+                    Button("Use This Mac") {
+                        Task {
+                            if let err = await appState.setCustomRuntimesRoot(nil) {
+                                feedbackMessage = err
+                            } else {
+                                feedbackMessage = "Switched runtime storage back to This Mac."
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(16)
+        .background(cardBackground)
+        .overlay(cardBorder)
+    }
+
+    private func runtimeProgressInlineCard(_ progress: RuntimeInstallProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                statusPill(text: progress.stage, tone: .accent)
+                Text(progress.message)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let frac = progress.fractionCompleted {
+                    Text("\(Int((min(max(frac, 0), 1) * 100).rounded()))%")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(accent)
+                }
+            }
+            if let frac = progress.fractionCompleted {
+                ProgressView(value: min(max(frac, 0), 1))
+                    .progressViewStyle(.linear)
+                    .tint(accent)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(accent)
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(accent.opacity(colorScheme == .dark ? 0.12 : 0.07))
+        )
     }
 
     private var headerRow: some View {
@@ -359,13 +476,7 @@ struct RuntimesView: View {
                 }
 
                 if let activeProgress {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(activeProgress.message)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(accent)
-                    }
+                    runtimeProgressInlineCard(activeProgress)
                 } else {
                     Text(summary.detail)
                         .font(.caption)
@@ -475,14 +586,14 @@ struct RuntimesView: View {
         let activeProgress = appState.activeRuntimeInstalls[id]
 
         return HStack(alignment: .center, spacing: 14) {
-            Image(systemName: "arrow.down.doc")
+            Image(systemName: "arrow.down.circle")
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(appState.depotDownloaderStatus.isReady ? accent : .secondary)
                 .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("DepotDownloader (ARM64)")
+                    Text("Windows Steam Game Downloader")
                         .font(.subheadline.weight(.semibold))
                     statusBadge(for: appState.depotDownloaderStatus)
                     if case let .ready(ver, _, _, _) = appState.depotDownloaderStatus {
@@ -494,12 +605,7 @@ struct RuntimesView: View {
                 }
 
                 if let activeProgress {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.mini)
-                        Text(activeProgress.message)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(accent)
-                    }
+                    runtimeProgressInlineCard(activeProgress)
                 } else {
                     Text(depotDetailText)
                         .font(.caption)
@@ -554,7 +660,7 @@ struct RuntimesView: View {
 
                 if activeProgress == nil && isManagedDepot {
                     Button("Reinstall") {
-                        pendingReinstallTarget = (id: id, name: "DepotDownloader (ARM64)")
+                        pendingReinstallTarget = (id: id, name: "Windows Steam Game Downloader")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -681,8 +787,8 @@ struct RuntimesView: View {
 
     private func sourceLabel(_ source: RuntimeSource, version: String) -> String {
         switch source {
-        case .externalProtium: return "Protium · Team \(RuntimeManager.protiumExpectedTeamID)"
-        case .managed: return "Managed · \(version)"
+        case .externalProtium: return "Protium (Verified)"
+        case .managed: return appState.paths.isUsingCustomRuntimesRoot ? "Portable · \(version)" : "Managed · \(version)"
         case .systemApplication: return "/Applications · \(version)"
         case .builtin: return version
         }

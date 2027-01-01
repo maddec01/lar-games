@@ -11,12 +11,32 @@ enum AchievementFeedFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// Native macOS Unified Achievements view merging Steam Achievements and RetroAchievements
-/// (with separate Softcore and Hardcore timestamps and one-time RA password-to-token sign-in).
+enum AchievementOverviewTab: String, CaseIterable, Identifiable {
+    case byGame = "By Game"
+    case recentUnlocks = "Recent Unlocks"
+
+    var id: String { rawValue }
+}
+
+enum AchievementGameFilter: String, CaseIterable, Identifiable {
+    case all = "All Games"
+    case inProgress = "In Progress"
+    case perfected = "Perfected (100%)"
+    case steam = "Steam"
+    case retroAchievements = "RetroAchievements"
+
+    var id: String { rawValue }
+}
+
+/// Native macOS Unified Achievements Hub with a per-game completion overview (cover art + progress bars +
+/// perfected badges) AND a chronological Recent Unlocks feed across Steam & RetroAchievements.
 struct AchievementsView: View {
     @Bindable var appState: AppState
+    var onOpenDetail: ((LibraryGame) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
+    @State private var overviewTab: AchievementOverviewTab = .byGame
+    @State private var gameFilter: AchievementGameFilter = .all
     @State private var filter: AchievementFeedFilter = .all
     @State private var searchText: String = ""
     @State private var showingRASignInSheet = false
@@ -55,6 +75,57 @@ struct AchievementsView: View {
             }
         }
         return items
+    }
+
+    private struct GameAchievementCardData: Identifiable {
+        let game: LibraryGame
+        let summary: AchievementSummary
+        var id: String { game.id }
+        var isPerfected: Bool { summary.totalCount > 0 && summary.unlockedCount >= summary.totalCount }
+    }
+
+    private var trackedGamesWithAchievements: [GameAchievementCardData] {
+        appState.visibleLibraryGames.compactMap { game -> GameAchievementCardData? in
+            guard let summary = appState.achievementSummariesByGameID[game.id],
+                  summary.totalCount > 0 else { return nil }
+            return GameAchievementCardData(game: game, summary: summary)
+        }
+        .sorted { lhs, rhs in
+            if lhs.summary.completionFraction != rhs.summary.completionFraction {
+                return lhs.summary.completionFraction > rhs.summary.completionFraction
+            }
+            if lhs.summary.unlockedCount != rhs.summary.unlockedCount {
+                return lhs.summary.unlockedCount > rhs.summary.unlockedCount
+            }
+            return lhs.game.game.title.localizedCaseInsensitiveCompare(rhs.game.game.title) == .orderedAscending
+        }
+    }
+
+    private var filteredTrackedGames: [GameAchievementCardData] {
+        var list = trackedGamesWithAchievements
+        switch gameFilter {
+        case .all: break
+        case .inProgress:
+            list = list.filter { $0.summary.unlockedCount > 0 && !$0.isPerfected }
+        case .perfected:
+            list = list.filter(\.isPerfected)
+        case .steam:
+            list = list.filter { $0.game.game.source == .steam }
+        case .retroAchievements:
+            list = list.filter { $0.game.game.source == .rom }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !q.isEmpty {
+            list = list.filter {
+                $0.game.game.title.localizedCaseInsensitiveContains(q)
+                    || $0.game.game.platformSystem.displayName.localizedCaseInsensitiveContains(q)
+            }
+        }
+        return list
+    }
+
+    private var perfectedGamesCount: Int {
+        trackedGamesWithAchievements.filter(\.isPerfected).count
     }
 
     private var canSyncAnyService: Bool {
@@ -99,10 +170,10 @@ struct AchievementsView: View {
                     )
                 }
 
-                feedSection
+                overviewContentSection
             }
             .padding(28)
-            .frame(maxWidth: 1080, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: $showingRASignInSheet) {
@@ -120,7 +191,7 @@ struct AchievementsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Unified Achievements")
                     .font(.largeTitle.weight(.bold))
-                Text("Steam Achievements and RetroAchievements (Softcore & Hardcore) in one chronological feed.")
+                Text("Track per-game completion, perfected titles, and recent unlocks across Steam and RetroAchievements.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -141,36 +212,41 @@ struct AchievementsView: View {
 
     private var summaryStrip: some View {
         let kpis = appState.achievementKPIs
+        let overallPct = kpis.totalTracked > 0
+            ? Int((Double(kpis.unlockedCount) / Double(kpis.totalTracked) * 100.0).rounded())
+            : 0
         return HStack(spacing: 14) {
             kpiCard(
                 label: "UNLOCKED",
                 value: "\(kpis.unlockedCount)",
                 caption: kpis.totalTracked == 0
                     ? "No synced achievements"
-                    : "of \(kpis.totalTracked) tracked",
+                    : "of \(kpis.totalTracked) (\(overallPct)% overall)",
                 icon: "trophy.fill",
                 tint: accent
             )
             kpiCard(
+                label: "PERFECTED GAMES",
+                value: "\(perfectedGamesCount)",
+                caption: trackedGamesWithAchievements.isEmpty
+                    ? "Complete 100% of a game"
+                    : "of \(trackedGamesWithAchievements.count) tracked \(trackedGamesWithAchievements.count == 1 ? "game" : "games")",
+                icon: "crown.fill",
+                tint: goldTint
+            )
+            kpiCard(
                 label: "HARDCORE",
                 value: "\(kpis.hardcoreCount)",
-                caption: "Hardcore unlocks",
+                caption: "RetroAchievements hardcore",
                 icon: "flame.fill",
                 tint: goldTint
             )
             kpiCard(
                 label: "RETRO POINTS",
                 value: "\(kpis.earnedPoints)",
-                caption: "Earned across ROMs",
+                caption: "\(connectedCount) / 2 accounts connected",
                 icon: "star.fill",
                 tint: successTint
-            )
-            kpiCard(
-                label: "ACCOUNTS",
-                value: "\(connectedCount) / 2",
-                caption: connectedCount == 2 ? "Steam & RA connected" : "Keychain-protected",
-                icon: "person.badge.key.fill",
-                tint: .secondary
             )
         }
     }
@@ -349,26 +425,44 @@ struct AchievementsView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var feedSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Picker("Filter", selection: $filter) {
-                    ForEach(AchievementFeedFilter.allCases) { mode in
-                        Text(mode.rawValue).tag(mode)
+    private var overviewContentSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 14) {
+                Picker("View", selection: $overviewTab) {
+                    ForEach(AchievementOverviewTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(maxWidth: 480)
+                .frame(width: 240)
+
+                if overviewTab == .byGame {
+                    Picker("Game Filter", selection: $gameFilter) {
+                        ForEach(AchievementGameFilter.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                } else {
+                    Picker("Filter", selection: $filter) {
+                        ForEach(AchievementFeedFilter.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
 
                 Spacer()
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                    TextField("Filter achievements or games", text: $searchText)
+                    TextField(overviewTab == .byGame ? "Filter games" : "Filter achievements or games", text: $searchText)
                         .textFieldStyle(.plain)
-                        .frame(width: 210)
+                        .frame(width: 220)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -381,6 +475,137 @@ struct AchievementsView: View {
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
                 )
             }
+
+            if overviewTab == .byGame {
+                gamesOverviewGrid
+            } else {
+                feedListContent
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var gamesOverviewGrid: some View {
+        let items = filteredTrackedGames
+        if items.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "trophy")
+                    .font(.system(size: 32, weight: .light))
+                    .foregroundStyle(.secondary)
+                Text(trackedGamesWithAchievements.isEmpty ? "No achievements synced yet" : "No games match the current filter")
+                    .font(.headline)
+                Text(trackedGamesWithAchievements.isEmpty
+                     ? "Connect Steam or RetroAchievements above and click Sync Achievements to see your per-game progress."
+                     : "Try switching the filter or clearing your search query.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 44)
+        } else {
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 300, maximum: 420), spacing: 14)],
+                spacing: 14
+            ) {
+                ForEach(items) { item in
+                    gameAchievementProgressCard(item)
+                }
+            }
+        }
+    }
+
+    private func gameAchievementProgressCard(_ item: GameAchievementCardData) -> some View {
+        let summary = item.summary
+        let pct = Int((summary.completionFraction * 100).rounded())
+        let isSteam = item.game.game.source == .steam
+
+        return Button {
+            onOpenDetail?(item.game)
+        } label: {
+            HStack(spacing: 14) {
+                GameCoverArtworkView(
+                    libraryGame: item.game,
+                    width: 58,
+                    height: 84,
+                    isSelected: false,
+                    achievementProgress: summary.totalCount > 0 ? summary.completionFraction : nil,
+                    cacheRoot: appState.paths.artworkCacheDirectory
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text(item.game.game.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if item.isPerfected {
+                            Label("100%", systemImage: "crown.fill")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(goldTint)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(goldTint.opacity(colorScheme == .dark ? 0.22 : 0.14)))
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text(isSteam ? "Steam" : "RetroAchievements")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(isSteam ? accent : successTint)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(item.game.game.platformSystem.displayName)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("\(summary.unlockedCount) / \(summary.totalCount) unlocked")
+                                .font(.caption.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(pct)%")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(item.isPerfected ? goldTint : accent)
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.10))
+                                Capsule()
+                                    .fill(item.isPerfected ? goldTint : accent)
+                                    .frame(width: max(summary.unlockedCount > 0 ? 4 : 0, geo.size.width * CGFloat(summary.completionFraction)))
+                            }
+                        }
+                        .frame(height: 5)
+                    }
+
+                    if summary.hardcoreCount > 0 {
+                        Text("\(summary.hardcoreCount) Hardcore")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(goldTint)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(item.isPerfected ? goldTint.opacity(0.35) : Color.primary.opacity(0.08), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var feedListContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
 
             if filteredFeed.isEmpty {
                 VStack(spacing: 10) {
