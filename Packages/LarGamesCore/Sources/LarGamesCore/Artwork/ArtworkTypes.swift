@@ -15,7 +15,7 @@ public enum ArtworkProviderID: String, Codable, CaseIterable, Sendable, Identifi
     public var displayName: String {
         switch self {
         case .local: return "Local Sources"
-        case .steamCDN: return "Steam CDN"
+        case .steamCDN: return "Steam"
         case .libretroThumbnails: return "Libretro Thumbnails"
         case .retroAchievements: return "RetroAchievements"
         case .steamGridDB: return "SteamGridDB"
@@ -28,21 +28,21 @@ public enum ArtworkProviderID: String, Codable, CaseIterable, Sendable, Identifi
     public var subtitle: String {
         switch self {
         case .local:
-            return "Steam library cache & custom grids, ROM sidecars, RetroArch/ES-DE media, embedded PSP/GC art, and macOS app icons."
+            return "Steam cache and custom art, ROM folder images, RetroArch/ES-DE media, embedded ROM art, and macOS app icons."
         case .steamCDN:
-            return "Official Steam vertical covers, heroes, logos, and headers (no sign-in required)."
+            return "Official Steam covers, backdrops, logos, and headers."
         case .libretroThumbnails:
-            return "Community console box art and title screens for emulated systems (no sign-in required)."
+            return "Community box art and title screens for emulated consoles."
         case .retroAchievements:
-            return "Console badges and game box art when RetroAchievements is connected."
+            return "Box art and icons when signed in to RetroAchievements."
         case .steamGridDB:
-            return "Community grids, heroes, logos, and icons across PC & console games (requires API key)."
+            return "Community covers, backdrops, logos, and icons (requires an API key)."
         case .screenScraper:
-            return "High-resolution retro console box art, wheels, and fanart (requires ScreenScraper developer & user credentials)."
+            return "High-resolution retro box art, logos, and fanart (requires a ScreenScraper account)."
         case .igdb:
-            return "Broad cover and backdrop catalog across all platforms (requires Twitch Client ID & Secret)."
+            return "Covers and backdrops across all platforms (requires Twitch Client ID and Secret)."
         case .userCustom:
-            return "User-selected local image override."
+            return "Custom local image."
         }
     }
 
@@ -209,14 +209,12 @@ public enum ArtworkHTTPError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .nonHTTPSURL(url):
-            return "Blocked non-HTTPS artwork URL: \(ArtworkCandidate.redactedDisplayURL(url))"
-        case let .httpStatus(code, url):
-            return "HTTP \(code) from \(url.host ?? ArtworkCandidate.redactedDisplayURL(url))"
+        case .nonHTTPSURL:
+            return "Blocked an insecure artwork link."
+        case .httpStatus, .invalidResponse:
+            return "Couldn't load artwork from this provider."
         case let .responseTooLarge(limit):
-            return "Artwork response exceeded the \(max(1, limit / (1024 * 1024))) MB safety limit."
-        case .invalidResponse:
-            return "Invalid HTTP response from artwork provider."
+            return "Artwork file exceeded the \(max(1, limit / (1024 * 1024))) MB limit."
         }
     }
 }

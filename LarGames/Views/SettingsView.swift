@@ -42,15 +42,15 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
         case .accounts:
             return ["steam", "qr", "sign in", "login", "retroachievements", "screenscraper", "steamgriddb", "igdb", "keychain", "password"]
         case .display:
-            return ["display", "policy", "window", "fullscreen", "menu bar", "couch", "borderless", "screen"]
+            return ["display", "display mode", "window", "fullscreen", "menu bar", "couch", "borderless", "screen"]
         case .appearance:
             return ["appearance", "shelf", "grid", "poster", "aspect", "layout", "cards"]
         case .library:
-            return ["library", "folders", "roms", "steam", "scan", "setup", "wizard", "standalone"]
+            return ["library", "folders", "roms", "steam", "scan", "rescan", "setup", "setup assistant", "standalone"]
         case .artwork:
             return ["artwork", "covers", "providers", "priority", "cache", "console", "icons", "screenscraper", "libretro"]
         case .updates:
-            return ["updates", "runtimes", "sparkle", "auto install", "cores", "retroarch", "dolphin", "ppsspp", "macglantine", "depotdownloader"]
+            return ["updates", "runtimes", "location", "runtime location", "custom location", "auto install", "cores", "retroarch", "dolphin", "ppsspp", "macglantine", "windows steam downloader", "protium"]
         case .about:
             return ["about", "version", "release", "license", "lar games"]
         }
@@ -253,9 +253,9 @@ struct SettingsView: View {
     private var accountsSummarySubtitle: String {
         var connected: [String] = []
         if appState.isSteamConnected { connected.append("Steam") }
-        if appState.raSession != nil { connected.append("RA") }
+        if appState.raSession != nil { connected.append("RetroAchievements") }
         if appState.screenScraperUsername != nil { connected.append("ScreenScraper") }
-        return connected.isEmpty ? "Steam, RA & Scrapers" : connected.joined(separator: " · ")
+        return connected.isEmpty ? "Steam, RetroAchievements & Artwork" : connected.joined(separator: " · ")
     }
 
     @ViewBuilder
@@ -316,15 +316,15 @@ struct SettingsView: View {
                             )
                         }
                         if appState.steamSessionExpired {
-                            Text("Your Steam QR session expired. Sign in again with the Steam Mobile App.")
+                            Text("Your Steam session expired. Scan a new QR code with the Steam Mobile App to reconnect.")
                                 .font(.caption)
                                 .foregroundStyle(warningTint)
                         } else if appState.isSteamConnected {
-                            Text("Signed in as \(appState.steamAccountName ?? appState.steamID64) · Browsing library, playtimes & achievements.")
+                            Text("Signed in as \(appState.steamAccountName ?? appState.steamID64)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("Scan a QR code with the Steam Mobile App — no API key needed.")
+                            Text("Scan a QR code with the Steam Mobile App to sync your library, playtime, and achievements.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -366,7 +366,7 @@ struct SettingsView: View {
             } header: {
                 Text("Steam Account")
             } footer: {
-                Text("Lar Games only reads your library, playtime, and achievements without modifying Steam configuration. Signing out removes the local token from Keychain; you can also revoke sessions in Steam Guard.")
+                Text("Syncs your library, playtime, and achievements. You can also manage signed-in devices in Steam Guard.")
             }
 
             Section {
@@ -384,17 +384,31 @@ struct SettingsView: View {
                             Text("RetroAchievements")
                                 .font(.headline)
                             statusPill(
-                                appState.raSession != nil ? "Signed In" : "Not Connected",
+                                appState.raSession != nil ? "Connected" : "Not Connected",
                                 tint: appState.raSession != nil ? successTint : .secondary
                             )
                         }
-                        Text(appState.raSession.map { "Signed in as \($0.username) · Password discarded after token exchange." }
-                             ?? "Sign in with just your username and password to track retro achievements.")
+                        Text(
+                            appState.raSession.map { ra in
+                                ra.hasToken
+                                    ? "Signed in as \(ra.username)"
+                                    : "Connected with an API key for \(ra.username). Sign in to earn achievements while playing."
+                            }
+                            ?? "Sign in with your RetroAchievements account to track classic console achievements."
+                        )
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if appState.raSession != nil {
+                    if let ra = appState.raSession {
+                        if !ra.hasToken {
+                            Button("Sign In…") {
+                                showingRASignIn = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(LarTheme.brandFill)
+                            .controlSize(.small)
+                        }
                         Button("Sign Out", role: .destructive) {
                             appState.signOutRetroAchievements()
                         }
@@ -429,9 +443,9 @@ struct SettingsView: View {
                                 )
                             }
                             Text(
-                                appState.screenScraperUsername.map { "Signed in as \($0) for retro box art & fanart." }
+                                appState.screenScraperUsername.map { "Signed in as \($0) for retro box art and fanart." }
                                 ?? (appState.hasBundledScreenScraperDevCreds
-                                    ? "Sign in with just your ScreenScraper username and password."
+                                    ? "Sign in with your ScreenScraper account for retro box art and fanart."
                                     : "Optional retro artwork service.")
                             )
                                 .font(.caption)
@@ -484,7 +498,7 @@ struct SettingsView: View {
                             .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
                         }
                     } else {
-                        Text("ScreenScraper sign-in is enabled automatically in official signed Lar Games releases. Libretro Thumbnails and local artwork are already active.")
+                        Text("ScreenScraper sign-in is available in official Lar Games releases. Libretro Thumbnails and local artwork work automatically.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -496,9 +510,9 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Text("ScreenScraper Artwork")
+                Text("ScreenScraper")
             } footer: {
-                Text("All tokens and credentials live strictly in your macOS Keychain (works.lar.games).")
+                Text("Account tokens and keys are stored securely in your macOS Keychain.")
             }
         }
     }
@@ -509,7 +523,7 @@ struct SettingsView: View {
         Form {
             Section {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Choose how games and emulators open across Lar Games. Individual titles can override this in Game Options.")
+                    Text("Choose how games open by default. You can change this for each game in Game Options.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
 
@@ -529,9 +543,9 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
             } header: {
-                Text("Default Display Policy")
+                Text("Default Display Mode")
             } footer: {
-                Text("RetroArch renders borderless directly beneath the macOS menu bar using isolated per-session settings. Dolphin applies per-launch window sizing, and PPSSPP applies display geometry on launch.")
+                Text("Display options vary by game and emulator. Some games manage their own window or fullscreen settings.")
             }
         }
     }
@@ -542,7 +556,7 @@ struct SettingsView: View {
         Form {
             Section {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("Preserve each console's authentic box proportions in equal-height rows, or present every title in uniform 2:3 posters.")
+                    Text("Show each system's natural box proportions in equal-height rows, or display every game as a uniform 2:3 poster.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
 
@@ -555,7 +569,7 @@ struct SettingsView: View {
                 }
                 .padding(.vertical, 4)
             } header: {
-                Text("Library Shelf Layout")
+                Text("Library Layout")
             }
         }
     }
@@ -638,7 +652,7 @@ struct SettingsView: View {
         Form {
             Section {
                 if appState.folders.isEmpty {
-                    Text("No custom folders added yet. Steam libraries are detected automatically read-only.")
+                    Text("No custom folders added yet. Local Steam libraries are detected automatically.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 } else {
@@ -670,7 +684,7 @@ struct SettingsView: View {
                     Button("Add Steam Library…") { pickFolder(kind: .steam) }
                     Button("Add macOS Games…") { pickFolder(kind: .standaloneApps) }
                     Spacer()
-                    Button(appState.isScanning ? "Scanning…" : "Rescan") {
+                    Button(appState.isScanning ? "Rescanning…" : "Rescan Library") {
                         Task { await appState.scanLibrary() }
                     }
                     .disabled(appState.isScanning)
@@ -678,20 +692,20 @@ struct SettingsView: View {
             } header: {
                 Text("Library Folders")
             } footer: {
-                Text("ROM folders automatically classify console subfolders (gba, snes, psx, gc, psp, switch, etc.).")
+                Text("Console subfolders (such as gba, snes, psx, gc, psp, and switch) are detected automatically.")
             }
 
-            Section("Guided Setup") {
+            Section("Setup") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Setup Assistant")
                             .font(.subheadline.weight(.medium))
-                        Text("Pick the systems you want to play and let Lar Games configure accounts and runtimes.")
+                        Text("Choose the platforms you play and configure accounts, folders, and runtimes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("Open Setup Guide…") {
+                    Button("Open Setup Assistant…") {
                         appState.showingSetupAssistant = true
                         NSApp.activate(ignoringOtherApps: true)
                         if let mainWin = NSApp.windows.first(where: { $0.title == "Lar Games" || $0.isVisible && !$0.title.localizedCaseInsensitiveContains("Settings") }) {
@@ -714,17 +728,17 @@ struct SettingsView: View {
                     artworkProviderRow(config: config, index: index, total: configs.count)
                 }
             } header: {
-                Text("Artwork Providers & Fallback Priority")
+                Text("Artwork Providers")
             } footer: {
-                Text("Providers are queried top-to-bottom. Configure Steam, RetroAchievements, and ScreenScraper under Accounts.")
+                Text("Checked in order from top to bottom. Sign in to Steam, RetroAchievements, or ScreenScraper in Accounts.")
             }
 
-            Section("Custom Console Art Pack") {
+            Section("Custom Console Icons") {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.customConsoleArtFolderPath == nil ? "Built-in Lar Hardware Silhouettes" : "Custom Folder Active")
+                        Text(appState.customConsoleArtFolderPath == nil ? "Built-in Console Icons" : "Custom Folder Active")
                             .font(.subheadline.weight(.medium))
-                        Text(appState.customConsoleArtFolderPath ?? "Optional local folder containing <system>.png console icons.")
+                        Text(appState.customConsoleArtFolderPath ?? "Choose a folder of PNG icons named by system, such as snes.png or gba.png.")
                             .font(appState.customConsoleArtFolderPath == nil ? .caption : .caption.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -740,13 +754,13 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Local Artwork Cache") {
+            Section("Artwork Cache") {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Automated Cache: \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) · Custom: \(AppState.formatByteCount(appState.artworkCustomOverrideBytes))")
+                            Text("Cached Artwork: \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) · Custom Artwork: \(AppState.formatByteCount(appState.artworkCustomOverrideBytes))")
                                 .font(.subheadline.weight(.medium))
-                            Text("Strictly local downsampled cache. Clearing preserves all custom overrides.")
+                            Text("Stored locally on this Mac. Clearing the cache keeps your custom artwork.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -775,16 +789,18 @@ struct SettingsView: View {
                 }
             }
         }
-        .confirmationDialog("Clear Automated Artwork Cache?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
-            Button("Clear Automated Cache", role: .destructive) {
+        .confirmationDialog("Clear Artwork Cache?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
+            Button("Clear Cache", role: .destructive) {
                 Task {
-                    await appState.clearArtworkCache()
-                    cacheActionMessage = "Automated artwork cache cleared."
+                    let cleared = await appState.clearArtworkCache()
+                    cacheActionMessage = cleared
+                        ? "Artwork cache cleared."
+                        : "Couldn't clear the artwork cache. Try again."
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) of cached automated artwork while keeping custom overrides intact.")
+            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) of cached artwork. Custom artwork won't be affected.")
         }
     }
 
@@ -805,9 +821,9 @@ struct SettingsView: View {
                             Text(providerID.displayName)
                                 .font(.subheadline.weight(.medium))
                             if providerID == .retroAchievements || providerID == .screenScraper {
-                                statusPill(hasCreds ? "Connected" : "Sign In in Accounts", tint: hasCreds ? successTint : .secondary)
+                                statusPill(hasCreds ? "Connected" : "Sign-In Required", tint: hasCreds ? successTint : .secondary)
                             } else if providerID.requiresCredentials {
-                                statusPill(hasCreds ? "Keychain Saved" : "Key Required", tint: hasCreds ? successTint : warningTint)
+                                statusPill(hasCreds ? "Saved" : "Key Required", tint: hasCreds ? successTint : warningTint)
                             }
                         }
                         Text(providerID.subtitle)
@@ -881,7 +897,7 @@ struct SettingsView: View {
                         Text(credentialFeedback).font(.caption).foregroundStyle(warningTint)
                     }
                     HStack {
-                        Button("Save to Keychain") {
+                        Button("Save") {
                             let pairs: [(account: String, value: String)] = providerID == .steamGridDB
                                 ? [(KeychainAccount.steamGridDBAPIKey, credentialFieldA)]
                                 : [(KeychainAccount.igdbClientID, credentialFieldA), (KeychainAccount.igdbClientSecret, credentialFieldB)]
@@ -928,28 +944,31 @@ struct SettingsView: View {
         let appUpdate = appState.runtimeUpdatesByID["lar-games-app"]
         return Form {
             Section {
-                Toggle("Automatically install missing runtimes & cores", isOn: $appState.autoInstallMissingRuntimes)
-                Text("Quietly downloads RetroArch, cores, PPSSPP, Dolphin, and Windows game tools in the background with zero popups. Switch emulators are never auto-downloaded (MacGlantine is suggested).")
+                Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
+                Text("Downloads missing emulators, cores, and tools in the background. Protium and Switch emulators are installed separately.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Runtime & Core Storage Folder")
+                        Text("Runtime Location")
                             .font(.subheadline.weight(.medium))
-                        Text(appState.customRuntimesPath ?? "This Mac (Application Support)")
+                        Text(appState.customRuntimesPath ?? "This Mac (Default)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        Text("New emulators and cores are installed here. Emulators in the previous location aren't moved and won't be used.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
                     }
                     Spacer()
-                    Button(appState.paths.isUsingCustomRuntimesRoot ? "Change…" : "Choose Portable Drive…") {
+                    Button(appState.paths.isUsingCustomRuntimesRoot ? "Change Location…" : "Choose Location…") {
                         let panel = NSOpenPanel()
                         panel.canChooseDirectories = true
                         panel.canChooseFiles = false
                         panel.canCreateDirectories = true
-                        panel.prompt = "Use Folder"
+                        panel.prompt = "Choose Location"
                         if panel.runModal() == .OK, let url = panel.url {
                             Task {
                                 runtimeStorageFeedback = await appState.setCustomRuntimesRoot(url.path)
@@ -978,7 +997,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Installed Runtimes & Emulators")
                             .font(.subheadline.weight(.medium))
-                        Text("Check versions, install updates, or uninstall & reinstall managed runtimes.")
+                        Text("Check versions, install updates, or reinstall managed runtimes.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -991,10 +1010,10 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
             } header: {
-                Text("Background Runtime Management")
+                Text("Runtimes")
             }
 
-            Section("Application Updates") {
+            Section("App Updates") {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Lar Games v\(appState.appVersionString)")
@@ -1002,11 +1021,11 @@ struct SettingsView: View {
                         if let appUpdate {
                             switch appUpdate.state {
                             case let .upToDate(ver):
-                                Text("Up to date (latest: \(ver))")
+                                Text("Up to date (\(ver))")
                                     .font(.caption)
                                     .foregroundStyle(successTint)
                             case let .updateAvailable(ver, _, _, _):
-                                Text("Version \(ver) is available!")
+                                Text("Version \(ver) is available.")
                                     .font(.caption)
                                     .foregroundStyle(accent)
                             case let .checkFailed(err):
@@ -1017,7 +1036,11 @@ struct SettingsView: View {
                                 EmptyView()
                             }
                         } else {
-                            Text(appDelegate.hasConfiguredUpdaterKey ? "Signed release build (Sparkle 2)" : "Development build")
+                            Text(
+                                appDelegate.hasConfiguredUpdaterKey
+                                    ? (autoChecks ? "Automatic update checks are on" : "Automatic update checks are off")
+                                    : "Development build"
+                            )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -1032,7 +1055,7 @@ struct SettingsView: View {
                     .disabled(appState.isCheckingRuntimeUpdates)
                 }
 
-                Toggle("Automatically check for app updates (Sparkle 2)", isOn: $autoChecks)
+                Toggle("Automatically check for updates", isOn: $autoChecks)
                     .disabled(!appDelegate.hasConfiguredUpdaterKey)
                     .onChange(of: autoChecks) { _, newValue in
                         appDelegate.automaticallyChecksForUpdates = newValue
@@ -1056,7 +1079,7 @@ struct SettingsView: View {
                 HStack {
                     Text("Architecture")
                     Spacer()
-                    Text(appState.hostCapabilities.isAppleSilicon ? "Apple Silicon (arm64)" : "Unsupported")
+                    Text(appState.hostCapabilities.isAppleSilicon ? "Apple Silicon" : "Unsupported")
                         .foregroundStyle(.secondary)
                 }
                 HStack {
@@ -1109,7 +1132,7 @@ struct SettingsView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Select Art Pack Folder"
+        panel.prompt = "Choose Folder"
         if panel.runModal() == .OK, let url = panel.url {
             appState.customConsoleArtFolderPath = url.path
         }

@@ -5,8 +5,8 @@ public enum LibraryRepositoryError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case let .installationNotFound(id):
-            return "The selected installation (\(id)) is no longer present. Reopen Game Options to refresh."
+        case .installationNotFound:
+            return "This installation is no longer available. Reopen Game Options to refresh."
         }
     }
 }

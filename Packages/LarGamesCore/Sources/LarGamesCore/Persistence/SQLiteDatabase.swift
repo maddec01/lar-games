@@ -58,11 +58,10 @@ public enum SQLiteError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .openFailed(msg): return "SQLite open failed: \(msg)"
-        case let .prepareFailed(msg): return "SQLite prepare failed: \(msg)"
-        case let .stepFailed(msg): return "SQLite execution failed: \(msg)"
-        case let .migrationFailed(msg): return "SQLite migration failed: \(msg)"
-        case .transactionClosed: return "SQLite transaction connection used outside its active transaction scope"
+        case .openFailed, .migrationFailed:
+            return "Couldn't open your game library."
+        case .prepareFailed, .stepFailed, .transactionClosed:
+            return "Couldn't access your game library."
         }
     }
 }

@@ -22,11 +22,10 @@ public enum ROMHashError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .fileNotFound(path): return "ROM file not found at \(path)."
-        case let .unsupportedSystem(sys): return "RetroAchievements hashing is not supported for \(sys.displayName)."
-        case let .compressedArchiveUnsupported(ext): return "Unzip .\(ext) archives to a native ROM file before identifying RetroAchievements hashes."
-        case let .unreadableROM(reason): return "Could not read ROM for hashing: \(reason)"
-        case let .invalidPSPISO(reason): return "Could not locate PSP_GAME/PARAM.SFO and EBOOT.BIN in ISO: \(reason)"
+        case .fileNotFound: return "ROM file couldn't be found."
+        case let .unsupportedSystem(sys): return "RetroAchievements isn't supported for \(sys.displayName)."
+        case let .compressedArchiveUnsupported(ext): return "Unzip .\(ext) archives to sync RetroAchievements."
+        case .unreadableROM, .invalidPSPISO: return "Couldn't identify this ROM."
         }
     }
 }

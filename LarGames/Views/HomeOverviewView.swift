@@ -148,7 +148,7 @@ struct HomeOverviewView: View {
                     if !installedHighlightGames.isEmpty {
                         carouselSection(
                             title: "Ready to Play",
-                            actionTitle: "All Games",
+                            actionTitle: "See All",
                             action: { appState.selectedSection = .allGames },
                             games: installedHighlightGames
                         )
@@ -201,9 +201,9 @@ struct HomeOverviewView: View {
                     .foregroundStyle(accent)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Connect Steam & RetroAchievements")
+                Text("Connect Your Steam Library")
                     .font(.headline)
-                Text("Sign in with a Steam QR code to browse & install your full Steam library, track playtime, and see achievement progress on covers.")
+                Text("Sign in with a Steam QR code to browse and install your games, track playtime, and sync achievements.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -215,7 +215,7 @@ struct HomeOverviewView: View {
             .buttonStyle(.borderedProminent)
             .tint(LarTheme.brandFill)
 
-            Button("Setup Guide…") {
+            Button("Setup Assistant…") {
                 appState.showingSetupAssistant = true
             }
             .buttonStyle(.bordered)
@@ -238,7 +238,7 @@ struct HomeOverviewView: View {
             VStack(spacing: 6) {
                 Text("Welcome to Lar Games")
                     .font(.largeTitle.weight(.bold))
-                Text("All your Mac, Windows Steam, and console games in one native Apple silicon launcher.")
+                Text("All your Mac, Windows, and console games in one native launcher.")
                     .font(.title3)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -248,7 +248,7 @@ struct HomeOverviewView: View {
                 Button {
                     appState.showingSetupAssistant = true
                 } label: {
-                    Label("Start Guided Setup", systemImage: "wand.and.stars")
+                    Label("Start Setup", systemImage: "wand.and.stars")
                         .padding(.horizontal, 6)
                 }
                 .buttonStyle(.borderedProminent)
@@ -400,7 +400,7 @@ struct HomeOverviewView: View {
                 }
                 .buttonStyle(.plain)
                 Spacer()
-                Button("Systems Overview", action: onOpenAllSystems)
+                Button("See All", action: onOpenAllSystems)
                     .buttonStyle(.plain)
                     .font(.callout.weight(.medium))
                     .foregroundStyle(accent)

@@ -82,9 +82,9 @@ struct SteamLibraryView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Steam QR session expired")
+                            Text("Steam Session Expired")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Sign in again with the Steam Mobile App to refresh your owned library and achievements.")
+                            Text("Scan a new QR code with the Steam Mobile App to refresh your library and achievements.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -136,14 +136,14 @@ struct SteamLibraryView: View {
                     HStack(spacing: 8) {
                         if appState.isProbingSteamPlatforms {
                             ProgressView().controlSize(.mini)
-                            Text("Checking platform compatibility for uninstalled Steam titles (\(unprobedCount) remaining)…")
+                            Text("Checking platform info for uninstalled Steam games (\(unprobedCount) remaining)…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if unprobedCount > 0 {
                             Image(systemName: "info.circle")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("Platform compatibility hasn't been checked yet for \(unprobedCount) uninstalled \(unprobedCount == 1 ? "title" : "titles").")
+                            Text("Platform info hasn't been checked yet for \(unprobedCount) uninstalled \(unprobedCount == 1 ? "game" : "games").")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Button("Check More") {
@@ -155,7 +155,7 @@ struct SteamLibraryView: View {
                             Image(systemName: "info.circle")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            Text("Platform compatibility info is unavailable from Steam for \(unavailableCount) uninstalled \(unavailableCount == 1 ? "title" : "titles").")
+                            Text("Platform info isn't available from Steam for \(unavailableCount) uninstalled \(unavailableCount == 1 ? "game" : "games").")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -208,7 +208,7 @@ struct SteamLibraryView: View {
                 HStack(spacing: 8) {
                     Text(appState.isSteamConnected
                          ? (appState.steamAccountName ?? "Steam Account")
-                         : "Browse & Install Your Steam Library")
+                         : "Steam Library")
                         .font(.title3.weight(.bold))
 
                     if appState.isSteamConnected {
@@ -222,8 +222,8 @@ struct SteamLibraryView: View {
                 }
 
                 Text(appState.isSteamConnected
-                     ? "\(installedCount) installed · \(totalOwned) owned titles synced"
-                     : "Scan a QR code in the Steam Mobile App to browse all your owned macOS and Windows games and install them directly.")
+                     ? "\(totalOwned) \(totalOwned == 1 ? "game" : "games") · \(installedCount) installed"
+                     : "Scan a QR code with the Steam Mobile App to browse and install your Mac and Windows games.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -348,11 +348,11 @@ struct SteamLibraryView: View {
             Image(systemName: "cloud")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary.opacity(0.6))
-            Text(appState.isSteamConnected ? "No Matching Steam Titles" : "No Steam Games Found Yet")
+            Text(appState.isSteamConnected ? "No Matching Steam Games" : "No Steam Games Found Yet")
                 .font(.headline)
             Text(appState.isSteamConnected
-                 ? "Try switching the filter or click Sync Library to refresh your owned Steam catalog."
-                 : "Sign in with the Steam Mobile App QR code above to browse and install games from your Steam library.")
+                 ? "Try switching the filter or click Sync Library to refresh your Steam catalog."
+                 : "Sign in above to browse and install your Steam games.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

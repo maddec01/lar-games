@@ -22,11 +22,11 @@ public enum DisplayPolicy: String, Codable, CaseIterable, Sendable, Identifiable
     public var subtitle: String {
         switch self {
         case .desktopWindow:
-            return "Standard resizable macOS window with native title bar and controls."
+            return "Standard resizable macOS window with title bar and window controls."
         case .fullscreenWithMenuBar:
-            return "Borderless or maximized frame below the macOS menu bar so system menus stay reachable."
+            return "Fills the screen below the macOS menu bar so system menus stay reachable."
         case .couchFullscreen:
-            return "Edge-to-edge fullscreen designed for controllers and living-room displays."
+            return "Edge-to-edge fullscreen built for controllers and TVs."
         }
     }
 }

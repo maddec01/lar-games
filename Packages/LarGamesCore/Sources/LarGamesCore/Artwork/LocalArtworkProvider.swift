@@ -265,7 +265,7 @@ public struct LocalArtworkProvider: ArtworkProvider, Sendable {
             for ext in ["png", "jpg", "jpeg", "webp"] {
                 let candidate = dir.appendingPathComponent("\(stem).\(ext)")
                 if fm.fileExists(atPath: candidate.path) {
-                    hits.append((candidate.path, "ROM Sidecar"))
+                    hits.append((candidate.path, "ROM Folder Image"))
                 }
             }
         }

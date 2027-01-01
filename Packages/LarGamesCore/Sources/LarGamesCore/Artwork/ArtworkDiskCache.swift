@@ -19,7 +19,7 @@ public enum ArtworkDiskCacheError: Error, LocalizedError, Sendable, Equatable {
         case .notARegularFile:
             return "Please choose an image file rather than a folder."
         case .pathEscapesCacheRoot:
-            return "Blocked artwork cache path outside ArtworkCache directory."
+            return "Blocked an unsafe artwork cache path."
         case let .writeFailed(msg):
             return "Could not save cached artwork: \(msg)"
         }

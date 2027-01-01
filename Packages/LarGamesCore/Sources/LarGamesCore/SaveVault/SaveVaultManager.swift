@@ -25,22 +25,21 @@ public enum SaveVaultError: Error, LocalizedError, Sendable {
         switch self {
         case let .gameLocked(msg): return msg
         case .noSaveRootsConfigured: return "No save locations are configured for this game."
-        case let .savePlanGameMismatch(snapGame, planGame): return "Refusing to cross-bind save plan for game '\(planGame)' onto snapshot belonging to game '\(snapGame)'."
-        case let .unapprovedSaveRoot(rootID): return "Refusing to restore unapproved save root '\(rootID)' not present in this Mac's declared save locations."
-        case let .duplicateSaveRootID(rootID): return "Refusing to bind ambiguous save plan containing duplicate root ID '\(rootID)'."
-        case let .unapprovedSaveFile(rootID, rel): return "Refusing to write out-of-scope file '\(rel)' inside save root '\(rootID)'."
-        case .undoSnapshotNotRestorable: return "Undo records are partial audit history and cannot be full-root restored."
-        case .undoAlreadyConsumed: return "This pre-restore safety snapshot has already been undone."
-        case let .missingManifest(id): return "Snapshot manifest could not be decoded for snapshot \(id)."
-        case let .missingBlob(sha): return "Missing save data blob (\(sha.prefix(12))…) in Save Vault."
-        case let .corruptedBlob(sha, actual): return "Save Vault integrity check failed: expected \(sha.prefix(12))…, got \(actual.prefix(12))…."
-        case let .noUndoAvailable(title): return "No unconsumed restore history is available to undo for \(title)."
-        case let .vaultUnavailable(path): return "Save Vault location is currently unavailable: \(path)."
-        case let .restoreFailedAndRolledBack(reason): return "Restore failed and was safely rolled back: \(reason)"
-        case let .rollbackIncompleteRecoveryPending(_, reason): return "Restore rollback could not finish cleanly; your backup is preserved and launches are paused until recovery succeeds: \(reason)"
-        case let .restoreDeferredVolumeMismatch(_, reason): return "Restore recovery paused because the save volume is unavailable or changed: \(reason)"
-        case let .vaultMigrationFailed(reason): return "Could not migrate Save Vault to the new location: \(reason)"
-        case let .injectedFault(msg): return "Injected restore fault: \(msg)"
+        case .savePlanGameMismatch: return "This snapshot belongs to another game, so it wasn't restored."
+        case .unapprovedSaveRoot, .duplicateSaveRootID, .unapprovedSaveFile:
+            return "This snapshot doesn't match the game's current save locations, so it wasn't restored."
+        case .undoSnapshotNotRestorable: return "This backup record can't be restored."
+        case .undoAlreadyConsumed: return "This restore has already been undone."
+        case .missingManifest: return "This snapshot is incomplete and can't be restored."
+        case .missingBlob: return "Some files are missing from this snapshot. Try another snapshot."
+        case .corruptedBlob: return "This snapshot is damaged and can't be restored."
+        case let .noUndoAvailable(title): return "There's no restore to undo for \(title)."
+        case .vaultUnavailable: return "Save Vault isn't currently available. Check the selected folder or drive."
+        case .restoreFailedAndRolledBack: return "The restore didn't finish, and your previous saves were kept intact."
+        case .rollbackIncompleteRecoveryPending: return "Couldn't finish recovering your saves. Your backup is safe, and launching this game is paused until recovery finishes."
+        case .restoreDeferredVolumeMismatch: return "Save recovery is paused because the save drive isn't available or changed."
+        case .vaultMigrationFailed: return "Couldn't copy Save Vault to the new location."
+        case let .injectedFault(msg): return msg
         }
     }
 }
@@ -247,7 +246,7 @@ public actor SaveVaultManager {
     public func migrateVaultRoot(to newURL: URL) async throws -> Int {
         await ensureStartupRecoveryCompleted()
         if let barrier = await sessionMonitor.globalVaultRecoveryBarrier() {
-            throw RunnerError.saveContainerLocked(path: barrier)
+            throw RunnerError.saveRecoveryPaused(barrier)
         }
         let oldRoot = vaultRootURL
         let oldNorm = oldRoot.standardizedFileURL.path
@@ -1773,7 +1772,7 @@ public actor SaveVaultManager {
                 fileCount: undoBackupFiles.count,
                 totalBytes: undoBackupFiles.reduce(Int64(0)) { $0 + $1.byteSize },
                 manifestJSON: String(decoding: undoManifestData, as: UTF8.self),
-                note: "Undo restore (consumed \(undoSet.sourceRestoreID.prefix(8)))",
+                note: nil,
                 updatedAt: now
             )
 
@@ -1981,7 +1980,7 @@ public actor SaveVaultManager {
             // RestoreRecovery exists but cannot be stat'd (e.g. EACCES) -> FAIL CLOSED!
             lastCorruptedJournalCount = max(1, lastCorruptedJournalCount)
             await sessionMonitor.setGlobalVaultRecoveryBarrier(
-                "RestoreRecovery directory is unreadable (\(String(cString: strerror(code)))) — launches and vault mutations paused."
+                "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
             )
             return StartupRecoveryReport(
                 discardedPreparingCount: 0,
@@ -2001,7 +2000,7 @@ public actor SaveVaultManager {
             // RestoreRecovery directory exists but cannot be read (e.g. chmod 000) -> FAIL CLOSED!
             lastCorruptedJournalCount = max(1, lastCorruptedJournalCount)
             await sessionMonitor.setGlobalVaultRecoveryBarrier(
-                "RestoreRecovery directory is unreadable (\(error.localizedDescription)) — launches and vault mutations paused."
+                "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
             )
             return StartupRecoveryReport(
                 discardedPreparingCount: 0,
@@ -2031,7 +2030,7 @@ public actor SaveVaultManager {
                 let code = errno
                 if code == ENOENT { continue }
                 corruptedJournal += 1
-                barrierReason = "Corrupted or unreadable recovery directory (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
+                barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                 continue
             }
             guard (dirStat.st_mode & S_IFMT) == S_IFDIR else { continue }
@@ -2047,7 +2046,7 @@ public actor SaveVaultManager {
                     discardedPreparing += 1
                 } else {
                     corruptedJournal += 1
-                    barrierReason = "Unreadable save recovery directory (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
+                    barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                 }
                 continue
             }
@@ -2071,10 +2070,10 @@ public actor SaveVaultManager {
                         seenCorruptLockOwners.insert(corruptOwner)
                     } catch {
                         // Could not lock game/shared container (e.g. another game currently holds it) -> fail CLOSED globally!
-                        barrierReason = "Corrupted save recovery journal (\(recoveryDir.lastPathComponent)) could not acquire its game lock — launches and vault mutations paused."
+                        barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                     }
                 } else {
-                    barrierReason = "Corrupted save recovery journal (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
+                    barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                 }
                 continue
             }
@@ -2123,7 +2122,7 @@ public actor SaveVaultManager {
                     } catch {
                         // Could not acquire recovery lock -> engage global safety barrier instead of leaving unprotected!
                         deferredApplying += 1
-                        barrierReason = "Pending save recovery (\(recoveryDir.lastPathComponent)) is waiting on an active lock — launches and vault mutations paused."
+                        barrierReason = "Save recovery is waiting for another game to finish. Launching games and Save Vault changes are paused to protect your saves."
                         continue
                     }
                 }
@@ -2137,7 +2136,7 @@ public actor SaveVaultManager {
                     } else {
                         corruptedJournal += 1
                         seenActiveRecoveryOwners.insert(lockOwner)
-                        barrierReason = "Save recovery journal (\(recoveryDir.lastPathComponent)) became unreadable — launches and vault mutations paused."
+                        barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                     }
                     continue
                 }
@@ -2198,7 +2197,7 @@ public actor SaveVaultManager {
                     }
                 } else {
                     corruptedJournal += 1
-                    barrierReason = "Corrupted undo commit record (\(recoveryDir.lastPathComponent)) — launches and vault mutations paused to protect saves."
+                    barrierReason = "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
                 }
             }
         }
@@ -2326,7 +2325,7 @@ public actor SaveVaultManager {
                 fileCount: preRestoreManifest.files.count,
                 totalBytes: totalBytes,
                 manifestJSON: String(decoding: preRestoreManifestData, as: UTF8.self),
-                note: "Automatic pre-restore safety snapshot",
+                note: nil,
                 updatedAt: nowProvider()
             )
             try await repository.insertSaveSnapshot(record)

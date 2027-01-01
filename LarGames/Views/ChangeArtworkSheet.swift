@@ -81,7 +81,7 @@ struct ChangeArtworkSheet: View {
             Divider()
 
             VStack(spacing: 14) {
-                Picker("Artwork Slot", selection: $selectedSlot) {
+                Picker("Artwork Type", selection: $selectedSlot) {
                     ForEach(ArtworkSlot.allCases) { slot in
                         Text(slot.displayName).tag(slot)
                     }
@@ -200,7 +200,7 @@ struct ChangeArtworkSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else {
-                        Text("Using fallback presentation")
+                        Text("Using default artwork")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -208,7 +208,7 @@ struct ChangeArtworkSheet: View {
                     Spacer(minLength: 4)
 
                     if currentRecord != nil {
-                        Button("Reset to Auto") {
+                        Button("Reset to Automatic") {
                             let targetSlot = selectedSlot
                             Task { await performResetSlot(targetSlot) }
                         }
@@ -310,7 +310,7 @@ struct ChangeArtworkSheet: View {
         let slotCandidates = visibleCandidatesForSelectedSlot
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Available Candidates")
+                Text("Available Artwork")
                     .font(.subheadline.weight(.semibold))
                 if !slotCandidates.isEmpty {
                     Text(verbatim: "\(slotCandidates.count)")
@@ -355,7 +355,7 @@ struct ChangeArtworkSheet: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if slotCandidates.isEmpty {
                     ContentUnavailableView(
-                        "No Candidates Found",
+                        "No Artwork Found",
                         systemImage: "photo.on.rectangle.angled",
                         description: Text("Drop a local image above, or enable additional providers in Settings → Artwork.")
                     )
@@ -412,7 +412,7 @@ struct ChangeArtworkSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                Text("All artwork is downsampled and cached strictly locally.")
+                Text("Artwork is cached locally on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -503,7 +503,7 @@ struct ChangeArtworkSheet: View {
         if summary.updatedSlots.isEmpty {
             statusBanner = summary.skippedUserOverrides.isEmpty
                 ? "No new artwork found from enabled providers."
-                : "Kept your custom overrides (\(summary.skippedUserOverrides.map(\.displayName).joined(separator: ", ")))."
+                : "Your custom artwork was kept (\(summary.skippedUserOverrides.map(\.displayName).joined(separator: ", ")))."
         } else {
             statusBanner = "Updated \(summary.updatedSlots.map(\.displayName).joined(separator: ", "))."
         }
@@ -556,7 +556,7 @@ struct ChangeArtworkSheet: View {
         if let err = await appState.applyCustomArtworkFile(url: url, for: currentGame, slot: targetSlot) {
             errorBanner = err
         } else {
-            statusBanner = "Applied custom \(targetSlot.displayName.lowercased()) override."
+            statusBanner = "Applied custom \(targetSlot.displayName.lowercased())."
         }
     }
 }

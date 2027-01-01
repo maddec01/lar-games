@@ -226,30 +226,35 @@ public enum RunnerError: Error, LocalizedError, Sendable, Equatable {
     case installationNotSupported(String)
     case gameAlreadyRunning(gameID: String)
     case saveContainerLocked(path: String)
+    case saveRecoveryPaused(String)
     case prefixIsolationFailed(String)
     case configPreparationFailed(String)
     case launchFailed(String)
+    case installFailed(String)
 
     public var errorDescription: String? {
         switch self {
         case let .unsupportedHost(msg): return msg
         case let .runtimeUnavailable(msg): return msg
         case let .missingExecutable(msg): return msg
-        case let .ambiguousExecutable(paths):
-            return "Multiple executables found (\(paths.count)). Choose the game binary before launching."
+        case .ambiguousExecutable:
+            return "Multiple executables were found. Choose which file starts the game."
         case let .invalidEnvironmentOverride(key, reason):
-            return "Blocked environment variable '\(key)': \(reason)"
+            return "The environment variable '\(key)' isn't allowed: \(reason)"
         case let .installationNotSupported(msg): return msg
         case .gameAlreadyRunning:
             return "This game is already running or launching."
-        case let .saveContainerLocked(path):
-            return "Cannot launch while another running session locks save directory '\(path)'."
-        case let .prefixIsolationFailed(msg):
-            return "Could not isolate Wine prefix: \(msg)"
-        case let .configPreparationFailed(msg):
-            return "Could not prepare isolated session configuration: \(msg)"
+        case .saveContainerLocked:
+            return "Another running game is using the same save folder. Quit it, then try again."
+        case let .saveRecoveryPaused(msg): return msg
+        case .prefixIsolationFailed:
+            return "Couldn't prepare this Windows game to launch."
+        case .configPreparationFailed:
+            return "Couldn't prepare this game's launch configuration."
         case let .launchFailed(msg):
-            return "Launch failed: \(msg)"
+            return "Couldn't launch the game: \(msg)"
+        case let .installFailed(msg):
+            return msg
         }
     }
 }

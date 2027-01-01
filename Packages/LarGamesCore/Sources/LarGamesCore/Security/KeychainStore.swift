@@ -37,17 +37,14 @@ public enum KeychainStoreError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case let .unexpectedStatus(status):
-            if let message = SecCopyErrorMessageString(status, nil) as String? {
-                return "Keychain error (\(status)): \(message)"
-            }
-            return "Keychain error (\(status))."
+        case .unexpectedStatus:
+            return "Couldn't access macOS Keychain."
         case .invalidUTF8Data:
-            return "Keychain item contained invalid UTF-8 data."
-        case let .unreadableVault(status):
-            return "Keychain vault is currently unreadable (\(status)); existing credentials were preserved."
+            return "Couldn't read saved sign-in data from Keychain."
+        case .unreadableVault:
+            return "Your macOS Keychain is currently locked. Existing sign-ins were kept intact."
         case .corruptedVaultData:
-            return "Keychain vault data could not be decoded; existing credentials were preserved."
+            return "Couldn't read saved sign-in data from Keychain. Existing sign-ins were kept intact."
         }
     }
 }
@@ -138,7 +135,7 @@ public final class SteamCredentialCoordinator: @unchecked Sendable {
             (KeychainAccount.steamRefreshToken, refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)),
         ]
         guard entries.allSatisfy({ !$0.1.isEmpty }) else {
-            throw SteamCredentialCoordinatorError.invalidInput("All Steam QR credential fields are required.")
+            throw SteamCredentialCoordinatorError.invalidInput("Couldn't save your Steam sign-in. Try signing in again.")
         }
         try lock.withLock {
             var priorValues: [(String, String?)] = []
@@ -188,7 +185,7 @@ public final class SteamCredentialCoordinator: @unchecked Sendable {
                 }
             } catch {
                 throw SteamCredentialCoordinatorError.keychainFailure(
-                    "Could not read existing Steam Keychain items: \(error.localizedDescription)"
+                    "Couldn't read your saved Steam sign-in data from Keychain."
                 )
             }
 
@@ -202,18 +199,18 @@ public final class SteamCredentialCoordinator: @unchecked Sendable {
                 }
             }
 
-            var deleteErrors: [String] = []
+            var deleteFailed = false
             for account in qrAccounts {
                 do {
                     try secretStore.deleteSecret(forAccount: account)
                 } catch {
-                    deleteErrors.append("\(account): \(error.localizedDescription)")
+                    deleteFailed = true
                 }
             }
-            if !deleteErrors.isEmpty {
+            if deleteFailed {
                 rollbackAll()
                 throw SteamCredentialCoordinatorError.keychainFailure(
-                    "Could not clear previous Steam QR session from Keychain: \(deleteErrors.joined(separator: "; "))"
+                    "Couldn't replace your previous Steam sign-in in Keychain."
                 )
             }
 
@@ -224,7 +221,7 @@ public final class SteamCredentialCoordinator: @unchecked Sendable {
             } catch {
                 rollbackAll()
                 throw SteamCredentialCoordinatorError.keychainFailure(
-                    "Could not store Steam Web API key in Keychain: \(error.localizedDescription)"
+                    "Couldn't save your Steam Web API key in Keychain."
                 )
             }
         }

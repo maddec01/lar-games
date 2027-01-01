@@ -18,18 +18,24 @@ public enum DurableIOError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case let .openFailed(path, code): return "Could not open \(path): \(String(cString: strerror(code)))."
-        case let .syncFailed(path, code): return "Could not flush \(path) to disk: \(String(cString: strerror(code)))."
-        case let .writeFailed(path, code): return "Could not write \(path): \(String(cString: strerror(code)))."
-        case let .renameFailed(_, to, code): return "Could not atomically replace \(to): \(String(cString: strerror(code)))."
-        case let .unlinkFailed(path, code): return "Could not remove \(path): \(String(cString: strerror(code)))."
-        case let .mkdirFailed(path, code): return "Could not create directory \(path): \(String(cString: strerror(code)))."
-        case let .missingVolumeUUID(path): return "Refusing to modify saves on \(path): volume UUID could not be verified."
-        case let .volumeUnmounted(path): return "Volume is not mounted for \(path)."
-        case let .directoryIdentityChanged(path): return "Save directory moved or was replaced during operation: \(path)."
-        case let .pathEscape(path): return "Blocked unsafe save path outside declared save root: \(path)."
-        case let .symlinkRejected(path): return "Blocked symbolic link inside save root: \(path)."
-        case let .iCloudNotDownloaded(path): return "Save file is not downloaded locally from iCloud: \(path)."
+        case let .openFailed(path, _):
+            return "Couldn't open \(URL(fileURLWithPath: path).lastPathComponent)."
+        case let .syncFailed(path, _), let .writeFailed(path, _), let .renameFailed(_, path, _):
+            return "Couldn't save changes to \(URL(fileURLWithPath: path).lastPathComponent)."
+        case let .unlinkFailed(path, _):
+            return "Couldn't remove \(URL(fileURLWithPath: path).lastPathComponent)."
+        case let .mkdirFailed(path, _):
+            return "Couldn't create the folder \(URL(fileURLWithPath: path).lastPathComponent)."
+        case .missingVolumeUUID:
+            return "Couldn't confirm this is the original save drive, so your saves weren't changed."
+        case .volumeUnmounted:
+            return "The save drive isn't currently connected."
+        case .directoryIdentityChanged:
+            return "The save folder changed during the operation, so it was cancelled."
+        case .pathEscape, .symlinkRejected:
+            return "Operation stopped because a file path pointed outside the allowed folder."
+        case let .iCloudNotDownloaded(path):
+            return "“\(URL(fileURLWithPath: path).lastPathComponent)” isn't downloaded from iCloud yet. Download it in Finder, then try again."
         }
     }
 }

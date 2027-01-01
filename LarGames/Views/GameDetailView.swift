@@ -155,19 +155,19 @@ struct GameDetailView: View {
             )
         }
         .confirmationDialog(
-            "Release Save Lock?",
+            "Unlock Saves?",
             isPresented: $confirmingReleaseLock,
             titleVisibility: .visible
         ) {
-            Button("Confirm Steam Aborted — Release Lock", role: .destructive) {
+            Button("Unlock Saves", role: .destructive) {
                 Task {
                     await appState.cancelLaunch(libraryGame.id, confirmAbort: true)
                     launchNote = nil
                 }
             }
-            Button("Keep Save Lock", role: .cancel) {}
+            Button("Keep Locked", role: .cancel) {}
         } message: {
-            Text("Only confirm this if Steam cancelled or failed to start \(libraryGame.game.title). Releasing the lock while the game is still running could allow conflicting save restores.")
+            Text("Only unlock saves if \(libraryGame.game.title) failed to start. Unlocking while the game is running could cause save conflicts.")
         }
         .onChange(of: libraryGame.id) { _, _ in
             launchNote = nil
@@ -240,17 +240,24 @@ struct GameDetailView: View {
     }
 
     private var heroEyebrowText: String {
-        let platform = libraryGame.game.platformSystem.displayName
         guard let primary = appState.preferredInstallation(for: libraryGame) else {
-            return "\(platform) · Not Installed"
+            return "\(libraryGame.game.platformSystem.displayName) · Not Installed"
         }
         switch primary.buildVariant {
         case .macOS:
-            return "\(platform) · Native (\(primary.installOwner.rawValue.capitalized))"
+            switch primary.installOwner {
+            case .steam: return "macOS · Steam"
+            case .lar: return "macOS · Lar Games"
+            case .user: return "macOS · Standalone"
+            }
         case .windows:
-            return "\(platform) · Windows Runtime (\(primary.installOwner.rawValue.capitalized))"
+            switch primary.installOwner {
+            case .steam: return "Windows · Steam"
+            case .lar: return "Windows · Lar Games"
+            case .user: return "Windows · Local"
+            }
         case .rom:
-            return "\(platform) · ROM"
+            return "\(libraryGame.game.platformSystem.displayName) · ROM"
         }
     }
 
@@ -271,12 +278,9 @@ struct GameDetailView: View {
     private var sourceMetricValue: String {
         switch libraryGame.game.source {
         case .steam:
-            if let appID = libraryGame.game.steamAppID {
-                return "Steam · #\(appID)"
-            }
-            return "Steam Library"
+            return "Steam"
         case .rom:
-            return "Local ROM"
+            return "ROM"
         case .standalone:
             return "macOS App"
         }
@@ -528,7 +532,7 @@ struct GameDetailView: View {
             }
             if let active = activeSession {
                 if active.status == .launching {
-                    return active.uiDismissedLaunchBanner ? "Save Lock Active" : "Launching…"
+                    return active.uiDismissedLaunchBanner ? "Waiting for Steam" : "Launching…"
                 }
                 return "Stop"
             }
@@ -706,11 +710,11 @@ struct GameDetailView: View {
             if isDismissedLaunch {
                 Image(systemName: "lock.shield")
                     .foregroundStyle(tint)
-                Text("Steam handoff pending · Save locks stay active until the game exits")
+                Text("Waiting for Steam to start the game · Saves stay protected until it closes")
                     .font(.callout.weight(.medium))
                     .foregroundStyle(.primary)
                 Spacer()
-                Button("Release Lock…") {
+                Button("Unlock Saves…") {
                     confirmingReleaseLock = true
                 }
                 .buttonStyle(.bordered)
@@ -721,14 +725,14 @@ struct GameDetailView: View {
                     .frame(width: 8, height: 8)
                 Text(
                     isRunning
-                        ? "Running via \(runnerDisplayName(session.runnerID)) · Save container protected"
+                        ? "Playing via \(runnerDisplayName(session.runnerID)) · Saves protected"
                         : "Launching via \(runnerDisplayName(session.runnerID))…"
                 )
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.primary)
                 Spacer()
                 if session.status == .launching {
-                    Button("Cancel Launch") {
+                    Button("Hide") {
                         Task { await appState.cancelLaunch(libraryGame.id, confirmAbort: false) }
                     }
                     .buttonStyle(.bordered)
@@ -749,14 +753,7 @@ struct GameDetailView: View {
     }
 
     private func runnerDisplayName(_ runnerID: RunnerID) -> String {
-        switch runnerID {
-        case .nativeMacOS: return "Native macOS"
-        case .windowsProton: return "Windows ARM64 Proton/FEX"
-        case .retroArch: return "RetroArch"
-        case .ppsspp: return "PPSSPP"
-        case .dolphin: return "Dolphin"
-        case .switchMetal: return "Switch Emulator"
-        }
+        runnerID.displayName
     }
 
     /// Clean, non-redundant editorial metadata strip (playtime already shines in the hero!).
@@ -774,7 +771,7 @@ struct GameDetailView: View {
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(.primary)
                         if resolvedDisplay.support == .approximate {
-                            Text("Approximate")
+                            Text("May Vary")
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(approxColor)
                                 .padding(.horizontal, 7)
@@ -789,15 +786,22 @@ struct GameDetailView: View {
                 .padding(.bottom, 16)
 
                 let vaultSummary = appState.saveSnapshotCountsByGameID[libraryGame.id]
+                let hasSaveLocations = appState.hasSaveLocationsByGameID[libraryGame.id]
                 let vaultValue: String = {
-                    guard let s = vaultSummary, s.count > 0 else { return "Ready" }
+                    guard let s = vaultSummary, s.count > 0 else {
+                        if !libraryGame.isInstalled { return "Not Installed" }
+                        if hasSaveLocations == false { return "No Save Location" }
+                        return "No Snapshots"
+                    }
                     return s.count == 1 ? "1 Snapshot" : "\(s.count) Snapshots"
                 }()
                 let vaultCaption: String = {
                     if let latest = vaultSummary?.latestAt {
                         return "Latest \(latest.formatted(date: .abbreviated, time: .shortened))"
                     }
-                    return "Auto-snapshots on exit"
+                    if !libraryGame.isInstalled { return "Install to track saves" }
+                    if hasSaveLocations == false { return "Add a save location in Game Options" }
+                    return "Automatic snapshots on exit"
                 }()
                 detailMetric(
                     label: "SAVE VAULT",
@@ -909,7 +913,14 @@ struct GameDetailView: View {
                                 .padding(.vertical, 2)
                                 .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
                         } else {
-                            Text("Not Installed")
+                            let badgeLabel: String = {
+                                switch rt.status {
+                                case .invalidSignature: return "Verification Failed"
+                                case .unsupportedHost: return "Unsupported on This Mac"
+                                default: return "Not Installed"
+                                }
+                            }()
+                            Text(badgeLabel)
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundStyle(warnTint)
                                 .padding(.horizontal, 8)
@@ -917,16 +928,18 @@ struct GameDetailView: View {
                                 .background(Capsule().fill(Color.orange.opacity(colorScheme == .dark ? 0.18 : 0.11)))
                         }
 
-                        Text(rt.locationLabel)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        if rt.status.isReady {
+                            Text(rt.locationLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        }
                     }
 
                     if let coreName = rt.coreDisplayName {
-                        Text("Emulator Core: \(coreName)\(rt.isCoreInstalled ? "" : " (needs download)")")
+                        Text("Core: \(coreName)\(rt.isCoreInstalled ? "" : " · Not Installed")")
                             .font(.caption)
                             .foregroundStyle(rt.isCoreInstalled ? .secondary : warnTint)
                     }
@@ -998,9 +1011,9 @@ struct GameDetailView: View {
                             Task { await appState.saveOverride(updated, installationID: nil, customExecutablePath: nil, winePrefixPath: nil) }
                         } label: {
                             if !hasPerGameDisplayOverride {
-                                Label("Use Global (\(appState.globalDisplayPolicy.title))", systemImage: "checkmark")
+                                Label("Use Default (\(appState.globalDisplayPolicy.title))", systemImage: "checkmark")
                             } else {
-                                Text("Use Global (\(appState.globalDisplayPolicy.title))")
+                                Text("Use Default (\(appState.globalDisplayPolicy.title))")
                             }
                         }
                         Divider()
@@ -1150,13 +1163,13 @@ struct GameDetailView: View {
                                 .font(.title3)
                                 .foregroundStyle(.secondary)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(needsSignIn ? "Connect an account to track achievements" : (isSyncing ? "Checking achievements…" : "No achievements found for this title"))
+                                Text(needsSignIn ? "Connect an account to track achievements" : (isSyncing ? "Checking achievements…" : "No achievements found for this game"))
                                     .font(.subheadline.weight(.medium))
                                 Text(needsSignIn
                                      ? (libraryGame.game.source == .steam
-                                        ? "Sign in with Steam QR code to sync your Steam achievements and progress."
-                                        : "Sign in to RetroAchievements with your username & password to unlock and track achievements.")
-                                     : "Click Sync after playing to refresh unlocked achievements.")
+                                        ? "Sign in with a Steam QR code to sync your achievements."
+                                        : "Sign in to RetroAchievements to unlock and track achievements.")
+                                     : "Click Sync to refresh achievements after playing.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -1202,7 +1215,7 @@ struct GameDetailView: View {
                             if filteredRecords.count > 24 {
                                 Divider()
                                 HStack {
-                                    Text("Showing 24 of \(filteredRecords.count) achievements. View all in the Achievements tab.")
+                                    Text("Showing 24 of \(filteredRecords.count) achievements.")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                     Spacer()
@@ -1302,7 +1315,7 @@ struct GameDetailView: View {
                     title: "TOTAL PLAYTIME",
                     value: AppState.formatPlaytime(seconds: libraryGame.combinedPlaytimeSeconds),
                     caption: steamSeconds > 0 && larSeconds > 0
-                        ? "\(AppState.formatPlaytime(seconds: larSeconds)) in Lar · \(AppState.formatPlaytime(seconds: steamSeconds)) on Steam"
+                        ? "\(AppState.formatPlaytime(seconds: larSeconds)) in Lar Games · \(AppState.formatPlaytime(seconds: steamSeconds)) on Steam"
                         : (steamSeconds > 0 ? "Synced from Steam" : (larSeconds > 0 ? "Tracked by Lar Games" : "Launch to start tracking"))
                 )
                 playtimeStatBox(
@@ -1313,7 +1326,7 @@ struct GameDetailView: View {
                 playtimeStatBox(
                     title: "LAST PLAYED",
                     value: libraryGame.lastPlayedAt?.formatted(date: .abbreviated, time: .omitted) ?? "Never",
-                    caption: libraryGame.lastPlayedAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "Ready to play"
+                    caption: libraryGame.lastPlayedAt.map { $0.formatted(date: .omitted, time: .shortened) } ?? "No play history yet"
                 )
             }
 
@@ -1457,9 +1470,20 @@ struct GameDetailView: View {
 
     private func installationRowTitle(_ inst: GameInstallation) -> String {
         switch inst.buildVariant {
-        case .macOS: return "macOS Native (\(inst.installOwner.rawValue.capitalized))"
-        case .windows: return "Windows ARM64 Runtime (\(inst.installOwner.rawValue.capitalized))"
-        case .rom: return "\(libraryGame.game.platformSystem.displayName) ROM"
+        case .macOS:
+            switch inst.installOwner {
+            case .steam: return "macOS (Steam)"
+            case .lar: return "macOS (Lar Games)"
+            case .user: return "macOS App"
+            }
+        case .windows:
+            switch inst.installOwner {
+            case .steam: return "Windows (Steam)"
+            case .lar: return "Windows (Lar Games)"
+            case .user: return "Windows (Local)"
+            }
+        case .rom:
+            return "\(libraryGame.game.platformSystem.displayName) ROM"
         }
     }
 }

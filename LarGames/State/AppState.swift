@@ -178,7 +178,7 @@ final class AppState {
     /// Live runtime verification summaries for `RuntimesView`.
     var runtimeSummaries: [DetectedRuntimeSummary] = []
     var installedRetroArchCores: Set<String> = []
-    var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Run `brew tap steamre/tools && brew install depotdownloader` to download Windows Steam depots directly.")
+    var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Installs automatically when you download a Windows Steam game.")
     var isProbingSteamPlatforms: Bool = false
     /// Live active/launching sessions keyed by `gameID`.
     var activeSessionsByGameID: [String: ActiveSessionState] = [:]
@@ -271,6 +271,7 @@ final class AppState {
     var gameAchievementsByGameID: [String: [AchievementRecord]] = [:]
     var gameAchievementErrorByGameID: [String: String] = [:]
     var gameSessionsByGameID: [String: [PlaySessionRecord]] = [:]
+    var hasSaveLocationsByGameID: [String: Bool] = [:]
     var syncingSingleGameIDs: Set<String> = []
 
     // MARK: - Unified Achievements & Safe Save Vault State
@@ -286,6 +287,7 @@ final class AppState {
     var undoAvailableByGameID: [String: Bool] = [:]
     var pendingLocalUndos: [PendingLocalUndoInfo] = []
     var pendingRecoveryLockedGameIDs: Set<String> = []
+    var sharedPendingRecoveryGameIDs: Set<String> = []
     var sharedLockedGameIDs: Set<String> = []
     var corruptedRecoveryJournalCount: Int = 0
     var globalVaultRecoveryBarrier: String? = nil
@@ -479,7 +481,7 @@ final class AppState {
                 vaultRootURL: effectiveVaultURL
             )
         } catch {
-            self.errorMessage = "Could not open local library database: \(error.localizedDescription)"
+            self.errorMessage = error.localizedDescription
         }
     }
 
@@ -652,6 +654,9 @@ final class AppState {
                 let summary = try await scanner.scanAll()
                 self.lastScanSummary = summary
                 await reloadFromDatabase()
+                for cachedGameID in Array(hasSaveLocationsByGameID.keys) {
+                    await refreshSaveLocationStatus(forGameID: cachedGameID)
+                }
             } catch {
                 self.errorMessage = "Library scan failed: \(error.localizedDescription)"
             }
@@ -850,7 +855,7 @@ final class AppState {
         winePrefixPath: String?
     ) async -> String? {
         guard let repository else {
-            return "Local library database is unavailable."
+            return "Your library isn't available."
         }
         do {
             try await repository.saveOverrideAndLocalPaths(
@@ -860,6 +865,7 @@ final class AppState {
                 winePrefixPath: winePrefixPath
             )
             await reloadFromDatabase()
+            await refreshSaveLocationStatus(forGameID: override.gameID)
             return nil
         } catch {
             let msg = "Could not save options: \(error.localizedDescription)"
@@ -872,7 +878,7 @@ final class AppState {
     /// Returns an error message string if persistence failed, or `nil` on success.
     func clearOverride(gameID: String, installationID: String?) async -> String? {
         guard let repository else {
-            return "Local library database is unavailable."
+            return "Your library isn't available."
         }
         do {
             try await repository.clearOverrideAndLocalPaths(
@@ -880,6 +886,7 @@ final class AppState {
                 installationID: installationID
             )
             await reloadFromDatabase()
+            await refreshSaveLocationStatus(forGameID: gameID)
             return nil
         } catch {
             let msg = "Could not reset options: \(error.localizedDescription)"
@@ -1091,7 +1098,7 @@ final class AppState {
             )
         } catch {
             refreshCredentialState()
-            return "Could not store Steam credentials in Keychain: \(error.localizedDescription)"
+            return "Couldn't save your Steam sign-in in Keychain. Try again."
         }
         let switchedAccount = !previousSteamID.isEmpty && previousSteamID != tokens.steamID64
         steamID64 = tokens.steamID64
@@ -1152,19 +1159,18 @@ final class AppState {
     @discardableResult
     func signOutSteam() -> String? {
         let signedOutAccountID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
-        var deleteError: String?
+        var signOutErrorMessage: String?
         do {
             try steamCredentialCoordinator.signOutSteam()
         } catch {
-            deleteError = error.localizedDescription
+            signOutErrorMessage = "Couldn't remove all Steam sign-in data from Keychain. Try signing out again."
         }
         refreshCredentialState()
-        if let deleteError {
-            let msg = "Could not completely clear Steam credentials from Keychain: \(deleteError)"
-            errorMessage = msg
+        if let signOutErrorMessage {
+            errorMessage = signOutErrorMessage
             // If any Steam secret still remains in Keychain, do not falsely pretend sign-out succeeded.
             if hasSteamQRSession || hasSteamWebAPIKey {
-                return msg
+                return signOutErrorMessage
             }
         }
         steamID64 = ""
@@ -1186,7 +1192,7 @@ final class AppState {
             await self.reloadFromDatabase()
             await self.refreshAchievementsFromDB()
         }
-        return deleteError
+        return signOutErrorMessage
     }
 
     func signInScreenScraper(
@@ -1227,7 +1233,7 @@ final class AppState {
         case .invalidCredentials:
             return "ScreenScraper rejected that username or password."
         case .missingDeveloperCredentials:
-            return "This local build has no bundled ScreenScraper developer key. Expand Advanced Developer Keys to add your devid/devpassword, or use an official signed release."
+            return "ScreenScraper sign-in is only available in official Lar Games releases."
         case let .unreachable(reason):
             return reason
         }
@@ -1250,12 +1256,12 @@ final class AppState {
     }
 
     func deleteSecrets(forAccounts accounts: [String]) -> String? {
-        var failures: [String] = []
+        var failed = false
         for account in accounts {
             do {
                 try secretStore.deleteSecret(forAccount: account)
             } catch {
-                failures.append("\(account): \(error.localizedDescription)")
+                failed = true
             }
         }
         refreshCredentialState()
@@ -1264,7 +1270,7 @@ final class AppState {
             || accounts.contains(KeychainAccount.steamRefreshToken) {
             Task { await refreshAchievementsFromDB() }
         }
-        return failures.isEmpty ? nil : failures.joined(separator: "; ")
+        return failed ? "Couldn't remove saved sign-in data from Keychain." : nil
     }
 
     // MARK: - Execution Engine, Runtimes & Steam Sync
@@ -1309,12 +1315,12 @@ final class AppState {
 
     func displayPolicySourceCaption(for game: LibraryGame) -> String {
         if game.override?.displayPolicy != nil {
-            return "Per-game override"
+            return "Custom for this game"
         }
         if profileStore.mergedProfile(for: game.game)?.displayPolicy != nil {
-            return "Compatibility profile"
+            return "Recommended for this game"
         }
-        return "Global default"
+        return "Default"
     }
 
     /// Selects the active installation honoring per-game override, game preference, and compatibility profile `preferredBuild`.
@@ -1367,10 +1373,11 @@ final class AppState {
 
     func rollbackRuntime(runtimeID: String) async -> String {
         guard let runtimeManager else { return "Runtime manager is unavailable." }
+        let label = Self.friendlyRuntimeName(for: runtimeID)
         do {
             let target = try await runtimeManager.rollback(runtimeID: runtimeID)
             await refreshRuntimes()
-            return "Rolled back \(runtimeID) to version \(target)."
+            return "Rolled back \(label) to version \(target)."
         } catch {
             return error.localizedDescription
         }
@@ -1382,7 +1389,7 @@ final class AppState {
         guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
         guard installingGameID != libraryGame.id else { return nil }
         guard let runnerRegistry, let sessionMonitor else {
-            return "Launch engine is unavailable in preview mode."
+            return "Lar Games couldn't open your library. Quit and reopen the app."
         }
         guard let installation = preferredInstallation(for: libraryGame) else {
             return await presentInstallSheet(for: libraryGame)
@@ -1614,7 +1621,7 @@ final class AppState {
         attemptID: UUID
     ) async -> InstallExecutionResult {
         guard let runnerRegistry, let repository else {
-            return .failed("Installation is unavailable in preview mode.")
+            return .failed("Lar Games couldn't open your library. Quit and reopen the app.")
         }
         guard let appID = libraryGame.game.steamAppID else {
             return .failed("Add local ROM or standalone macOS folders in Settings → Library.")
@@ -1660,19 +1667,19 @@ final class AppState {
 
         let runnerID: RunnerID = (targetVariant == .macOS) ? .nativeMacOS : .windowsProton
         guard let runner = runnerRegistry.runner(for: runnerID) else {
-            return .failed("Runner \(runnerID.rawValue) is unavailable.")
+            return .failed("\(runnerID.displayName) isn't available.")
         }
 
         let gameID = libraryGame.id
 
         // If installing a Windows game and the download helper isn't ready yet, install it silently as Step 1!
         if targetVariant == .windows && !depotDownloaderStatus.isReady {
-            installProgressByGameID[gameID] = "Setting up Windows game downloader…"
+            installProgressByGameID[gameID] = "Setting up Windows Steam Downloader…"
             installProgressFractionByGameID[gameID] = 0.08
             let setupMsg = await installOrUpdateRuntime(id: "depotdownloader-arm64")
             if Task.isCancelled { return .cancelled }
             guard depotDownloaderStatus.isReady else {
-                return .failed("Could not prepare the Windows game downloader: \(setupMsg)")
+                return .failed(setupMsg)
             }
         }
 
@@ -1704,13 +1711,29 @@ final class AppState {
             case let .installed(installation):
                 try await repository.upsertManagedInstallation(installation)
                 await reloadFromDatabase()
-                return .succeeded("Installed \(libraryGame.game.title) ready to play.")
+                await refreshSaveLocationStatus(forGameID: libraryGame.id)
+                if installation.buildVariant == .windows {
+                    let windowsStatus = runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status
+                    switch windowsStatus {
+                    case .ready:
+                        return .succeeded("Installed \(libraryGame.game.title). Ready to play.")
+                    case .unsupportedHost:
+                        return .succeeded("Installed \(libraryGame.game.title). Playing Windows games requires macOS 27 or later on Apple silicon.")
+                    case .invalidSignature:
+                        return .succeeded("Installed \(libraryGame.game.title). Reinstall Protium in Runtimes & Updates to play.")
+                    case .missing, nil:
+                        return .succeeded("Installed \(libraryGame.game.title). Install Protium in Runtimes & Updates to play.")
+                    }
+                }
+                return .succeeded("Installed \(libraryGame.game.title). Ready to play.")
             case let .handedOffToSteam(handedAppID):
                 if Task.isCancelled { return .cancelled }
-                if let url = URL(string: "steam://install/\(handedAppID)") {
-                    _ = await workspaceBridge.openURL(url)
+                guard let url = URL(string: "steam://install/\(handedAppID)"),
+                      await workspaceBridge.openURL(url)
+                else {
+                    return .failed("Couldn't open Steam. Make sure Steam is installed and try again.")
                 }
-                return .succeeded("Opened Steam to install \(libraryGame.game.title). Rescan Library once Steam finishes.")
+                return .succeeded("Opened Steam to install \(libraryGame.game.title). Rescan your library once Steam finishes.")
             case .cancelled:
                 return .cancelled
             }
@@ -1725,7 +1748,7 @@ final class AppState {
     }
 
     func syncOwnedSteamGames() async -> String {
-        guard let repository else { return "Library database unavailable." }
+        guard let repository else { return "Your library isn't available." }
         let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { return "Sign in to Steam first." }
 
@@ -1740,16 +1763,16 @@ final class AppState {
             case .sessionExpired:
                 guard epoch == achievementsAccountEpoch else { return "Steam account changed during sync." }
                 steamSessionExpired = true
-                return "Your Steam QR session expired. Sign in again with Steam QR to sync your library."
+                return "Your Steam session expired. Sign in again with a QR code to sync your library."
             case let .temporarilyUnavailable(reason):
                 return reason
             case .notSignedIn:
-                return "Sign in to Steam (QR code or Web API key) to browse your owned library."
+                return "Sign in to Steam to browse your library."
             }
         } else if let apiKey = try? secretStore.secret(forAccount: KeychainAccount.steamWebAPIKey), !apiKey.isEmpty {
             credential = .webAPIKey(apiKey)
         } else {
-            return "Sign in to Steam (QR code or Web API key) to browse your owned library."
+            return "Sign in to Steam to browse your library."
         }
 
         isSyncingSteamOwned = true
@@ -1761,11 +1784,16 @@ final class AppState {
             try await repository.upsertOwnedSteamGames(owned, accountID: trimmedID)
             guard epoch == achievementsAccountEpoch else { return "Steam sync cancelled (account changed)." }
             await reloadFromDatabase()
-            return "Synced \(owned.count) owned Steam title\(owned.count == 1 ? "" : "s")."
+            return "Synced \(owned.count) Steam \(owned.count == 1 ? "game" : "games")."
         } catch SteamAuthError.expired {
             guard epoch == achievementsAccountEpoch else { return "Steam sync cancelled (account changed)." }
-            steamSessionExpired = true
-            let msg = "Your Steam QR session expired. Sign in again with Steam QR."
+            let msg: String
+            if case .webAPIKey = credential {
+                msg = "Your Steam Web API key was rejected. Sign out in Settings → Accounts, then reconnect through Advanced."
+            } else {
+                steamSessionExpired = true
+                msg = "Your Steam session expired. Sign in again with a QR code."
+            }
             self.errorMessage = msg
             return msg
         } catch {
@@ -1884,7 +1912,7 @@ final class AppState {
 
     func installOrUpdateRuntime(id: String) async -> String {
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your portable drive is disconnected. Reconnect it or switch runtime storage back to This Mac in Runtimes & Updates."
+            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
             self.errorMessage = msg
             return msg
         }
@@ -1901,7 +1929,7 @@ final class AppState {
                 await self.checkAllRuntimeAndAppUpdates()
             }
             guard let info = self.runtimeUpdatesByID[id] else {
-                return "Could not resolve release metadata for \(id)."
+                return "Could not find release info for \(Self.friendlyRuntimeName(for: id))."
             }
             let targetVersion: String
             let targetURL: URL
@@ -1953,8 +1981,9 @@ final class AppState {
     /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `retroarch`, `ppsspp`, `dolphin`).
     /// Never touches system `/Applications/*.app` installs and refuses while pinned by a running game session.
     func uninstallRuntime(id: String) async -> String {
+        let label = Self.friendlyRuntimeName(for: id)
         guard inFlightRuntimeInstallTasks[id] == nil else {
-            return "Wait for the current installation of \(id) to finish before uninstalling."
+            return "Wait for \(label) to finish installing before uninstalling."
         }
         guard let runtimeManager else {
             return "Runtime manager is unavailable."
@@ -1964,9 +1993,9 @@ final class AppState {
             try await runtimeManager.uninstallManagedRuntime(runtimeID: catalogID)
             await refreshRuntimes()
             await refreshSingleRuntimeUpdateInfo(id: id)
-            return "Uninstalled Lar-managed runtime (\(id))."
+            return "Uninstalled \(label)."
         } catch {
-            let msg = "Could not uninstall \(id): \(error.localizedDescription)"
+            let msg = "Could not uninstall \(label): \(error.localizedDescription)"
             errorMessage = msg
             return msg
         }
@@ -1981,13 +2010,14 @@ final class AppState {
             return "This runtime is managed outside Lar Games."
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your portable drive is disconnected. Reconnect it or switch runtime storage back to This Mac in Runtimes & Updates."
+            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
             self.errorMessage = msg
             return msg
         }
         if let existingTask = inFlightRuntimeInstallTasks[id] {
             return await existingTask.value
         }
+        let label = Self.friendlyRuntimeName(for: id)
         let task = Task<String, Never> { @MainActor [weak self] in
             guard let self else { return "Runtime updater is unavailable." }
             defer { self.inFlightRuntimeInstallTasks.removeValue(forKey: id) }
@@ -2002,7 +2032,7 @@ final class AppState {
             self.publishInstallProgress(
                 key: id,
                 generation: gen,
-                progress: RuntimeInstallProgress(runtimeID: id, displayName: id, message: "Checking latest release for reinstall…", fractionCompleted: 0.05)
+                progress: RuntimeInstallProgress(runtimeID: id, displayName: label, message: "Checking latest release for \(label)…", fractionCompleted: 0.05)
             )
 
             // Query upstream release metadata treating the runtime as absent so we always get the verified download URL + SHA-256.
@@ -2028,7 +2058,7 @@ final class AppState {
                 } else if case let .manualRecommendation(_, _, note) = freshInfo?.state {
                     reason = note
                 } else {
-                    reason = "Could not resolve verified upstream release for \(id). Your existing runtime was kept intact."
+                    reason = "Could not find a verified release for \(label). Your existing copy was kept intact."
                 }
                 self.errorMessage = reason
                 return reason
@@ -2079,8 +2109,9 @@ final class AppState {
             let vaultURL = newURL.appendingPathComponent("SaveVault", isDirectory: true)
             let ok = await setCustomSaveVaultPath(vaultURL.path)
             if !ok {
-                let reason = saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress."
-                let msg = "Could not move Save Vault to the portable folder (\(reason)). Runtime storage was kept unchanged so you can retry."
+                let reason = (saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress.")
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                let msg = "Couldn't copy Save Vault to the selected folder: \(reason). Runtime location wasn't changed."
                 self.errorMessage = msg
                 return msg
             }
@@ -2092,8 +2123,9 @@ final class AppState {
             if normalizedVault == previousCustomRoot || normalizedVault.hasPrefix(prefix) {
                 let ok = await useDefaultLocalSaveVault()
                 if !ok {
-                    let reason = saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress."
-                    let msg = "Could not move Save Vault back to This Mac (\(reason)). Reconnect your portable drive and try again — runtime storage was kept unchanged so automatic recovery stays available."
+                    let reason = (saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress.")
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+                    let msg = "Couldn't copy Save Vault back to This Mac: \(reason). Reconnect the drive and try again — runtime location wasn't changed."
                     self.errorMessage = msg
                     return msg
                 }
@@ -2142,7 +2174,7 @@ final class AppState {
         let runtimeName: String = {
             switch runnerID {
             case .nativeMacOS: return "Native macOS"
-            case .windowsProton: return "Windows Compatibility Layer (Proton / FEX + Metal)"
+            case .windowsProton: return "Windows Runtime"
             case .retroArch: return "RetroArch"
             case .ppsspp: return "PPSSPP"
             case .dolphin: return "Dolphin"
@@ -2151,7 +2183,7 @@ final class AppState {
                     let appName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
                     if !appName.isEmpty { return "\(appName) (Switch)" }
                 }
-                return "MacGlantine (Recommended)"
+                return "Switch Emulator"
             }
         }()
 
@@ -2164,22 +2196,35 @@ final class AppState {
         let locationPath: String?
         switch status {
         case let .ready(ver, path, source, _):
-            version = ver
+            let trimmedVer = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isPlaceholder = trimmedVer.isEmpty
+                || trimmedVer.caseInsensitiveCompare("managed") == .orderedSame
+                || trimmedVer.caseInsensitiveCompare("installed") == .orderedSame
+                || trimmedVer.caseInsensitiveCompare("protium signed") == .orderedSame
+            version = isPlaceholder ? nil : trimmedVer
             locationPath = (runnerID == .nativeMacOS) ? nil : path
             switch source {
             case .builtin:
-                locationLabel = "Built-in macOS"
+                locationLabel = "Built-in"
             case .managed:
-                locationLabel = paths.isUsingCustomRuntimesRoot ? "Portable Drive" : "Managed by Lar Games"
+                locationLabel = paths.isUsingCustomRuntimesRoot ? "Custom Location" : "Managed by Lar Games"
             case .systemApplication:
-                locationLabel = "Applications"
+                locationLabel = "/Applications"
             case .externalProtium:
-                locationLabel = "Protium Runtime"
+                locationLabel = "Protium"
             }
-        case .missing, .invalidSignature, .unsupportedHost:
+        case .missing:
             version = nil
             locationPath = nil
             locationLabel = "Not Installed"
+        case .invalidSignature:
+            version = nil
+            locationPath = nil
+            locationLabel = "Verification Failed"
+        case .unsupportedHost:
+            version = nil
+            locationPath = nil
+            locationLabel = "Unsupported on This Mac"
         }
 
         let autoInstallID: String? = {
@@ -2201,6 +2246,19 @@ final class AppState {
             status: status,
             autoInstallRuntimeID: autoInstallID
         )
+    }
+
+    static func friendlyRuntimeName(for id: String) -> String {
+        switch id {
+        case "depotdownloader-arm64": return "Windows Steam Downloader"
+        case RunnerID.retroArch.rawValue, "retroarch": return "RetroArch"
+        case RunnerID.ppsspp.rawValue, "ppsspp": return "PPSSPP"
+        case RunnerID.dolphin.rawValue, "dolphin": return "Dolphin"
+        case RunnerID.windowsProton.rawValue, "proton-arm64": return "Windows Runtime"
+        case RunnerID.switchMetal.rawValue: return "Switch Emulator"
+        case RunnerID.nativeMacOS.rawValue: return "Native macOS"
+        default: return id
+        }
     }
 
     static func friendlyCoreName(for coreFilename: String) -> String {
@@ -2226,11 +2284,14 @@ final class AppState {
 
     private static func friendlyInstallMessage(_ raw: String) -> String {
         let lower = raw.lowercased()
-        if lower.contains("qr") || lower.contains("steam guard") || lower.contains("scan") {
-            return "Scan the QR code in the Steam Mobile App to authorize this download…"
+        if lower.contains("opening steam") || lower.contains("starting download") {
+            return raw
         }
-        if lower.contains("depotdownloader") {
-            return "Downloading game files from Steam…"
+        if lower.hasPrefix("downloading ") {
+            return "Downloading game files…"
+        }
+        if lower.contains("steam mobile app") || lower.contains("steam guard") || lower.contains("qr confirmation") || lower.contains("qr code") {
+            return "Scan the QR code with the Steam Mobile App to start downloading…"
         }
         if lower.contains("pre-allocat") || lower.contains("allocating") {
             return "Preparing disk space for game files…"
@@ -2238,11 +2299,7 @@ final class AppState {
         if lower.contains("validat") || lower.contains("verify") {
             return "Verifying downloaded game files…"
         }
-        if lower.contains("downloading") || lower.contains("%") {
-            return "Downloading game files…"
-        }
-        return raw.replacingOccurrences(of: "DepotDownloader", with: "Steam Downloader")
-            .replacingOccurrences(of: "Windows depot", with: "Windows game")
+        return "Downloading game files…"
     }
 
     private static func parseInstallPercentage(from line: String) -> Double? {
@@ -2279,11 +2336,12 @@ final class AppState {
     @discardableResult
     func ensureRetroArchCoreInstalled(for system: PlatformSystem) async -> String? {
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your portable drive is disconnected. Reconnect it to install RetroArch cores."
+            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
             self.errorMessage = msg
             return msg
         }
         guard let coreFilename = RetroArchRunner.coreFilename(for: system) else { return nil }
+        let coreLabel = Self.friendlyCoreName(for: coreFilename)
         let key = "retroarch-core:\(coreFilename)"
         if let existingTask = inFlightRuntimeInstallTasks[key] {
             return await existingTask.value
@@ -2302,10 +2360,10 @@ final class AppState {
                 }
                 self.endInstallProgress(key: key, generation: gen)
                 await self.refreshRuntimes()
-                return "Installed \(coreFilename)."
+                return "Installed \(coreLabel)."
             } catch {
                 self.endInstallProgress(key: key, generation: gen)
-                let msg = "Failed to install \(coreFilename): \(error.localizedDescription)"
+                let msg = "Failed to install \(coreLabel): \(error.localizedDescription)"
                 self.errorMessage = msg
                 return msg
             }
@@ -2383,8 +2441,9 @@ final class AppState {
         unhydratedRemoteArtworkCount = await artworkManager.unhydratedRemoteArtworkCount()
     }
 
-    func clearArtworkCache() async {
-        guard let artworkManager else { return }
+    @discardableResult
+    func clearArtworkCache() async -> Bool {
+        guard let artworkManager else { return false }
         backgroundArtworkTask?.cancel()
         backgroundArtworkProgressText = nil
         suppressAutoHydrationAfterClear = true
@@ -2395,8 +2454,10 @@ final class AppState {
             try await artworkManager.clearAutomatedCache()
             await reloadFromDatabase()
             await refreshArtworkCacheUsage()
+            return true
         } catch {
             self.errorMessage = "Could not clear artwork cache: \(error.localizedDescription)"
+            return false
         }
     }
 
@@ -2477,7 +2538,7 @@ final class AppState {
 
     func loginRetroAchievements(username: String, password: String, webAPIKey: String?) async -> String? {
         guard let achievementsService else {
-            return "Achievements service is unavailable in preview mode."
+            return "Lar Games couldn't open your library. Quit and reopen the app."
         }
         do {
             let info = try await achievementsService.loginRetroAchievements(
@@ -2500,7 +2561,7 @@ final class AppState {
 
     func saveRetroAchievementsWebAPIKey(_ apiKey: String) async -> String? {
         guard let achievementsService else {
-            return "Achievements service is unavailable in preview mode."
+            return "Lar Games couldn't open your library. Quit and reopen the app."
         }
         do {
             try await achievementsService.saveRetroAchievementsWebAPIKey(apiKey)
@@ -2508,8 +2569,8 @@ final class AppState {
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             credentialsRevision += 1
             achievementStatusMessage = apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Removed RetroAchievements Web API key from Keychain."
-                : "Saved RetroAchievements Web API key in Keychain."
+                ? "Removed RetroAchievements Web API key."
+                : "Saved RetroAchievements Web API key."
             return nil
         } catch {
             return error.localizedDescription
@@ -2526,7 +2587,7 @@ final class AppState {
             raSession = nil
             providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
             credentialsRevision += 1
-            achievementStatusMessage = "Signed out of RetroAchievements and removed token from Keychain."
+            achievementStatusMessage = "Signed out of RetroAchievements."
             await refreshAchievementsFromDB()
         }
     }
@@ -2565,13 +2626,18 @@ final class AppState {
             await reloadFromDatabase()
             await refreshAchievementsFromDB()
             var parts: [String] = []
-            if summary.steamGamesSynced > 0 { parts.append("\(summary.steamGamesSynced) Steam") }
-            if summary.raGamesSynced > 0 { parts.append("\(summary.raGamesSynced) RetroAchievements") }
+            if summary.steamGamesSynced > 0 {
+                parts.append("\(summary.steamGamesSynced) Steam \(summary.steamGamesSynced == 1 ? "game" : "games")")
+            }
+            if summary.raGamesSynced > 0 {
+                parts.append("\(summary.raGamesSynced) RetroAchievements \(summary.raGamesSynced == 1 ? "game" : "games")")
+            }
             if parts.isEmpty {
-                achievementStatusMessage = summary.warnings.first ?? "Sync completed with no new achievements found."
+                achievementStatusMessage = summary.warnings.first ?? "Sync finished with no new achievements."
             } else {
-                let promo = summary.promotedROMsCount > 0 ? " (\(summary.promotedROMsCount) ROM hash promoted)" : ""
-                achievementStatusMessage = "Synced \(summary.totalAchievementsUpserted) achievements across \(parts.joined(separator: " + "))\(promo)."
+                let achWord = summary.totalAchievementsUpserted == 1 ? "achievement" : "achievements"
+                let matched = summary.promotedROMsCount > 0 ? " (\(summary.promotedROMsCount) \(summary.promotedROMsCount == 1 ? "ROM" : "ROMs") matched)" : ""
+                achievementStatusMessage = "Synced \(summary.totalAchievementsUpserted) \(achWord) across \(parts.joined(separator: " and "))\(matched)."
             }
         } while needsResyncAchievements
     }
@@ -2609,19 +2675,32 @@ final class AppState {
         // Only inspect when at least one session or pending recovery lock is active (zero work when idle!)
         guard !activeSessionsByGameID.isEmpty || !pendingRecoveryLockedGameIDs.isEmpty else {
             sharedLockedGameIDs = []
+            sharedPendingRecoveryGameIDs = []
             return
         }
         var locked: Set<String> = []
+        var pendingShared: Set<String> = []
         for game in games where activeSessionsByGameID[game.id] == nil && !pendingRecoveryLockedGameIDs.contains(game.id) {
             let plan = await resolveSavePlan(for: game)
             for spec in plan.specs where spec.isolation == .sharedDirectory {
-                if await sessionMonitor.isSaveContainerLocked(spec.path) {
+                if await sessionMonitor.isSaveContainerPendingRecovery(spec.path) {
+                    pendingShared.insert(game.id)
+                    locked.insert(game.id)
+                    break
+                } else if await sessionMonitor.isSaveContainerLocked(spec.path) {
                     locked.insert(game.id)
                     break
                 }
             }
         }
         sharedLockedGameIDs = locked
+        sharedPendingRecoveryGameIDs = pendingShared
+    }
+
+    private func refreshSaveLocationStatus(forGameID gameID: String) async {
+        guard let updated = games.first(where: { $0.id == gameID }) else { return }
+        let savePlan = await resolveSavePlan(for: updated)
+        hasSaveLocationsByGameID[gameID] = !savePlan.specs.isEmpty
     }
 
     func inspectSaveRootsOffMain(for plan: ResolvedSavePlan) async -> [SaveRootStatusViewModel] {
@@ -2688,7 +2767,7 @@ final class AppState {
             switch outcome {
             case let .created(record):
                 let fWord = record.fileCount == 1 ? "file" : "files"
-                saveVaultStatusMessage = "Captured \(record.fileCount) \(fWord) (\(Self.formatByteCount(record.totalBytes))) for \(libraryGame.game.title)."
+                saveVaultStatusMessage = "Saved snapshot of \(record.fileCount) \(fWord) (\(Self.formatByteCount(record.totalBytes))) for \(libraryGame.game.title)."
             case .unchanged:
                 saveVaultStatusMessage = "Saves for \(libraryGame.game.title) are unchanged since the latest snapshot."
             }
@@ -2706,13 +2785,17 @@ final class AppState {
         let plan = await resolveSavePlan(for: libraryGame)
         do {
             let outcome = try await saveVaultManager.restoreSnapshot(snapshot, approvedSavePlan: plan)
-            if snapshot.trigger == .preRestore && outcome.restoredFileCount == 0 && outcome.prunedFileCount == 0 {
-                saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (live saves were already modified or absent). Undo remains available."
+            if snapshot.trigger == .preRestore {
+                if outcome.restoredFileCount == 0 && outcome.prunedFileCount == 0 {
+                    saveVaultStatusMessage = "No files were reverted for \(libraryGame.game.title) (live saves were already modified or absent). Undo remains available."
+                } else {
+                    saveVaultStatusMessage = "Undid restore for \(libraryGame.game.title): \(outcome.restoredFileCount) restored, \(outcome.prunedFileCount) removed."
+                }
             } else {
                 let fWord = outcome.restoredFileCount == 1 ? "file" : "files"
                 let promoNote = outcome.promotedToVault
-                    ? "Pre-Restore safety snapshot saved to vault."
-                    : "Vault offline — local Pre-Restore Undo is ready and will promote automatically."
+                    ? "A backup of your previous saves was added to Save Vault."
+                    : "Save Vault is offline — your previous saves are backed up locally and Undo is ready."
                 saveVaultStatusMessage = "Restored \(outcome.restoredFileCount) \(fWord) for \(libraryGame.game.title). \(promoNote)"
             }
             await loadSaveSnapshots(for: libraryGame.id)
@@ -2748,7 +2831,7 @@ final class AppState {
                 let conflictNote = cCount == 0
                     ? ""
                     : " Preserved \(cCount) \(fWord) modified since restore."
-                saveVaultStatusMessage = "Undid last restore for \(libraryGame.game.title) (restored \(outcome.restoredFileCount), removed \(outcome.deletedCreatedFileCount)).\(conflictNote)"
+                saveVaultStatusMessage = "Undid last restore for \(libraryGame.game.title): \(outcome.restoredFileCount) restored, \(outcome.deletedCreatedFileCount) removed.\(conflictNote)"
             }
             await loadSaveSnapshots(for: libraryGame.id)
             await refreshSaveVaultSummary()
@@ -2775,9 +2858,8 @@ final class AppState {
             customSaveVaultPath = path
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
-            let iWord = migrated == 1 ? "item" : "items"
             saveVaultStatusMessage = migrated > 0
-                ? "Migrated \(migrated) Save Vault \(iWord) to \(path)."
+                ? "Save Vault now uses \(path). Your snapshots were copied there."
                 : "Save Vault location updated to \(path)."
             return true
         } catch {
@@ -2809,10 +2891,9 @@ final class AppState {
             customSaveVaultPath = nil
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
-            let iWord = migrated == 1 ? "item" : "items"
             saveVaultStatusMessage = migrated > 0
-                ? "Migrated \(migrated) Save Vault \(iWord) back to local Application Support."
-                : "Save Vault reset to local Application Support."
+                ? "Save Vault now uses This Mac. Your snapshots were copied there."
+                : "Save Vault now uses This Mac."
             return true
         } catch {
             saveVaultStatusMessage = error.localizedDescription
@@ -2824,8 +2905,8 @@ final class AppState {
         guard let saveVaultManager else { return }
         let report = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
         if report.promotedPendingCount > 0 {
-            let plural = report.promotedPendingCount == 1 ? "snapshot" : "snapshots"
-            saveVaultStatusMessage = "Promoted \(report.promotedPendingCount) pending pre-restore \(plural) to Save Vault."
+            let plural = report.promotedPendingCount == 1 ? "backup" : "backups"
+            saveVaultStatusMessage = "Synced \(report.promotedPendingCount) pending pre-restore \(plural) to Save Vault."
         }
         await refreshSaveVaultSummary()
         saveVaultRefreshToken += 1
@@ -2882,6 +2963,8 @@ final class AppState {
         if let sessions = try? await repository.fetchPlaySessions(gameID: libraryGame.id) {
             gameSessionsByGameID[libraryGame.id] = sessions
         }
+        let savePlan = await resolveSavePlan(for: libraryGame)
+        hasSaveLocationsByGameID[libraryGame.id] = !savePlan.specs.isEmpty
         if activeSteam != nil || raAcct != nil {
             if let existing = try? await repository.fetchAchievements(
                 forGameID: libraryGame.id,
@@ -2939,14 +3022,14 @@ final class AppState {
                 gameID: libraryGame.id,
                 savePlan: plan,
                 trigger: .postExit,
-                note: "Automatic post-exit snapshot",
+                note: nil,
                 settleMilliseconds: 500
             )
             await loadSaveSnapshots(for: libraryGame.id)
             await refreshSaveVaultSummary()
             saveVaultRefreshToken += 1
         } catch {
-            saveVaultStatusMessage = "Post-exit snapshot for \(libraryGame.game.title) failed: \(error.localizedDescription)"
+            saveVaultStatusMessage = "Automatic save snapshot for \(libraryGame.game.title) failed: \(error.localizedDescription)"
         }
     }
 

@@ -152,7 +152,8 @@ struct InstallProgressSheet: View {
                     let knownBuilds = context.availableBuilds.isEmpty ? context.game.game.supportedBuilds : context.availableBuilds
                     let macAvailable = knownBuilds.isEmpty || knownBuilds.contains(.macOS)
                     let windowsAvailable = knownBuilds.isEmpty || knownBuilds.contains(.windows)
-                    let protiumReady = appState.runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status.isReady ?? false
+                    let windowsRuntimeStatus = appState.runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status
+                    let protiumReady = windowsRuntimeStatus?.isReady ?? false
 
                     VStack(alignment: .leading, spacing: 10) {
                         Text("Choose How to Install")
@@ -173,8 +174,8 @@ struct InstallProgressSheet: View {
                                     variant: .windows,
                                     icon: "bolt.shield.fill",
                                     title: "Windows Version",
-                                    badge: "Compatibility Layer",
-                                    description: "Downloads directly inside Lar Games and runs on Apple silicon using Metal + Proton/FEX."
+                                    badge: "Windows Runtime",
+                                    description: "Downloads directly inside Lar Games and runs on Apple silicon using the Windows runtime."
                                 )
                             }
                         }
@@ -183,17 +184,27 @@ struct InstallProgressSheet: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "sparkles")
                                     .foregroundStyle(accent)
-                                Text("Lar Games will automatically set up its Windows download tool when you start.")
+                                Text("Lar Games will automatically set up the Windows Steam Downloader first.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
 
                         if selectedBuild == .windows && !protiumReady {
+                            let windowsNotice: String = {
+                                switch windowsRuntimeStatus {
+                                case .unsupportedHost:
+                                    return "Playing Windows games requires macOS 27 or later on Apple silicon. You can still download this game now."
+                                case .invalidSignature:
+                                    return "Protium failed verification. Reinstall Protium in Runtimes & Updates to play Windows games."
+                                default:
+                                    return "Playing Windows games requires Protium. You can download this game now and install Protium later from Runtimes & Updates."
+                                }
+                            }()
                             HStack(spacing: 8) {
                                 Image(systemName: "info.circle.fill")
                                     .foregroundStyle(.orange)
-                                Text("Playing Windows games requires Protium. You can download this game now and install Protium anytime from Runtimes & Updates.")
+                                Text(windowsNotice)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -269,9 +280,6 @@ struct InstallProgressSheet: View {
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text("Your login stays private and is never saved as a password.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
                     }

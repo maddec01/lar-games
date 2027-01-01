@@ -101,14 +101,14 @@ public enum ExecutableResolver: Sendable {
     /// rejecting absolute paths and `..` escapes.
     public static func resolveContainedProfileTarget(_ relativeTarget: String, inside installPath: String) throws -> String {
         guard !relativeTarget.hasPrefix("/") else {
-            throw RunnerError.missingExecutable("Profile launchTarget must be relative: \(relativeTarget)")
+            throw RunnerError.missingExecutable("Couldn't locate a valid executable for this game.")
         }
         let canonicalRoot = URL(fileURLWithPath: installPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
         let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
         let candidate = canonicalRoot.appendingPathComponent(relativeTarget).standardizedFileURL
         let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
         guard candidate.path.hasPrefix(rootPrefix), resolvedCandidate.path.hasPrefix(rootPrefix) else {
-            throw RunnerError.missingExecutable("Profile launchTarget escapes game directory: \(relativeTarget)")
+            throw RunnerError.missingExecutable("Couldn't locate a valid executable for this game.")
         }
         return candidate.path
     }
@@ -491,7 +491,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         if request.preferLarManagedDepot, let runtimeManager {
             let status = await runtimeManager.resolveDepotDownloaderBinary()
             guard case let .ready(_, binaryPath, _, _) = status else {
-                throw RunnerError.runtimeUnavailable("Managed arm64 DepotDownloader is required to install Lar-managed macOS depots.")
+                throw RunnerError.runtimeUnavailable("Windows Steam Downloader isn't installed yet. Install it in Runtimes & Updates.")
             }
             let installer = DepotDownloaderInstaller(depotDownloaderPath: binaryPath, paths: paths)
             return try await installer.installDepot(
@@ -502,7 +502,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
                 progress: progress
             )
         }
-        progress(InstallProgress(fractionCompleted: nil, message: "Handing off native macOS install to Steam…"))
+        progress(InstallProgress(fractionCompleted: nil, message: "Opening Steam to install…"))
         return .handedOffToSteam(appID: appID)
     }
 
@@ -678,7 +678,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
 
 public struct WindowsProtonRunner: GameRunner, Sendable {
     public let id: RunnerID = .windowsProton
-    public let displayName: String = "Windows Proton / FEX"
+    public let displayName: String = "Windows Runtime"
     public let supportedSystems: Set<PlatformSystem> = [.windows]
 
     private let runtimeManager: RuntimeManager
@@ -716,7 +716,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         }
         let status = await runtimeManager.resolveDepotDownloaderBinary()
         guard case let .ready(_, binaryPath, _, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install DepotDownloader (`brew tap steamre/tools && brew install depotdownloader`) to download Windows Steam depots.")
+            throw RunnerError.runtimeUnavailable("Windows Steam Downloader is not installed yet. Install it from Runtimes & Updates to download Windows Steam games.")
         }
         let installer = DepotDownloaderInstaller(depotDownloaderPath: binaryPath, paths: paths)
         return try await installer.installDepot(
@@ -745,8 +745,8 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
             runtimeSource = source
         case let .unsupportedHost(reason):
             throw RunnerError.unsupportedHost(reason)
-        case let .invalidSignature(detail):
-            throw RunnerError.runtimeUnavailable("Windows ARM64 runtime signature check failed: \(detail)")
+        case .invalidSignature:
+            throw RunnerError.runtimeUnavailable("The Windows runtime failed signature verification. Reinstall Protium.")
         case let .missing(guidance):
             throw RunnerError.runtimeUnavailable(guidance)
         }
@@ -757,7 +757,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         guard FileManager.default.fileExists(atPath: wineURL.path),
               FileManager.default.fileExists(atPath: wineserverURL.path)
         else {
-            throw RunnerError.runtimeUnavailable("ARM64 runtime binaries missing under \(runtimePath).")
+            throw RunnerError.runtimeUnavailable("The Windows runtime is incomplete. Reinstall Protium.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
@@ -961,16 +961,16 @@ public struct RetroArchRunner: GameRunner, Sendable {
             if case let .missing(guidance) = status, !guidance.isEmpty {
                 throw RunnerError.runtimeUnavailable(guidance)
             }
-            throw RunnerError.runtimeUnavailable("Install RetroArch.app to launch \(game.platformSystem.displayName) games.")
+            throw RunnerError.runtimeUnavailable("Install RetroArch to launch \(game.platformSystem.displayName) games.")
         }
         if source == .managed,
            let check = await runtimeManager.verifyManagedEmulatorIntegrity(appPath: appPath, managedID: "retroarch"),
            !check.isValid {
-            throw RunnerError.runtimeUnavailable("Managed RetroArch failed signature verification: \(check.detail)")
+            throw RunnerError.runtimeUnavailable("RetroArch failed signature verification. Reinstall it in Runtimes & Updates.")
         }
 
         guard let coreName = Self.coreFilename(for: game.platformSystem) else {
-            throw RunnerError.runtimeUnavailable("No RetroArch core mapping for \(game.platformSystem.displayName).")
+            throw RunnerError.runtimeUnavailable("\(game.platformSystem.displayName) games aren't supported in RetroArch yet.")
         }
         let userCoreURL = userConfigDirectory.appendingPathComponent("cores/\(coreName)")
         let coreURL: URL
@@ -979,7 +979,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
         } else if FileManager.default.fileExists(atPath: userCoreURL.path) {
             coreURL = userCoreURL
         } else {
-            throw RunnerError.runtimeUnavailable("Required emulator core (\(coreName)) is not installed yet for \(game.platformSystem.displayName).")
+            throw RunnerError.runtimeUnavailable("The \(game.platformSystem.displayName) core isn't installed yet. Install it from Game Details or Systems.")
         }
 
         let romURL = URL(fileURLWithPath: installation.installPath)
@@ -989,7 +989,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
 
         let binaryURL = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/MacOS/RetroArch")
         guard FileManager.default.fileExists(atPath: binaryURL.path) else {
-            throw RunnerError.runtimeUnavailable("RetroArch executable missing inside \(appPath).")
+            throw RunnerError.runtimeUnavailable("RetroArch is incomplete. Reinstall it in Runtimes & Updates.")
         }
 
         let sessionID = UUID().uuidString.lowercased()
@@ -1210,7 +1210,10 @@ public struct PPSSPPRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, source, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install PPSSPPSDL.app to launch PlayStation Portable games.")
+            if case let .missing(guidance) = status, !guidance.isEmpty {
+                throw RunnerError.runtimeUnavailable(guidance)
+            }
+            throw RunnerError.runtimeUnavailable("Install PPSSPP to launch PlayStation Portable games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1222,7 +1225,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
             .map { appURL.appendingPathComponent("Contents/MacOS/\($0)") }
             .first { FileManager.default.fileExists(atPath: $0.path) }
         guard let binaryURL else {
-            throw RunnerError.runtimeUnavailable("PPSSPP executable missing inside \(appPath).")
+            throw RunnerError.runtimeUnavailable("PPSSPP is incomplete. Reinstall it in Runtimes & Updates.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
@@ -1389,12 +1392,12 @@ public struct DolphinRunner: GameRunner, Sendable {
             if case let .missing(guidance) = status, !guidance.isEmpty {
                 throw RunnerError.runtimeUnavailable(guidance)
             }
-            throw RunnerError.runtimeUnavailable("Install Dolphin.app to launch \(game.platformSystem.displayName) games.")
+            throw RunnerError.runtimeUnavailable("Install Dolphin to launch \(game.platformSystem.displayName) games.")
         }
         if source == .managed,
            let check = await runtimeManager.verifyManagedEmulatorIntegrity(appPath: appPath, managedID: "dolphin"),
            !check.isValid {
-            throw RunnerError.runtimeUnavailable("Managed Dolphin failed signature verification: \(check.detail)")
+            throw RunnerError.runtimeUnavailable("Dolphin failed signature verification. Reinstall it in Runtimes & Updates.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1402,7 +1405,7 @@ public struct DolphinRunner: GameRunner, Sendable {
         }
         let binaryURL = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/MacOS/Dolphin")
         guard FileManager.default.fileExists(atPath: binaryURL.path) else {
-            throw RunnerError.runtimeUnavailable("Dolphin executable missing inside \(appPath).")
+            throw RunnerError.runtimeUnavailable("Dolphin is incomplete. Reinstall it in Runtimes & Updates.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
@@ -1515,7 +1518,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     }
 
     public func install(request: InstallRequest, progress: @escaping @Sendable (InstallProgress) -> Void) async throws -> InstallOutcome {
-        throw RunnerError.installationNotSupported("Lar Games never downloads Switch emulators, keys, or firmware. We recommend MacGlantine for Switch 1 & 2 on Apple silicon.")
+        throw RunnerError.installationNotSupported("Switch emulators are installed separately. We recommend MacGlantine for Switch 1 & 2 on Apple silicon.")
     }
 
     public func prepareLaunch(
@@ -1528,7 +1531,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, _, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install a local Switch emulator such as MacGlantine (Switch 1 & 2), Ryujinx, Eden, or Sudachi in /Applications to launch Switch titles.")
+            throw RunnerError.runtimeUnavailable("Install a Switch emulator such as MacGlantine, Ryujinx, Eden, or Sudachi in /Applications to launch Switch games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1539,7 +1542,7 @@ public struct SwitchRunner: GameRunner, Sendable {
         let isMacGlantine = appURL.deletingPathExtension().lastPathComponent.lowercased().contains("glantine")
         let binaryURL = Self.resolveAppExecutable(in: appURL, preferGlantineCLI: isMacGlantine)
         guard let binaryURL else {
-            throw RunnerError.runtimeUnavailable("Executable missing inside \(appPath).")
+            throw RunnerError.runtimeUnavailable("This Switch emulator appears to be incomplete. Reinstall it in /Applications.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)

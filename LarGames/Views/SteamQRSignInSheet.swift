@@ -102,7 +102,7 @@ struct SteamQRSignInSheet: View {
                     qrSignInContent
                 }
 
-                DisclosureGroup("Advanced: Use Steam Web API Key Instead", isExpanded: $showingAdvancedAPIKey) {
+                DisclosureGroup("Advanced: Sign In with Steam Web API Key", isExpanded: $showingAdvancedAPIKey) {
                     advancedAPIKeyForm
                         .padding(.top, 10)
                 }
@@ -243,7 +243,7 @@ struct SteamQRSignInSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Signed In as \(signedInAccountName ?? "Steam User")")
                     .font(.headline)
-                Text("Your Steam session is saved securely in macOS Keychain. Owned games, playtimes, and achievements are syncing in the background.")
+                Text("Your Steam session is saved securely in macOS Keychain. Games, playtime, and achievements are syncing in the background.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -268,7 +268,7 @@ struct SteamQRSignInSheet: View {
             SecureField("Steam Web API Key (steamcommunity.com/dev/apikey)", text: $manualAPIKey)
                 .textFieldStyle(.roundedBorder)
             HStack {
-                Button("Open Steam API Key Page") {
+                Button("Open Steam API Key Page…") {
                     if let url = URL(string: "https://steamcommunity.com/dev/apikey") {
                         NSWorkspace.shared.open(url)
                     }
@@ -349,7 +349,7 @@ struct SteamQRSignInSheet: View {
                             self.qrImage = CoreImageQRRenderer.render(text: updated.challengeURL)
                         }
                     case let .scannedAwaitingApproval(updated):
-                        self.statusText = "QR code scanned! Tap Sign In in the Steam app on your phone…"
+                        self.statusText = "QR code scanned. Tap Sign In on your phone to finish…"
                         if let updated {
                             currentChallenge = updated
                             self.challenge = updated
@@ -363,7 +363,7 @@ struct SteamQRSignInSheet: View {
                         }
                         self.signedInAccountName = tokens.accountName
                         self.isSignedIn = true
-                        self.statusText = "Signed in!"
+                        self.statusText = "Signed in."
                         return
                     case .expired:
                         if autoRenewalsRemaining > 0 {

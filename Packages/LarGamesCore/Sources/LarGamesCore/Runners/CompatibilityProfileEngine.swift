@@ -110,18 +110,18 @@ public enum EnvironmentAllowlist: Sendable {
         guard allowedKeys.contains(key) else {
             throw RunnerError.invalidEnvironmentOverride(
                 key: key,
-                reason: "Not in the exact-key environment allowlist."
+                reason: "Lar Games doesn't support this variable."
             )
         }
         guard !value.unicodeScalars.contains(where: { $0.value == 0 || $0.value == 10 || $0.value == 13 || ($0.value < 32 && $0.value != 9) }) else {
-            throw RunnerError.invalidEnvironmentOverride(key: key, reason: "Contains disallowed control characters.")
+            throw RunnerError.invalidEnvironmentOverride(key: key, reason: "Contains unsupported characters.")
         }
 
         if key == "WINEDLLOVERRIDES" {
             guard isValidWineDLLOverrides(value) else {
                 throw RunnerError.invalidEnvironmentOverride(
                     key: key,
-                    reason: "Must use semicolon-separated 'dll[,dll2]=[b|n|d][,...]' or 'dll=' syntax without paths or whitespace."
+                    reason: "Use semicolon-separated 'dll=b,n' entries without spaces or file paths."
                 )
             }
             return
@@ -130,14 +130,14 @@ public enum EnvironmentAllowlist: Sendable {
         if key == "SDL_GAMECONTROLLERCONFIG" {
             // GameController mapping strings may contain spaces/commas/colons, but never paths or traversal.
             guard !value.contains(".."), !value.contains("/"), !value.contains("\\") else {
-                throw RunnerError.invalidEnvironmentOverride(key: key, reason: "Contains disallowed path characters.")
+                throw RunnerError.invalidEnvironmentOverride(key: key, reason: "File paths aren't allowed here.")
             }
             return
         }
 
         // All other allowlisted values are short tuning tokens/flags — reject file paths and traversal.
         guard !value.contains("/"), !value.contains("\\"), !value.contains("..") else {
-            throw RunnerError.invalidEnvironmentOverride(key: key, reason: "File paths are not allowed in environment values.")
+            throw RunnerError.invalidEnvironmentOverride(key: key, reason: "File paths aren't allowed here.")
         }
     }
 

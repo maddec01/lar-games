@@ -106,11 +106,11 @@ public actor AchievementsService {
             resp = try await httpClient.send(req, maxBytes: 512 * 1024)
         } catch {
             // Never propagate any error that could contain request body/credentials.
-            throw AchievementsError.networkFailure("Could not reach RetroAchievements login service.")
+            throw AchievementsError.networkFailure("Couldn't sign in to RetroAchievements right now. Try again later.")
         }
 
         guard (200...299).contains(resp.statusCode) else {
-            throw AchievementsError.authenticationFailed("RetroAchievements returned HTTP \(resp.statusCode).")
+            throw AchievementsError.authenticationFailed("Couldn't sign in to RetroAchievements right now. Try again later.")
         }
 
         struct LoginResponse: Decodable {
@@ -120,7 +120,7 @@ public actor AchievementsService {
             let Error: String?
         }
         guard let decoded = try? JSONDecoder().decode(LoginResponse.self, from: resp.data) else {
-            throw AchievementsError.invalidResponse("Unexpected response from RetroAchievements login.")
+            throw AchievementsError.invalidResponse("Couldn't sign in to RetroAchievements right now. Try again later.")
         }
         guard decoded.Success == true,
               let token = decoded.Token?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -237,13 +237,9 @@ public actor AchievementsService {
                 } catch SteamAuthError.expired {
                     hadExpiredQRSession = true
                 } catch let SteamAuthError.rejected(msg) {
-                    if msg.contains("HTTP 401") || msg.contains("HTTP 403") {
-                        hadExpiredQRSession = true
-                    } else {
-                        transientFailure = msg
-                    }
+                    transientFailure = msg
                 } catch {
-                    transientFailure = "Could not reach Steam right now to refresh your session."
+                    transientFailure = "Couldn't reach Steam right now to refresh your session."
                 }
             } else {
                 hadExpiredQRSession = true
@@ -279,18 +275,18 @@ public actor AchievementsService {
         guard let appID = game.steamAppID else { return 0 }
         let trimmedID = steamID64.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else {
-            throw AchievementsError.missingCredentials("Sign in to Steam (QR code or Web API key) to sync Steam achievements.")
+            throw AchievementsError.missingCredentials("Sign in to Steam to sync achievements.")
         }
         let credential: SteamAuthCredential
         switch await resolveSteamCredentialResult(steamID64: trimmedID) {
         case let .available(cred):
             credential = cred
         case .sessionExpired:
-            throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+            throw AchievementsError.authenticationFailed("Your Steam session expired. Sign in again to sync achievements.")
         case let .temporarilyUnavailable(reason):
             throw AchievementsError.networkFailure(reason)
         case .notSignedIn:
-            throw AchievementsError.missingCredentials("Sign in to Steam (QR code or Web API key) to sync Steam achievements.")
+            throw AchievementsError.missingCredentials("Sign in to Steam to sync achievements.")
         }
 
         let authParam = credential.queryParameter
@@ -321,19 +317,19 @@ public actor AchievementsService {
             let schemaEResultHeader = altResp.headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value
             let schemaEResult = schemaEResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if case .accessToken = credential, (altResp.statusCode == 401 || schemaEResult == 27) {
-                throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+                throw AchievementsError.authenticationFailed("Your Steam session expired. Sign in again to sync achievements.")
             }
             guard (200...299).contains(altResp.statusCode) else {
                 if case .accessToken = credential {
-                    throw AchievementsError.networkFailure("Steam achievements schema returned HTTP \(altResp.statusCode).")
+                    throw AchievementsError.networkFailure("Couldn't load achievements right now. Try again later.")
                 }
                 // For Web API keys, fall through to legacy `ISteamUserStats/GetSchemaForGame/v2/`.
-                throw AchievementsError.networkFailure("HTTP \(altResp.statusCode)")
+                throw AchievementsError.networkFailure("Couldn't load achievements right now. Try again later.")
             }
             guard let root = try? JSONSerialization.jsonObject(with: altResp.data) as? [String: Any],
                   let respObj = root["response"] as? [String: Any]
             else {
-                throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+                throw AchievementsError.invalidResponse("Couldn't load achievements right now. Try again later.")
             }
             if let achs = respObj["achievements"] as? [[String: Any]], !achs.isEmpty {
                 schemaDefs = achs.compactMap { item in
@@ -373,7 +369,7 @@ public actor AchievementsService {
             schemaReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
             let schemaResp = try await sendSanitized(schemaReq, maxBytes: 4 * 1024 * 1024, context: "Steam schema endpoint")
             guard (200...299).contains(schemaResp.statusCode) else {
-                throw AchievementsError.networkFailure("Steam schema endpoint returned HTTP \(schemaResp.statusCode).")
+                throw AchievementsError.networkFailure("Couldn't load achievements right now. Try again later.")
             }
 
             struct SteamSchemaRoot: Decodable {
@@ -396,7 +392,7 @@ public actor AchievementsService {
             do {
                 schemaDecoded = try JSONDecoder().decode(SteamSchemaRoot.self, from: schemaResp.data)
             } catch {
-                throw AchievementsError.invalidResponse("Steam achievement schema response could not be decoded.")
+                throw AchievementsError.invalidResponse("Couldn't load achievements right now. Try again later.")
             }
             schemaDefs = (schemaDecoded.game?.availableGameStats?.achievements ?? []).map { def in
                 SchemaDef(
@@ -437,7 +433,7 @@ public actor AchievementsService {
             let eResult = eResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
 
             if userResp.statusCode == 401 || eResult == 27 {
-                throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+                throw AchievementsError.authenticationFailed("Your Steam session expired. Sign in again to sync achievements.")
             }
             if userResp.statusCode == 403 || eResult == 15 {
                 sawPrimaryAccessDenied = true
@@ -501,13 +497,13 @@ public actor AchievementsService {
                 let topEResultHeader = topResp.headers.first(where: { $0.key.lowercased() == "x-eresult" })?.value
                 let topEResult = topEResultHeader.flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 if topResp.statusCode == 401 || topEResult == 27 || (sawPrimaryAccessDenied && (topResp.statusCode == 403 || topEResult == 15)) {
-                    throw AchievementsError.authenticationFailed("Your Steam QR session expired. Sign in again with a new Steam QR code.")
+                    throw AchievementsError.authenticationFailed("Your Steam session expired. Sign in again to sync achievements.")
                 }
                 guard (200...299).contains(topResp.statusCode),
                       let root = try? JSONSerialization.jsonObject(with: topResp.data) as? [String: Any],
                       let respObj = root["response"] as? [String: Any]
                 else {
-                    throw AchievementsError.networkFailure("Steam achievements could not be loaded right now (HTTP \(topResp.statusCode)).")
+                    throw AchievementsError.networkFailure("Couldn't load achievements right now. Try again later.")
                 }
                 guard let gamesArr = respObj["games"] as? [[String: Any]],
                       let gameObj = gamesArr.first(where: {
@@ -515,7 +511,7 @@ public actor AchievementsService {
                           return returnedAppID == appID
                       })
                 else {
-                    throw AchievementsError.networkFailure("Steam did not return achievement progress for this game.")
+                    throw AchievementsError.networkFailure("Couldn't load achievements for this game.")
                 }
                 let topAchs = gameObj["achievements"] as? [[String: Any]] ?? []
                 let apiByName = Dictionary(grouping: schemaDefs, by: { $0.displayName.lowercased() })
@@ -531,7 +527,7 @@ public actor AchievementsService {
                     }
                 }
                 if !topAchs.isEmpty && unlockByAPIName.isEmpty {
-                    throw AchievementsError.networkFailure("Steam returned unlocked achievements that could not be matched to game metadata.")
+                    throw AchievementsError.networkFailure("Couldn't match achievements for this game.")
                 }
                 fetchedUserUnlocks = true
             }
@@ -552,7 +548,7 @@ public actor AchievementsService {
             playerReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
             let playerResp = try await sendSanitized(playerReq, maxBytes: 4 * 1024 * 1024, context: "Steam player achievements endpoint")
             guard (200...299).contains(playerResp.statusCode) else {
-                throw AchievementsError.networkFailure("Steam player achievements endpoint returned HTTP \(playerResp.statusCode).")
+                throw AchievementsError.networkFailure("Couldn't load achievements right now. Try again later.")
             }
 
             struct SteamPlayerRoot: Decodable {
@@ -573,11 +569,10 @@ public actor AchievementsService {
             do {
                 playerDecoded = try JSONDecoder().decode(SteamPlayerRoot.self, from: playerResp.data)
             } catch {
-                throw AchievementsError.invalidResponse("Steam player achievements response could not be decoded.")
+                throw AchievementsError.invalidResponse("Couldn't load achievements right now. Try again later.")
             }
             guard let stats = playerDecoded.playerstats, stats.success != false else {
-                let reason = playerDecoded.playerstats?.error ?? "Profile game details may be private."
-                throw AchievementsError.networkFailure("Steam achievements unavailable: \(reason)")
+                throw AchievementsError.networkFailure("Steam achievements aren't available for this game. Make sure your Steam game details are public.")
             }
 
             for item in stats.achievements ?? [] where item.achieved == 1 {
@@ -670,7 +665,7 @@ public actor AchievementsService {
         lookupReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         let lookupResp = try await sendSanitized(lookupReq, maxBytes: 256 * 1024, context: "RetroAchievements game lookup")
         guard (200...299).contains(lookupResp.statusCode) else {
-            throw AchievementsError.networkFailure("RetroAchievements game lookup returned HTTP \(lookupResp.statusCode).")
+            throw AchievementsError.networkFailure("Couldn't reach RetroAchievements right now. Try again later.")
         }
 
         struct GameIDResponse: Decodable {
@@ -681,7 +676,7 @@ public actor AchievementsService {
         do {
             lookup = try JSONDecoder().decode(GameIDResponse.self, from: lookupResp.data)
         } catch {
-            throw AchievementsError.invalidResponse("RetroAchievements game lookup response could not be decoded.")
+            throw AchievementsError.invalidResponse("Couldn't load RetroAchievements right now. Try again later.")
         }
         guard let raGameID = lookup.GameID, raGameID > 0 else {
             return (0, promoted)
@@ -701,7 +696,7 @@ public actor AchievementsService {
             progReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
             let progResp = try await sendSanitized(progReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements progress endpoint")
             guard (200...299).contains(progResp.statusCode) else {
-                throw AchievementsError.networkFailure("RetroAchievements progress endpoint returned HTTP \(progResp.statusCode).")
+                throw AchievementsError.networkFailure("Couldn't load RetroAchievements right now. Try again later.")
             }
 
             struct RAAchievementItem: Decodable {
@@ -721,7 +716,7 @@ public actor AchievementsService {
             do {
                 decoded = try JSONDecoder().decode(RAProgressRoot.self, from: progResp.data)
             } catch {
-                throw AchievementsError.invalidResponse("RetroAchievements progress response could not be decoded.")
+                throw AchievementsError.invalidResponse("Couldn't load RetroAchievements right now. Try again later.")
             }
             let items = decoded.Achievements?.values.sorted { $0.ID < $1.ID } ?? []
             if items.isEmpty {
@@ -767,7 +762,7 @@ public actor AchievementsService {
         patchReq.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         let patchResp = try await sendSanitized(patchReq, maxBytes: 4 * 1024 * 1024, context: "RetroAchievements patch endpoint")
         guard (200...299).contains(patchResp.statusCode) else {
-            throw AchievementsError.networkFailure("RetroAchievements patch endpoint returned HTTP \(patchResp.statusCode).")
+            throw AchievementsError.networkFailure("Couldn't load RetroAchievements right now. Try again later.")
         }
 
         struct RAPatchAch: Decodable {
@@ -791,10 +786,10 @@ public actor AchievementsService {
         do {
             patchDecoded = try JSONDecoder().decode(RAPatchRoot.self, from: patchResp.data)
         } catch {
-            throw AchievementsError.invalidResponse("RetroAchievements patch response could not be decoded.")
+            throw AchievementsError.invalidResponse("Couldn't load RetroAchievements right now. Try again later.")
         }
         guard patchDecoded.Success != false else {
-            let reason = patchDecoded.Error ?? "RetroAchievements rejected your session token. Please sign in again."
+            let reason = patchDecoded.Error ?? "Your RetroAchievements session expired. Sign in again."
             throw AchievementsError.authenticationFailed(reason)
         }
         // Only official core achievements (`Flags == 3` or omitted), excluding RAWeb's synthetic
@@ -820,7 +815,7 @@ public actor AchievementsService {
             req.setValue("LarGames/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
             let resp = try await sendSanitized(req, maxBytes: 512 * 1024, context: "RetroAchievements unlocks")
             guard (200...299).contains(resp.statusCode) else {
-                throw AchievementsError.networkFailure("RetroAchievements unlocks endpoint returned HTTP \(resp.statusCode).")
+                throw AchievementsError.networkFailure("Couldn't load RetroAchievements right now. Try again later.")
             }
             struct UnlocksRoot: Decodable {
                 let Success: Bool?
@@ -831,10 +826,10 @@ public actor AchievementsService {
             do {
                 decoded = try JSONDecoder().decode(UnlocksRoot.self, from: resp.data)
             } catch {
-                throw AchievementsError.invalidResponse("RetroAchievements unlocks response could not be decoded.")
+                throw AchievementsError.invalidResponse("Couldn't load RetroAchievements right now. Try again later.")
             }
             guard decoded.Success != false else {
-                let reason = decoded.Error ?? "RetroAchievements rejected your session token. Please sign in again."
+                let reason = decoded.Error ?? "Your RetroAchievements session expired. Sign in again."
                 throw AchievementsError.authenticationFailed(reason)
             }
             return Set((decoded.UserUnlocks ?? []).filter { $0 != clientWarningID })
@@ -976,7 +971,7 @@ public actor AchievementsService {
             }
             try? await repository.updateSyncState(providerID: "achievements.steam", syncedAt: now)
         case .sessionExpired:
-            warnings.append("Steam QR session expired. Sign in again with Steam QR to resume syncing Steam achievements.")
+            warnings.append("Your Steam session expired. Sign in again to sync achievements.")
         case let .temporarilyUnavailable(reason):
             warnings.append(reason)
         case .notSignedIn:
@@ -1021,10 +1016,8 @@ public actor AchievementsService {
     private func sendSanitized(_ request: URLRequest, maxBytes: Int, context: String) async throws -> ArtworkHTTPResponse {
         do {
             return try await httpClient.send(request, maxBytes: maxBytes)
-        } catch let urlError as URLError {
-            throw AchievementsError.networkFailure("\(context) failed (network error \(urlError.code.rawValue)).")
         } catch {
-            throw AchievementsError.networkFailure("\(context) could not be reached.")
+            throw AchievementsError.networkFailure("Couldn't connect right now. Check your internet connection and try again.")
         }
     }
 

@@ -56,8 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard hasConfiguredUpdaterKey, let updaterController else {
             let alert = NSAlert()
             alert.alertStyle = .informational
-            alert.messageText = "Updates Unavailable in Unsigned Builds"
-            alert.informativeText = "Automatic updates are enabled in signed Lar Games releases."
+            alert.messageText = "Updates Unavailable"
+            alert.informativeText = "This is a development build. Download an official release to get automatic updates."
             alert.runModal()
             return
         }

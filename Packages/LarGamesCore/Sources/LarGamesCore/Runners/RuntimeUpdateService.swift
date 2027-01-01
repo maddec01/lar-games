@@ -117,13 +117,13 @@ public struct PortableDriveInspection: Sendable, Equatable {
         }
         var segments: [String] = []
         if !readyParts.isEmpty {
-            segments.append("Found on drive: \(readyParts.joined(separator: " · ")) — ready to play immediately.")
+            segments.append("Found in this folder: \(readyParts.joined(separator: " · ")) — ready to use.")
         }
         if hasSaveVault {
-            segments.append("Existing Save Vault folder detected (local snapshot history stays per-Mac).")
+            segments.append("Existing Save Vault folder detected.")
         }
         if segments.isEmpty {
-            return "Ready for portable setup — emulators and cores will be installed into this folder."
+            return "Ready to use — emulators and cores will be installed in this folder."
         }
         return segments.joined(separator: " ")
     }
@@ -339,13 +339,13 @@ public actor RuntimeUpdateService {
                     id: "lar-games-app",
                     displayName: "Lar Games",
                     installedVersion: installedVersion,
-                    state: .checkFailed("No published GitHub release found yet."),
+                    state: .checkFailed("No published release found yet."),
                     checkedAt: now
                 )
             case let .httpError(status):
                 let note = status == 403 || status == 429
-                    ? "GitHub API rate limit reached (HTTP \(status)). Try again shortly."
-                    : "GitHub Releases returned HTTP \(status)."
+                    ? "GitHub rate limit reached. Try again in a few minutes."
+                    : "Couldn't check for updates right now."
                 return RuntimeUpdateInfo(
                     id: "lar-games-app",
                     displayName: "Lar Games",
@@ -359,7 +359,7 @@ public actor RuntimeUpdateService {
                 id: "lar-games-app",
                 displayName: "Lar Games",
                 installedVersion: installedVersion,
-                state: .checkFailed("Could not reach GitHub releases."),
+                state: .checkFailed("Couldn't check for updates right now."),
                 checkedAt: now
             )
         }
@@ -372,7 +372,7 @@ public actor RuntimeUpdateService {
         do {
             let fetch = try await fetchLatestGitHubRelease(owner: "SteamRE", repo: "DepotDownloader")
             guard case let .found(release) = fetch else {
-                return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "DepotDownloader (ARM64)", installedVersion: installed, state: .checkFailed("Could not load DepotDownloader release metadata."), checkedAt: now)
+                return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "Windows Steam Downloader", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
             let latest = Self.normalizedVersionString(release.tagName)
             let asset = release.assets.first {
@@ -396,12 +396,12 @@ public actor RuntimeUpdateService {
                 state = .manualRecommendation(
                     latestVersion: latest,
                     releasePageURL: release.htmlURL,
-                    note: "DepotDownloader \(latest) does not publish a verified SHA-256 digest yet. Download manually from GitHub Releases or Homebrew."
+                    note: "This version can't be installed automatically. Download it from GitHub Releases."
                 )
             }
-            return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "DepotDownloader (ARM64)", installedVersion: installed, state: state, checkedAt: now)
+            return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "Windows Steam Downloader", installedVersion: installed, state: state, checkedAt: now)
         } catch {
-            return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "DepotDownloader (ARM64)", installedVersion: installed, state: .checkFailed("Could not check DepotDownloader releases."), checkedAt: now)
+            return RuntimeUpdateInfo(id: "depotdownloader-arm64", displayName: "Windows Steam Downloader", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
         }
     }
 
@@ -412,11 +412,11 @@ public actor RuntimeUpdateService {
         do {
             let fetch = try await fetchLatestGitHubRelease(owner: "libretro", repo: "RetroArch")
             guard case let .found(release) = fetch else {
-                return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Could not load RetroArch release metadata."), checkedAt: now)
+                return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
             let latest = Self.normalizedVersionString(release.tagName)
             guard Self.isSafeURLVersionSegment(latest) else {
-                return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Invalid RetroArch version tag."), checkedAt: now)
+                return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
             let dmgURL = URL(string: "https://buildbot.libretro.com/stable/\(latest)/apple/osx/universal/RetroArch_Metal.dmg")
             let state = Self.computeManagedState(
@@ -429,7 +429,7 @@ public actor RuntimeUpdateService {
             )
             return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: state, checkedAt: now)
         } catch {
-            return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Could not check RetroArch releases."), checkedAt: now)
+            return RuntimeUpdateInfo(id: RunnerID.retroArch.rawValue, displayName: "RetroArch", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
         }
     }
 
@@ -440,7 +440,7 @@ public actor RuntimeUpdateService {
         do {
             let fetch = try await fetchLatestGitHubRelease(owner: "hrydgard", repo: "ppsspp")
             guard case let .found(release) = fetch else {
-                return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: .checkFailed("Could not load PPSSPP release metadata."), checkedAt: now)
+                return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
             let latest = Self.normalizedVersionString(release.tagName)
             let asset = release.assets.first {
@@ -463,12 +463,12 @@ public actor RuntimeUpdateService {
                 state = .manualRecommendation(
                     latestVersion: latest,
                     releasePageURL: release.htmlURL,
-                    note: "PPSSPP \(latest) does not publish a GitHub SHA-256 digest yet. Download manually from GitHub Releases."
+                    note: "This version can't be installed automatically. Download it from GitHub Releases."
                 )
             }
             return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: state, checkedAt: now)
         } catch {
-            return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: .checkFailed("Could not check PPSSPP releases."), checkedAt: now)
+            return RuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue, displayName: "PPSSPP", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
         }
     }
 
@@ -482,7 +482,7 @@ public actor RuntimeUpdateService {
                 Self.isSafeURLVersionSegment(tag) && tag.first?.isNumber == true
             }
             guard let latest = validTags.max(by: { Self.compareVersions($0, $1) == .orderedAscending }) else {
-                return RuntimeUpdateInfo(id: RunnerID.dolphin.rawValue, displayName: "Dolphin", installedVersion: installed, state: .checkFailed("No release tag found."), checkedAt: now)
+                return RuntimeUpdateInfo(id: RunnerID.dolphin.rawValue, displayName: "Dolphin", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
             }
             let dmgURL = URL(string: "https://dl.dolphin-emu.org/releases/\(latest)/dolphin-\(latest)-universal.dmg")
             let pageURL = URL(string: "https://dolphin-emu.org/download/")
@@ -496,7 +496,7 @@ public actor RuntimeUpdateService {
             )
             return RuntimeUpdateInfo(id: RunnerID.dolphin.rawValue, displayName: "Dolphin", installedVersion: installed, state: state, checkedAt: now)
         } catch {
-            return RuntimeUpdateInfo(id: RunnerID.dolphin.rawValue, displayName: "Dolphin", installedVersion: installed, state: .checkFailed("Could not check Dolphin releases."), checkedAt: now)
+            return RuntimeUpdateInfo(id: RunnerID.dolphin.rawValue, displayName: "Dolphin", installedVersion: installed, state: .checkFailed("Couldn't check for updates right now."), checkedAt: now)
         }
     }
 
@@ -528,7 +528,7 @@ public actor RuntimeUpdateService {
                     state = .manualRecommendation(
                         latestVersion: latest,
                         releasePageURL: page,
-                        note: "Protium \(latest) is available. Install directly so Apple's signed FEX entitlements stay intact."
+                        note: "Protium \(latest) is available on GitHub Releases."
                     )
                 } else {
                     state = .upToDate(latestVersion: latest)
@@ -537,16 +537,16 @@ public actor RuntimeUpdateService {
                 state = .manualRecommendation(
                     latestVersion: latest,
                     releasePageURL: page,
-                    note: "Install signed Protium.app for Apple-entitled ARM64 Windows Proton/FEX gaming on macOS 27+."
+                    note: "Install Protium to play Windows Steam games on Apple silicon (macOS 27+)."
                 )
             }
-            return RuntimeUpdateInfo(id: RunnerID.windowsProton.rawValue, displayName: "ARM64 Windows Proton / FEX", installedVersion: installed, state: state, checkedAt: now)
+            return RuntimeUpdateInfo(id: RunnerID.windowsProton.rawValue, displayName: "Windows Runtime", installedVersion: installed, state: state, checkedAt: now)
         } catch {
             return RuntimeUpdateInfo(
                 id: RunnerID.windowsProton.rawValue,
-                displayName: "ARM64 Windows Proton / FEX",
+                displayName: "Windows Runtime",
                 installedVersion: installed,
-                state: .manualRecommendation(latestVersion: nil, releasePageURL: Self.protiumReleasesURL, note: "Signed Protium.app supplies intact Apple-entitled ARM64 Windows runtime."),
+                state: .manualRecommendation(latestVersion: nil, releasePageURL: Self.protiumReleasesURL, note: "Install Protium to play Windows Steam games on Apple silicon."),
                 checkedAt: now
             )
         }
@@ -556,6 +556,7 @@ public actor RuntimeUpdateService {
         let installed = status.flatMap(Self.installedVersionString(from:))
         let now = Date()
         let isMacGlantine = status?.resolvedPath?.lowercased().contains("glantine") ?? false
+        let macGlantineInstalledVersion = isMacGlantine ? installed : nil
         do {
             let fetch = try await fetchLatestGitHubRelease(owner: "ScriptType", repo: "MacGlantine", allowPrereleaseFallback: true)
             let release: GitHubRelease? = if case let .found(r) = fetch { r } else { nil }
@@ -568,25 +569,31 @@ public actor RuntimeUpdateService {
                 state = .manualRecommendation(
                     latestVersion: latest,
                     releasePageURL: page,
-                    note: "MacGlantine \(latest) is available on GitHub (Switch emulators are never auto-downloaded)."
+                    note: "MacGlantine \(latest) is available on GitHub Releases."
+                )
+            } else if status?.isReady == true {
+                state = .manualRecommendation(
+                    latestVersion: nil,
+                    releasePageURL: page,
+                    note: "Switch emulator detected. MacGlantine is also available on GitHub Releases."
                 )
             } else {
                 state = .manualRecommendation(
                     latestVersion: latest,
                     releasePageURL: page,
-                    note: "Recommended for Switch 1 & 2 on Apple silicon: MacGlantine (native SwiftUI + KosmicKrisp). Install manually into /Applications."
+                    note: "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Install it in /Applications."
                 )
             }
-            return RuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue, displayName: "Switch Emulator (MacGlantine)", installedVersion: installed, state: state, checkedAt: now)
+            return RuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue, displayName: "Switch Emulator", installedVersion: macGlantineInstalledVersion, state: state, checkedAt: now)
         } catch {
             return RuntimeUpdateInfo(
                 id: RunnerID.switchMetal.rawValue,
-                displayName: "Switch Emulator (MacGlantine)",
-                installedVersion: installed,
+                displayName: "Switch Emulator",
+                installedVersion: macGlantineInstalledVersion,
                 state: .manualRecommendation(
                     latestVersion: nil,
                     releasePageURL: Self.macGlantineReleasesURL,
-                    note: "Recommended for Switch 1 & 2 on Apple silicon: MacGlantine. Install manually into /Applications."
+                    note: "We recommend MacGlantine for Switch 1 & 2 on Apple silicon. Install it in /Applications."
                 ),
                 checkedAt: now
             )
@@ -607,7 +614,7 @@ public actor RuntimeUpdateService {
     ) async throws -> URL {
         let currentPaths = await runtimeManager.paths
         if currentPaths.isUsingCustomRuntimesRoot && !currentPaths.isCustomRuntimesRootAvailable {
-            throw RuntimeManagerError.extractionFailed("Portable drive is disconnected. Reconnect your drive before installing or updating runtimes.")
+            throw RuntimeManagerError.downloadFailed("Your runtime location isn't available. Reconnect the drive or choose another location before installing or updating runtimes.")
         }
 
         guard downloadURL.scheme?.lowercased() == "https",
@@ -726,7 +733,7 @@ public actor RuntimeUpdateService {
 
     private nonisolated static func displayName(for runtimeID: String) -> String {
         switch runtimeID {
-        case "depotdownloader-arm64": return "DepotDownloader"
+        case "depotdownloader-arm64": return "Windows Steam Downloader"
         case "retroarch": return "RetroArch"
         case "ppsspp": return "PPSSPP"
         case "dolphin": return "Dolphin"
@@ -778,7 +785,7 @@ public actor RuntimeUpdateService {
     ) async throws -> URL? {
         let currentPaths = await runtimeManager.paths
         if currentPaths.isUsingCustomRuntimesRoot && !currentPaths.isCustomRuntimesRootAvailable {
-            throw RuntimeManagerError.extractionFailed("Portable drive is disconnected. Reconnect your drive before installing emulator cores.")
+            throw RuntimeManagerError.downloadFailed("Your runtime location isn't available. Reconnect the drive or choose another location before installing emulator cores.")
         }
 
         guard let coreName = RetroArchRunner.coreFilename(for: system) else { return nil }
@@ -879,8 +886,9 @@ public actor RuntimeUpdateService {
         progress?(RuntimeInstallProgress(
             runtimeID: "retroarch-core:\(coreName)",
             displayName: displayName,
-            message: "Installed \(coreName).",
-            fractionCompleted: 1.0
+            message: "Installed \(displayName).",
+            fractionCompleted: 1.0,
+            stage: "Done"
         ))
         return destURL
     }
@@ -1001,12 +1009,11 @@ public actor RuntimeUpdateService {
 
         let (bytesStream, response) = try await session.bytes(for: req)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            throw RuntimeManagerError.extractionFailed("Download returned HTTP \(code).")
+            throw RuntimeManagerError.downloadFailed("Couldn't download the file. Try again later.")
         }
         let expectedBytes = response.expectedContentLength
         if expectedBytes > maxBytes {
-            throw RuntimeManagerError.extractionFailed("Download exceeds maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
+            throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
         }
 
         let fm = FileManager.default
@@ -1031,7 +1038,7 @@ public actor RuntimeUpdateService {
             if buffer.count >= 64 * 1024 {
                 totalWritten += Int64(buffer.count)
                 if totalWritten > maxBytes {
-                    throw RuntimeManagerError.extractionFailed("Download exceeded maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
+                    throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
                 }
                 try handle.write(contentsOf: buffer)
                 buffer.removeAll(keepingCapacity: true)
@@ -1045,14 +1052,14 @@ public actor RuntimeUpdateService {
         if !buffer.isEmpty {
             totalWritten += Int64(buffer.count)
             if totalWritten > maxBytes {
-                throw RuntimeManagerError.extractionFailed("Download exceeded maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
+                throw RuntimeManagerError.downloadFailed("The download exceeded the maximum allowed size (\(maxBytes / (1024 * 1024)) MB).")
             }
             try handle.write(contentsOf: buffer)
         }
         try handle.close()
 
         guard totalWritten > 0 else {
-            throw RuntimeManagerError.extractionFailed("Downloaded archive was empty.")
+            throw RuntimeManagerError.downloadFailed("The downloaded file was empty. Try again later.")
         }
         onProgress?(1.0, totalWritten, expectedBytes)
 

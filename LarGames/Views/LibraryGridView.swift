@@ -907,27 +907,41 @@ struct LibraryGridView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label(
-                appState.searchText.isEmpty ? "No Games Found" : "No Matching Games",
-                systemImage: appState.searchText.isEmpty ? "gamecontroller" : "magnifyingglass"
-            )
-        } description: {
-            if appState.searchText.isEmpty {
-                Text("Add a ROM folder or Steam library in Settings, or refresh your library.")
+        let isFiltered = !appState.searchText.isEmpty || appState.filterMode != .all
+        return ContentUnavailableView {
+            if isFiltered {
+                Label("No Matching Games", systemImage: "magnifyingglass")
+            } else if appState.selectedSection == .favorites {
+                Label("No Favorites Yet", systemImage: "star")
+            } else if appState.selectedSection == .recentlyPlayed {
+                Label("No Recently Played Games", systemImage: "clock")
             } else {
-                Text("Try clearing your search or platform filter.")
+                Label("No Games Found", systemImage: "gamecontroller")
+            }
+        } description: {
+            if isFiltered {
+                Text("Try adjusting your search or clearing the filter.")
+            } else if appState.selectedSection == .favorites {
+                Text("Mark a game as a favorite to see it here.")
+            } else if appState.selectedSection == .recentlyPlayed {
+                Text("Games you play will appear here.")
+            } else {
+                Text("Add a ROMs folder or Steam library in Settings, or rescan your library.")
             }
         } actions: {
-            if appState.searchText.isEmpty {
-                Button("Refresh Library") {
-                    Task { await appState.scanLibrary() }
-                }
-                .buttonStyle(.borderedProminent)
-            } else {
+            if !appState.searchText.isEmpty {
                 Button("Clear Search") {
                     appState.searchText = ""
                 }
+            } else if appState.filterMode != .all {
+                Button("Clear Filter") {
+                    appState.filterMode = .all
+                }
+            } else if appState.selectedSection != .favorites && appState.selectedSection != .recentlyPlayed {
+                Button("Rescan Library") {
+                    Task { await appState.scanLibrary() }
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

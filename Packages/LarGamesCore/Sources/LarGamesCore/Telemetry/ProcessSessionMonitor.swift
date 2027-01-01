@@ -531,6 +531,20 @@ public actor ProcessSessionMonitor {
         return externalLocks.values.contains { $0.gameID == gameID }
     }
 
+    private func isGamePendingRecovery(_ gameID: String) -> Bool {
+        externalLocks.values.contains { $0.isPendingRecovery && $0.gameID == gameID }
+    }
+
+    public func isSaveContainerPendingRecovery(_ path: String) -> Bool {
+        let candidate = Self.canonicalLockPath(path)
+        for ext in externalLocks.values where ext.isPendingRecovery {
+            for lockedRoot in ext.canonicalRoots where Self.pathsOverlap(candidate, lockedRoot) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Symlink-resolved, ancestor/descendant-aware save container lock check covering both active sessions
     /// and Save Vault / crash-recovery external locks.
     public func isSaveContainerLocked(_ path: String) -> Bool {
@@ -563,13 +577,19 @@ public actor ProcessSessionMonitor {
             return
         }
         if !isPendingRecovery, let barrier = globalVaultRecoveryBarrierReason {
-            throw RunnerError.saveContainerLocked(path: barrier)
+            throw RunnerError.saveRecoveryPaused(barrier)
+        }
+        if isGamePendingRecovery(gameID) {
+            throw RunnerError.saveRecoveryPaused("Save recovery is still pending for this game. Open Save Vault to finish recovery first.")
         }
         if isGameLocked(gameID) {
             throw RunnerError.gameAlreadyRunning(gameID: gameID)
         }
         let canonical = protectedSaveRoots.map(Self.canonicalLockPath)
         for root in canonical {
+            if isSaveContainerPendingRecovery(root) {
+                throw RunnerError.saveRecoveryPaused("Save recovery is still pending for another game sharing this save folder. Open Save Vault to finish recovery first.")
+            }
             if isSaveContainerLocked(root) {
                 throw RunnerError.saveContainerLocked(path: root)
             }
@@ -647,7 +667,11 @@ public actor ProcessSessionMonitor {
         // Check locks synchronously BEFORE the first `await` (prevents actor reentrancy race!).
         if let barrier = globalVaultRecoveryBarrierReason {
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
-            throw RunnerError.saveContainerLocked(path: barrier)
+            throw RunnerError.saveRecoveryPaused(barrier)
+        }
+        if isGamePendingRecovery(plan.gameID) {
+            cleanupEphemeralDir(plan.ephemeralSessionDirectory)
+            throw RunnerError.saveRecoveryPaused("Save recovery is still pending for this game. Open Save Vault to finish recovery before playing.")
         }
         if isGameLocked(plan.gameID) {
             cleanupEphemeralDir(plan.ephemeralSessionDirectory)
@@ -655,6 +679,10 @@ public actor ProcessSessionMonitor {
         }
         for root in plan.protectedSaveRoots {
             let norm = Self.canonicalLockPath(root)
+            if isSaveContainerPendingRecovery(norm) {
+                cleanupEphemeralDir(plan.ephemeralSessionDirectory)
+                throw RunnerError.saveRecoveryPaused("Save recovery is still pending for another game sharing this save folder. Open Save Vault to finish recovery before playing.")
+            }
             if isSaveContainerLocked(norm) {
                 cleanupEphemeralDir(plan.ephemeralSessionDirectory)
                 throw RunnerError.saveContainerLocked(path: norm)
@@ -754,7 +782,10 @@ public actor ProcessSessionMonitor {
             case let .openURL(url):
                 let opened = await workspace.openURL(url)
                 guard opened else {
-                    throw RunnerError.launchFailed("macOS could not open \(url.absoluteString).")
+                    if url.scheme?.lowercased() == "steam" {
+                        throw RunnerError.launchFailed("Couldn't open Steam. Make sure Steam is installed and try again.")
+                    }
+                    throw RunnerError.launchFailed("Couldn't open the application.")
                 }
                 // If the target app bundle was already running, attach immediately so we don't stall in `.launching`.
                 if let bundleID = plan.trackedBundleID,

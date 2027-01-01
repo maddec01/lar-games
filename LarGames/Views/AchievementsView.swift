@@ -13,7 +13,7 @@ enum AchievementFeedFilter: String, CaseIterable, Identifiable {
 
 enum AchievementOverviewTab: String, CaseIterable, Identifiable {
     case byGame = "By Game"
-    case recentUnlocks = "Recent Unlocks"
+    case recentUnlocks = "Achievement Feed"
 
     var id: String { rawValue }
 }
@@ -189,9 +189,9 @@ struct AchievementsView: View {
     private var headerRow: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Unified Achievements")
+                Text("Achievements")
                     .font(.largeTitle.weight(.bold))
-                Text("Track per-game completion, perfected titles, and recent unlocks across Steam and RetroAchievements.")
+                Text("Track completion progress and recent unlocks across Steam and RetroAchievements.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -290,15 +290,19 @@ struct AchievementsView: View {
                     Label("RetroAchievements", systemImage: "gamecontroller.fill")
                         .font(.headline)
                     Spacer()
-                    if let ra = appState.raSession {
-                        statusPill(ra.hasToken ? "Token Saved" : "API Key Only", tint: successTint)
+                    if appState.raSession != nil {
+                        statusPill("Connected", tint: successTint)
                     } else {
                         statusPill("Not Connected", tint: .secondary)
                     }
                 }
 
                 if let ra = appState.raSession {
-                    Text("Signed in as **\(ra.username)**. Credentials are passed only for the active session without modifying your personal emulator settings.")
+                    Text(
+                        ra.hasToken
+                            ? "Signed in as **\(ra.username)**. Achievements unlock automatically while playing in RetroArch."
+                            : "Connected with an API key for **\(ra.username)**. Sign in with your account to earn achievements while playing in RetroArch."
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -309,7 +313,7 @@ struct AchievementsView: View {
                             .controlSize(.small)
                             .font(.callout.weight(.medium))
                         Spacer()
-                        Button("Configure…") {
+                        Button("Manage…") {
                             showingRASignInSheet = true
                         }
                         .buttonStyle(.bordered)
@@ -321,7 +325,7 @@ struct AchievementsView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    Text("Sign in with your RetroAchievements username and password. Your password is verified once and never saved — only a secure session token is stored in macOS Keychain.")
+                    Text("Sign in with your RetroAchievements account to track and earn classic console achievements. Your sign-in information is stored in macOS Keychain.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -363,7 +367,7 @@ struct AchievementsView: View {
                 }
 
                 if appState.steamSessionExpired {
-                    Text("Your Steam QR session expired. Sign in again with the Steam Mobile App to resume syncing Steam Achievements.")
+                    Text("Your Steam session expired. Scan a new QR code with the Steam Mobile App to resume syncing achievements.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -374,7 +378,7 @@ struct AchievementsView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        Button("Sign In Again with Steam QR…") {
+                        Button("Sign In with Steam QR…") {
                             appState.showingSteamSignInSheet = true
                         }
                         .buttonStyle(.borderedProminent)
@@ -382,7 +386,7 @@ struct AchievementsView: View {
                         .controlSize(.small)
                     }
                 } else if appState.isSteamConnected {
-                    Text("Signed in as **\(appState.steamAccountName ?? appState.steamID64)**. Syncing owned games, playtimes, and Steam Achievements without modifying Steam settings.")
+                    Text("Signed in as **\(appState.steamAccountName ?? appState.steamID64)**. Syncing your Steam library, playtime, and achievements.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -395,7 +399,7 @@ struct AchievementsView: View {
                         .controlSize(.small)
                     }
                 } else {
-                    Text("Scan a QR code with the Steam Mobile App to sign in instantly and sync your Steam library, playtimes, and achievements.")
+                    Text("Scan a QR code with the Steam Mobile App to sync your Steam library, playtime, and achievements.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -492,11 +496,11 @@ struct AchievementsView: View {
                 Image(systemName: "trophy")
                     .font(.system(size: 32, weight: .light))
                     .foregroundStyle(.secondary)
-                Text(trackedGamesWithAchievements.isEmpty ? "No achievements synced yet" : "No games match the current filter")
+                Text(trackedGamesWithAchievements.isEmpty ? "No Achievements Synced Yet" : "No Matching Games")
                     .font(.headline)
                 Text(trackedGamesWithAchievements.isEmpty
-                     ? "Connect Steam or RetroAchievements above and click Sync Achievements to see your per-game progress."
-                     : "Try switching the filter or clearing your search query.")
+                     ? "Connect Steam or RetroAchievements above, then click Sync Achievements to see your per-game progress."
+                     : "Try switching the filter or clearing your search.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -616,7 +620,7 @@ struct AchievementsView: View {
                         .font(.headline)
                     Text(
                         appState.achievementFeed.isEmpty
-                            ? "Connect Steam or RetroAchievements above and click Sync Achievements to populate your unified feed."
+                            ? "Connect Steam or RetroAchievements above, then click Sync Achievements."
                             : "Try clearing the active filter or search term."
                     )
                     .font(.callout)
@@ -766,7 +770,7 @@ struct RetroAchievementsSignInSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Sign In to RetroAchievements")
                     .font(.title3.weight(.semibold))
-                Text("Sign in with your RetroAchievements username and password. Your password is exchanged once for a session token and immediately discarded — never stored anywhere.")
+                Text("Sign in with your RetroAchievements account. Your password is used once to sign in and isn't saved.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -786,15 +790,15 @@ struct RetroAchievementsSignInSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Password")
                         .font(.subheadline.weight(.medium))
-                    SecureField("Password (exchanged once, never saved)", text: $password)
+                    SecureField("Password", text: $password)
                         .textFieldStyle(.roundedBorder)
                 }
 
-                DisclosureGroup("Advanced: Optional Web API Key (for exact earn timestamps)", isExpanded: $showingAdvancedKey) {
+                DisclosureGroup("Advanced: Web API Key (Optional)", isExpanded: $showingAdvancedKey) {
                     VStack(alignment: .leading, spacing: 6) {
                         SecureField("From retroachievements.org/controlpanel.php", text: $webAPIKey)
                             .textFieldStyle(.roundedBorder)
-                        Text("Not required — your login token already syncs achievements and unlocks automatically.")
+                        Text("Adds exact unlock times. Your sign-in already syncs achievements automatically.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

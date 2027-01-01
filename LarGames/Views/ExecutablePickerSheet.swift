@@ -38,7 +38,7 @@ struct ExecutablePickerSheet: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Choose Game Executable")
                     .font(.title3.weight(.semibold))
-                Text("Multiple launchable binaries were found for \(prompt.game.game.title). Pick the primary game executable — Lar Games will remember your choice for future launches.")
+                Text("Multiple executables were found for \(prompt.game.game.title). Choose the one that launches the game — Lar Games will remember your choice.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
