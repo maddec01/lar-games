@@ -618,29 +618,6 @@ public struct LibraryGame: Sendable, Equatable, Identifiable {
             $0.isVisibleForActiveSteamAccount(activeSteamID64: activeSteamID64, isSteamConnected: isSteamConnected)
         }
     }
-
-    public static func couchModeFallbackGames(
-        in games: [LibraryGame],
-        activeSteamID64: String,
-        isSteamConnected: Bool
-    ) -> [LibraryGame] {
-        let visible = visibleLibraryGames(
-            in: games,
-            activeSteamID64: activeSteamID64,
-            isSteamConnected: isSteamConnected
-        )
-        let playable = visible.filter(\.isInstalled)
-        let pool = playable.isEmpty ? visible : playable
-        return pool.sorted { lhs, rhs in
-            let lDate = lhs.lastPlayedAt ?? .distantPast
-            let rDate = rhs.lastPlayedAt ?? .distantPast
-            if lDate != rDate { return lDate > rDate }
-            if lhs.combinedPlaytimeSeconds != rhs.combinedPlaytimeSeconds {
-                return lhs.combinedPlaytimeSeconds > rhs.combinedPlaytimeSeconds
-            }
-            return lhs.game.title.localizedCaseInsensitiveCompare(rhs.game.title) == .orderedAscending
-        }
-    }
 }
 
 // MARK: - Unified Achievements Models

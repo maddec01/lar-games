@@ -18,7 +18,7 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
         case .accounts: return "Accounts"
         case .display: return "Display"
         case .appearance: return "Appearance"
-        case .library: return "Library"
+        case .library: return "Folders"
         case .artwork: return "Artwork"
         case .updates: return "Runtimes & Updates"
         case .about: return "About"
@@ -57,13 +57,11 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
     }
 }
 
-/// Modern macOS System Settings–style split window modeled directly after `lar-apple`'s `LarSettings` & `LarSettingsWindow`:
-/// searchable floating sidebar + grouped detail forms + unified zero-friction account sign-in.
+/// Settings in panes with a searchable sidebar, as the other Lar apps have them.
 struct SettingsView: View {
     @Bindable var appState: AppState
     let appDelegate: AppDelegate
 
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openWindow) private var openWindow
     @State private var selectedTab: SettingsTab?
     @State private var searchQuery: String = ""
@@ -100,18 +98,9 @@ struct SettingsView: View {
         _editingProvider = State(initialValue: initialEditingProvider)
     }
 
-    private var accent: Color {
-        LarTheme.accent(for: colorScheme)
-    }
-
-    private var successTint: Color {
-        colorScheme == .dark
-            ? Color(red: 0.42, green: 0.88, blue: 0.56)
-            : Color(red: 0.06, green: 0.44, blue: 0.18)
-    }
-
-    private var warningTint: Color {
-        colorScheme == .dark ? .orange : Color(red: 0.66, green: 0.30, blue: 0.0)
+    /// The pane stays when a click on the sidebar's empty part clears the list's selection.
+    private var selection: Binding<SettingsTab?> {
+        Binding { selectedTab } set: { if let tab = $0 { selectedTab = tab } }
     }
 
     private func matchesSearch(_ tab: SettingsTab) -> Bool {
@@ -123,79 +112,29 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            VStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    TextField("Search Settings", text: $searchQuery)
-                        .textFieldStyle(.plain)
-                        .font(.callout)
-                    if !searchQuery.isEmpty {
-                        Button {
-                            searchQuery = ""
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
-                )
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-
-                List(selection: $selectedTab) {
+            VStack(spacing: LarSpacing.related) {
+                LarPaneSearchField(text: $searchQuery, prompt: "Search Settings")
+                    .padding(.horizontal, LarSpacing.related)
+                    .padding(.top, LarSpacing.related)
+                List(selection: selection) {
                     if matchesSearch(.accounts) {
-                        Section {
-                            sidebarAccountRow
-                                .tag(SettingsTab.accounts)
-                        }
+                        Section { sidebarAccountRow.tag(SettingsTab.accounts) }
                     }
-
-                    let generalTabs: [SettingsTab] = [.display, .appearance].filter(matchesSearch)
-                    if !generalTabs.isEmpty {
-                        Section("Experience") {
-                            ForEach(generalTabs) { tab in
-                                Label(tab.title, systemImage: tab.systemImage)
-                                    .tag(tab)
-                            }
-                        }
-                    }
-
-                    let libraryTabs: [SettingsTab] = [.library, .artwork, .updates].filter(matchesSearch)
-                    if !libraryTabs.isEmpty {
-                        Section("Library & System") {
-                            ForEach(libraryTabs) { tab in
-                                Label(tab.title, systemImage: tab.systemImage)
-                                    .tag(tab)
-                            }
-                        }
-                    }
-
-                    if matchesSearch(.about) {
-                        Section {
-                            Label(SettingsTab.about.title, systemImage: SettingsTab.about.systemImage)
-                                .tag(SettingsTab.about)
-                        }
-                    }
+                    tabs([.display, .appearance], title: "Games")
+                    tabs([.library, .artwork, .updates], title: "Library")
+                    tabs([.about])
                 }
-                .listStyle(.sidebar)
+                .larSidebarList()
             }
-            .navigationSplitViewColumnWidth(218)
+            .larSidebarPane()
             .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(220)
         } detail: {
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            NavigationStack { detailPane }
+                // Gives the title bar its full height, which a pane without toolbar items would leave short.
+                .toolbar { ToolbarSpacer(.flexible, placement: .primaryAction) }
         }
-        .formStyle(.grouped)
-        .frame(minWidth: 740, idealWidth: 800, minHeight: 540, idealHeight: 620)
+        .larSettingsWindow()
         .environment(\.consoleArtPackPath, appState.customConsoleArtFolderPath)
         .onAppear {
             autoChecks = appDelegate.automaticallyChecksForUpdates
@@ -227,35 +166,39 @@ struct SettingsView: View {
         }
     }
 
-    private var sidebarAccountRow: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(LarTheme.brandFill.opacity(colorScheme == .dark ? 0.30 : 0.16))
-                    .frame(width: 30, height: 30)
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(accent)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(appState.steamAccountName ?? appState.raSession?.username ?? "Accounts")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text(accountsSummarySubtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+    @ViewBuilder
+    private func tabs(_ tabs: [SettingsTab], title: String? = nil) -> some View {
+        let shown = tabs.filter(matchesSearch)
+        if !shown.isEmpty {
+            Section {
+                ForEach(shown) { tab in
+                    Label(tab.title, systemImage: tab.systemImage)
+                        .larSidebarRow(isSelected: tab == selectedTab)
+                        .tag(tab)
+                }
+            } header: {
+                if let title { Text(title).larSidebarHeader() }
             }
         }
-        .padding(.vertical, 2)
     }
 
-    private var accountsSummarySubtitle: String {
-        var connected: [String] = []
-        if appState.isSteamConnected { connected.append("Steam") }
-        if appState.raSession != nil { connected.append("RetroAchievements") }
-        if appState.screenScraperUsername != nil { connected.append("ScreenScraper") }
-        return connected.isEmpty ? "Steam, RetroAchievements & Artwork" : connected.joined(separator: " · ")
+    @ViewBuilder
+    private var sidebarAccountRow: some View {
+        if let name = appState.accountName {
+            HStack(spacing: LarSpacing.related) {
+                LarAccountAvatar(name: name, size: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: name).font(.headline).foregroundStyle(Color.primary)
+                    Text("Accounts").font(.caption).foregroundStyle(.secondary)
+                }
+                .larSingleLine()
+            }
+            .padding(.vertical, LarSpacing.hairline)
+            .larSidebarRow(isSelected: selectedTab == .accounts)
+        } else {
+            Label(SettingsTab.accounts.title, systemImage: SettingsTab.accounts.systemImage)
+                .larSidebarRow(isSelected: selectedTab == .accounts)
+        }
     }
 
     @ViewBuilder
@@ -272,13 +215,13 @@ struct SettingsView: View {
                 .navigationTitle("Appearance")
         case .library:
             libraryPane
-                .navigationTitle("Library")
+                .navigationTitle(SettingsTab.library.title)
         case .artwork:
             artworkPane
                 .navigationTitle("Artwork")
         case .updates:
             updatesPane
-                .navigationTitle("Runtimes & Updates")
+                .navigationTitle(SettingsTab.updates.title)
         case .about:
             aboutPane
                 .navigationTitle("About")
@@ -288,656 +231,390 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - Accounts Pane (Steam QR, RetroAchievements, ScreenScraper)
+    // MARK: - Accounts
+
+    private var showsScreenScraper: Bool {
+        appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil
+    }
 
     private var accountsPane: some View {
         Form {
             Section {
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(LarTheme.brandFill.opacity(colorScheme == .dark ? 0.24 : 0.14))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(accent)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Steam")
-                                .font(.headline)
-                            statusPill(
-                                appState.steamSessionExpired
-                                    ? "Session Expired"
-                                    : (appState.isSteamConnected ? "Connected" : "Not Connected"),
-                                tint: appState.steamSessionExpired
-                                    ? warningTint
-                                    : (appState.isSteamConnected ? successTint : .secondary)
-                            )
-                        }
-                        if appState.steamSessionExpired {
-                            Text("Your Steam session expired. Scan a new QR code with the Steam Mobile App to reconnect.")
-                                .font(.caption)
-                                .foregroundStyle(warningTint)
-                        } else if appState.isSteamConnected {
-                            Text("Signed in as \(appState.steamAccountName ?? appState.steamID64)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Scan a QR code with the Steam Mobile App to sync your library, playtime, and achievements.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    if appState.isSteamConnected {
-                        Button(appState.isSyncingSteamOwned ? "Syncing…" : "Sync") {
-                            Task { _ = await appState.syncOwnedSteamGames() }
-                        }
-                        .controlSize(.small)
-                        .disabled(appState.isSyncingSteamOwned)
-
-                        Button("Sign Out", role: .destructive) {
-                            steamAccountFeedback = appState.signOutSteam()
-                        }
-                        .controlSize(.small)
-                    } else {
-                        Button("Sign In with QR…") {
-                            steamAccountFeedback = nil
-                            showingSteamQR = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-
-                        if appState.steamSessionExpired {
-                            Button("Sign Out", role: .destructive) {
-                                steamAccountFeedback = appState.signOutSteam()
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                }
-                if let steamAccountFeedback {
-                    Text(steamAccountFeedback)
-                        .font(.caption)
-                        .foregroundStyle(warningTint)
-                }
-            } header: {
-                Text("Steam Account")
-            } footer: {
-                Text("Syncs your library, playtime, and achievements. You can also manage signed-in devices in Steam Guard.")
+                steamAccount
+                if let steamAccountFeedback { feedback(steamAccountFeedback) }
             }
-
             Section {
-                HStack(spacing: 14) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(Color.orange.opacity(colorScheme == .dark ? 0.22 : 0.12))
-                            .frame(width: 38, height: 38)
-                        Image(systemName: "trophy.fill")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(warningTint)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("RetroAchievements")
-                                .font(.headline)
-                            statusPill(
-                                appState.raSession != nil ? "Connected" : "Not Connected",
-                                tint: appState.raSession != nil ? successTint : .secondary
-                            )
-                        }
-                        Text(
-                            appState.raSession.map { ra in
-                                ra.hasToken
-                                    ? "Signed in as \(ra.username)"
-                                    : "Connected with an API key for \(ra.username). Sign in to earn achievements while playing."
-                            }
-                            ?? "Sign in with your RetroAchievements account to track classic console achievements."
-                        )
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let ra = appState.raSession {
-                        if !ra.hasToken {
-                            Button("Sign In…") {
-                                showingRASignIn = true
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(LarTheme.brandFill)
-                            .controlSize(.small)
-                        }
-                        Button("Sign Out", role: .destructive) {
-                            appState.signOutRetroAchievements()
-                        }
-                        .controlSize(.small)
-                    } else {
-                        Button("Sign In…") {
-                            showingRASignIn = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-                    }
-                }
-
+                retroAchievementsAccount
                 if appState.raSession != nil {
-                    Toggle("Hardcore Mode", isOn: $appState.retroAchievementsHardcore)
-                }
-            } header: {
-                Text("RetroAchievements")
-            } footer: {
-                if !(appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil) {
-                    Text("Account tokens and keys are stored encrypted locally on this Mac.")
+                    Toggle(isOn: $appState.retroAchievementsHardcore) {
+                        Text("Hardcore Mode")
+                        Text("Turns off save states and cheats while you play in RetroArch.")
+                    }
                 }
             }
-
-            if appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil {
-                Section {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 8) {
-                                    Text("ScreenScraper")
-                                        .font(.headline)
-                                    statusPill(
-                                        appState.screenScraperUsername != nil ? "Signed In" : "Optional",
-                                        tint: appState.screenScraperUsername != nil ? successTint : .secondary
-                                    )
-                                }
-                                Text(
-                                    appState.screenScraperUsername.map { "Signed in as \($0) for retro box art and fanart." }
-                                    ?? "Sign in with your ScreenScraper account for retro box art and fanart."
-                                )
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if appState.screenScraperUsername != nil {
-                                Button("Sign Out", role: .destructive) {
-                                    _ = appState.deleteSecrets(forAccounts: [
-                                        KeychainAccount.screenScraperUsername,
-                                        KeychainAccount.screenScraperPassword,
-                                        KeychainAccount.screenScraperDevID,
-                                        KeychainAccount.screenScraperDevPassword,
-                                    ])
-                                    ssUsername = ""
-                                    ssPassword = ""
-                                    ssFeedback = "Signed out of ScreenScraper."
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-
-                        if appState.hasBundledScreenScraperDevCreds {
-                            HStack(spacing: 8) {
-                                TextField("", text: $ssUsername, prompt: Text("Username"))
-                                    .labelsHidden()
-                                    .textFieldStyle(.roundedBorder)
-                                    .autocorrectionDisabled(true)
-                                    .textContentType(.username)
-                                SecureField("", text: $ssPassword, prompt: Text("Password"))
-                                    .labelsHidden()
-                                    .textFieldStyle(.roundedBorder)
-                                    .textContentType(.password)
-                                Button(isSigningInSS ? "Signing In…" : "Sign In") {
-                                    Task {
-                                        isSigningInSS = true
-                                        let err = await appState.signInScreenScraper(
-                                            username: ssUsername,
-                                            password: ssPassword
-                                        )
-                                        isSigningInSS = false
-                                        if let err {
-                                            ssFeedback = err
-                                        } else {
-                                            ssPassword = ""
-                                            ssFeedback = "Signed in to ScreenScraper."
-                                        }
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(LarTheme.brandFill)
-                                .controlSize(.small)
-                                .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
-                            }
-                        }
-
-                        if let ssFeedback {
-                            Text(ssFeedback)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("ScreenScraper")
-                } footer: {
-                    Text("Account tokens and keys are stored encrypted locally on this Mac.")
-                }
+            if showsScreenScraper { Section { screenScraperAccount } }
+            Section {} footer: {
+                Text("Sign-ins and keys are kept encrypted on this Mac.")
             }
         }
     }
 
-    // MARK: - Display Pane
+    private var steamAccount: some View {
+        LarActionRow(
+            "Steam",
+            detail: appState.steamSessionExpired
+                ? "Your session expired. Sign in again to keep syncing."
+                : appState.isSteamConnected
+                    ? "Signed in as \(appState.steamAccountName ?? appState.steamID64)"
+                    : "Syncs the games you own with their playtime and achievements.",
+            systemImage: "cloud.fill",
+            tag: appState.steamSessionExpired ? LarTag("Session Expired", tint: LarColor.warning) : nil
+        ) {
+            if appState.isSteamConnected {
+                Button(appState.isSyncingSteamOwned ? "Syncing…" : "Sync") {
+                    Task { steamAccountFeedback = await appState.syncOwnedSteamGames() }
+                }
+                .disabled(appState.isSyncingSteamOwned)
+            } else {
+                Button("Sign In…") {
+                    steamAccountFeedback = nil
+                    showingSteamQR = true
+                }
+            }
+            if appState.isSteamConnected || appState.steamSessionExpired {
+                Button("Sign Out") { steamAccountFeedback = appState.signOutSteam() }
+            }
+        }
+    }
+
+    private var retroAchievementsAccount: some View {
+        LarActionRow(
+            "RetroAchievements",
+            detail: appState.raSession.map {
+                $0.hasToken
+                    ? "Signed in as \($0.username)"
+                    : "Connected with an API key for \($0.username). Sign in to earn achievements while you play."
+            } ?? "Earns achievements in classic games.",
+            systemImage: "trophy.fill"
+        ) {
+            if appState.raSession?.hasToken != true {
+                Button("Sign In…") { showingRASignIn = true }
+            } else {
+                Button("Manage…") { showingRASignIn = true }
+            }
+            if appState.raSession != nil {
+                Button("Sign Out") { appState.signOutRetroAchievements() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var screenScraperAccount: some View {
+        LarActionRow(
+            "ScreenScraper",
+            detail: appState.screenScraperUsername.map { "Signed in as \($0)" } ?? "Finds box art and fan art for classic games.",
+            systemImage: "photo.stack.fill"
+        ) {
+            if appState.screenScraperUsername != nil {
+                Button("Sign Out") {
+                    _ = appState.deleteSecrets(forAccounts: [
+                        KeychainAccount.screenScraperUsername,
+                        KeychainAccount.screenScraperPassword,
+                        KeychainAccount.screenScraperDevID,
+                        KeychainAccount.screenScraperDevPassword,
+                    ])
+                    ssUsername = ""
+                    ssPassword = ""
+                    ssFeedback = "Signed out of ScreenScraper."
+                }
+            }
+        }
+        if appState.hasBundledScreenScraperDevCreds {
+            TextField("Username", text: $ssUsername)
+                .autocorrectionDisabled(true)
+                .textContentType(.username)
+            SecureField("Password", text: $ssPassword)
+                .textContentType(.password)
+            HStack {
+                if let ssFeedback { feedback(ssFeedback) }
+                Spacer()
+                Button(isSigningInSS ? "Signing In…" : "Sign In") {
+                    Task {
+                        isSigningInSS = true
+                        let error = await appState.signInScreenScraper(username: ssUsername, password: ssPassword)
+                        isSigningInSS = false
+                        if error == nil { ssPassword = "" }
+                        ssFeedback = error ?? "Signed in to ScreenScraper."
+                    }
+                }
+                .disabled(isSigningInSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
+            }
+        } else if let ssFeedback {
+            feedback(ssFeedback)
+        }
+    }
+
+    private func feedback(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - Display
 
     private var displayPane: some View {
         Form {
             Section {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Choose how games open by default. You can change this for each game in Game Options.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-
-                    HStack(alignment: .top, spacing: 12) {
-                        ForEach(DisplayPolicy.allCases) { policy in
-                            DisplayPolicyPreviewCard(
-                                policy: policy,
-                                isSelected: appState.globalDisplayPolicy == policy
-                            ) {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    appState.globalDisplayPolicy = policy
-                                }
-                            }
-                        }
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.vertical, 4)
+                DisplayPolicyPicker(selection: $appState.globalDisplayPolicy)
             } header: {
-                Text("Default Display Mode")
+                Text("Games Open In")
             } footer: {
-                Text("Display options vary by game and emulator. Some games manage their own window or fullscreen settings.")
+                Text("Change it for one game on its page. Some games manage their own window.")
             }
         }
     }
 
-    // MARK: - Appearance Pane
+    // MARK: - Appearance
 
     private var appearancePane: some View {
         Form {
             Section {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Show each system's natural box proportions in equal-height rows, or display every game as a uniform 2:3 poster.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-
-                    HStack(alignment: .top, spacing: 14) {
-                        ForEach(GridAspectMode.allCases) { mode in
-                            aspectModeCard(mode)
+                HStack(alignment: .top, spacing: LarSpacing.standard) {
+                    ForEach(GridAspectMode.allCases) { mode in
+                        LarChoiceCard(
+                            title: mode.title, detail: mode.subtitle, isSelected: appState.gridAspectMode == mode
+                        ) {
+                            appState.gridAspectMode = mode
+                        } preview: {
+                            aspectPreview(mode)
                         }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.vertical, 4)
+                .fixedSize(horizontal: false, vertical: true)
             } header: {
-                Text("Library Layout")
+                Text("Covers")
             }
         }
     }
 
-    private func aspectModeCard(_ mode: GridAspectMode) -> some View {
-        let selected = appState.gridAspectMode == mode
-        return Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                appState.gridAspectMode = mode
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.04))
-                    HStack(alignment: .bottom, spacing: 8) {
-                        if mode == .nativeBoxShape {
-                            miniCase(width: 28, height: 46, label: "NSW", fill: LarTheme.brandFill.opacity(0.92))
-                            miniCase(width: 46, height: 46, label: "GB", fill: LarTheme.brandFill.opacity(0.74))
-                            miniCase(width: 64, height: 46, label: "SNES", fill: LarTheme.brandFill.opacity(0.56))
-                        } else {
-                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.92))
-                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.74))
-                            miniCase(width: 31, height: 46, label: "2:3", fill: LarTheme.brandFill.opacity(0.56))
-                        }
-                    }
-                    .padding(.vertical, 12)
-                }
-                .frame(height: 76)
-
-                HStack(spacing: 6) {
-                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(selected ? accent : .secondary)
-                    Text(mode.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                }
-                Text(mode.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        selected
-                            ? accent.opacity(colorScheme == .dark ? 0.16 : 0.09)
-                            : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.85)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(selected ? accent : Color.primary.opacity(0.10), lineWidth: selected ? 1.5 : 1)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func miniCase(width: CGFloat, height: CGFloat, label: String, fill: Color) -> some View {
-        RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(fill)
-            .frame(width: width, height: height)
-            .overlay {
-                Text(label)
-                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.92))
-            }
-            .overlay {
+    private func aspectPreview(_ mode: GridAspectMode) -> some View {
+        HStack(alignment: .bottom, spacing: LarSpacing.related) {
+            ForEach(Array((mode == .nativeBoxShape ? [30, 48, 68] : [32, 32, 32]).enumerated()), id: \.offset) { index, width in
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(.white.opacity(0.22), lineWidth: 0.5)
+                    .fill(LarTheme.brandFill.opacity(0.95 - Double(index) * 0.2))
+                    .frame(width: CGFloat(width), height: 48)
             }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 84)
+        .background(LarColor.surface)
+        .accessibilityHidden(true)
     }
 
-    // MARK: - Library Pane
+    // MARK: - Library
 
     private var libraryPane: some View {
         Form {
             Section {
-                if appState.folders.isEmpty {
-                    Text("No custom folders added yet. Local Steam libraries are detected automatically.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(appState.folders) { folder in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(folder.kind.displayName)
-                                    .font(.subheadline.weight(.medium))
-                                Text(folder.path)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            Spacer()
-                            Button(role: .destructive) {
-                                Task { await appState.removeFolder(id: folder.id) }
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Remove folder")
-                        }
+                ForEach(appState.folders) { folder in
+                    LarActionRow(
+                        folder.kind.displayName, detail: (folder.path as NSString).abbreviatingWithTildeInPath,
+                        systemImage: "folder.fill"
+                    ) {
+                        Button("Remove", role: .destructive) { Task { await appState.removeFolder(id: folder.id) } }
+                            .help("Removes the folder from Lar Games. Its files stay where they are.")
                     }
                 }
-
-                HStack(spacing: 8) {
-                    Button("Add ROMs Folder…") { pickFolder(kind: .roms) }
-                    Button("Add Steam Library…") { pickFolder(kind: .steam) }
-                    Button("Add macOS Games…") { pickFolder(kind: .standaloneApps) }
+                HStack {
+                    Menu("Add Folder") {
+                        Button("Console Games…") { pickFolder(kind: .roms) }
+                        Button("Steam Library…") { pickFolder(kind: .steam) }
+                        Button("Mac Games…") { pickFolder(kind: .standaloneApps) }
+                    }
+                    .menuStyle(.button)
+                    .fixedSize()
                     Spacer()
                     Button(appState.isScanning ? "Rescanning…" : "Rescan Library") {
                         Task { await appState.scanLibrary() }
                     }
                     .disabled(appState.isScanning)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             } header: {
-                Text("Library Folders")
+                Text("Folders")
             } footer: {
-                Text("Console subfolders (such as gba, snes, psx, gc, psp, and switch) are detected automatically.")
+                Text("Steam’s own library is found by itself. Folders named for a console, like gba, snes or psx, are recognized.")
             }
-
-            Section("Setup") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Setup Assistant")
-                            .font(.subheadline.weight(.medium))
-                        Text("Choose the platforms you play and configure accounts, folders, and runtimes.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Open Setup Assistant…") {
+            Section {
+                LarActionRow("Setup Assistant", detail: "Goes through your systems, accounts and folders again.") {
+                    Button("Open…") {
                         appState.showingSetupAssistant = true
-                        NSApp.activate(ignoringOtherApps: true)
-                        if let mainWin = NSApp.windows.first(where: { $0.title == "Lar Games" || $0.isVisible && !$0.title.localizedCaseInsensitiveContains("Settings") }) {
-                            mainWin.makeKeyAndOrderFront(nil)
-                        }
+                        showMainWindow()
                     }
-                    .controlSize(.small)
                 }
             }
         }
     }
 
-    // MARK: - Artwork Pane
+    private func showMainWindow() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Artwork
 
     private var artworkPane: some View {
-        let showScreenScraper = appState.hasBundledScreenScraperDevCreds || appState.screenScraperUsername != nil
-        let configs = appState.artworkProviderConfigs.filter {
-            $0.providerID != .screenScraper || showScreenScraper
-        }
+        let configs = appState.artworkProviderConfigs.filter { $0.providerID != .screenScraper || showsScreenScraper }
         return Form {
             Section {
                 ForEach(Array(configs.enumerated()), id: \.element.id) { index, config in
                     artworkProviderRow(config: config, index: index, total: configs.count)
                 }
             } header: {
-                Text("Artwork Providers")
+                Text("Sources")
             } footer: {
-                Text(
-                    showScreenScraper
-                        ? "Checked in order from top to bottom. Sign in to Steam, RetroAchievements, or ScreenScraper in Accounts."
-                        : "Checked in order from top to bottom. Sign in to Steam or RetroAchievements in Accounts."
-                )
+                Text("Searched from the top until one has the art.")
             }
 
-            Section("Custom Console Icons") {
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(appState.customConsoleArtFolderPath == nil ? "Built-in Console Icons" : "Custom Folder Active")
-                            .font(.subheadline.weight(.medium))
-                        Text(appState.customConsoleArtFolderPath ?? "Choose a folder of PNG icons named by system, such as snes.png or gba.png.")
-                            .font(appState.customConsoleArtFolderPath == nil ? .caption : .caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer()
+            Section("Console Icons") {
+                LarActionRow(
+                    appState.customConsoleArtFolderPath == nil ? "Built In" : "Your Folder",
+                    detail: appState.customConsoleArtFolderPath.map { ($0 as NSString).abbreviatingWithTildeInPath }
+                        ?? "Use your own with a folder of PNGs named by system, such as snes.png."
+                ) {
                     if appState.customConsoleArtFolderPath != nil {
-                        Button("Reset") { appState.customConsoleArtFolderPath = nil }
-                            .controlSize(.small)
+                        Button("Use Built In") { appState.customConsoleArtFolderPath = nil }
                     }
                     Button("Choose Folder…") { pickCustomConsoleArtFolder() }
-                        .controlSize(.small)
                 }
             }
 
-            Section("Artwork Cache") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Cached Artwork: \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) · Custom Artwork: \(AppState.formatByteCount(appState.artworkCustomOverrideBytes))")
-                                .font(.subheadline.weight(.medium))
-                            Text("Stored locally on this Mac. Clearing the cache keeps your custom artwork.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if appState.unhydratedRemoteArtworkCount > 0 {
-                            Button(appState.isHydratingArtwork ? "Downloading…" : "Re-download (\(appState.unhydratedRemoteArtworkCount))") {
-                                Task {
-                                    let count = await appState.hydrateClearedRemoteArtwork()
-                                    cacheActionMessage = count > 0
-                                        ? "Re-downloaded \(count) artwork image\(count == 1 ? "" : "s")."
-                                        : "No remote artwork could be re-downloaded right now."
-                                }
+            Section {
+                LabeledContent("Downloaded") { Text(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) }
+                LabeledContent("Yours") { Text(AppState.formatByteCount(appState.artworkCustomOverrideBytes)) }
+                HStack {
+                    if let cacheActionMessage { feedback(cacheActionMessage) }
+                    Spacer()
+                    if appState.unhydratedRemoteArtworkCount > 0 {
+                        Button(
+                            appState.isHydratingArtwork
+                                ? "Downloading…" : "Download Again (\(appState.unhydratedRemoteArtworkCount))"
+                        ) {
+                            Task {
+                                let count = await appState.hydrateClearedRemoteArtwork()
+                                cacheActionMessage = count > 0
+                                    ? "Downloaded \(count) image\(count == 1 ? "" : "s")."
+                                    : "Nothing could be downloaded right now."
                             }
-                            .controlSize(.small)
-                            .disabled(appState.isHydratingArtwork)
                         }
-                        Button("Clear Cache…") { confirmingClearCache = true }
-                            .controlSize(.small)
-                            .disabled(appState.artworkAutomatedCacheBytes == 0)
+                        .disabled(appState.isHydratingArtwork)
                     }
-                    if let cacheActionMessage {
-                        Text(cacheActionMessage)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    Button("Clear Downloaded…") { confirmingClearCache = true }
+                        .disabled(appState.artworkAutomatedCacheBytes == 0)
                 }
+            } header: {
+                Text("Storage")
             }
         }
-        .confirmationDialog("Clear Artwork Cache?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
-            Button("Clear Cache", role: .destructive) {
+        .confirmationDialog("Clear Downloaded Artwork?", isPresented: $confirmingClearCache, titleVisibility: .visible) {
+            Button("Clear", role: .destructive) {
                 Task {
                     let cleared = await appState.clearArtworkCache()
                     cacheActionMessage = cleared
-                        ? "Artwork cache cleared."
-                        : "Couldn't clear the artwork cache. Try again."
+                        ? "Downloaded artwork cleared."
+                        : "Couldn’t clear the artwork. Try again."
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) of cached artwork. Custom artwork won't be affected.")
+            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) from this Mac. Artwork you chose yourself is kept.")
         }
     }
 
     @ViewBuilder
     private func artworkProviderRow(config: ArtworkProviderConfig, index: Int, total: Int) -> some View {
-        let providerID = config.providerID
-        let hasCreds = appState.hasCredentials(for: providerID)
-        let isEditing = editingProvider == providerID
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Toggle(isOn: Binding(
-                    get: { config.isEnabled },
-                    set: { appState.toggleArtworkProvider(providerID, enabled: $0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(providerID.displayName)
-                                .font(.subheadline.weight(.medium))
-                            if providerID == .retroAchievements || providerID == .screenScraper {
-                                statusPill(hasCreds ? "Connected" : "Sign-In Required", tint: hasCreds ? successTint : .secondary)
-                            } else if providerID.requiresCredentials {
-                                statusPill(hasCreds ? "Saved" : "Key Required", tint: hasCreds ? successTint : warningTint)
-                            }
-                        }
-                        Text(providerID.subtitle)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+        let provider = config.providerID
+        let hasCredentials = appState.hasCredentials(for: provider)
+        let usesAccount = provider == .retroAchievements || provider == .screenScraper
+        let isEditing = editingProvider == provider
+        HStack(spacing: LarSpacing.standard) {
+            Toggle(isOn: Binding {
+                config.isEnabled
+            } set: {
+                appState.toggleArtworkProvider(provider, enabled: $0)
+            }) {
+                HStack(spacing: LarSpacing.related) {
+                    Text(provider.displayName)
+                    if (usesAccount || provider.requiresCredentials) && !hasCredentials {
+                        LarTag(usesAccount ? "Needs Sign-In" : "Needs Key", tint: LarColor.warning)
                     }
                 }
-                .toggleStyle(.checkbox)
-
-                Spacer(minLength: 8)
-
-                if providerID == .retroAchievements || providerID == .screenScraper {
-                    Button("Accounts") {
-                        selectedTab = .accounts
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                } else if providerID.requiresCredentials {
-                    Button(isEditing ? "Close" : (hasCreds ? "Manage Key" : "Add Key…")) {
+                Text(provider.subtitle)
+            }
+            .toggleStyle(.checkbox)
+            Spacer(minLength: LarSpacing.related)
+            HStack(spacing: LarSpacing.related) {
+                if usesAccount {
+                    if !hasCredentials { Button("Sign In…") { selectedTab = .accounts } }
+                } else if provider.requiresCredentials {
+                    Button(isEditing ? "Close" : hasCredentials ? "Change Key…" : "Add Key…") {
                         if isEditing {
                             closeCredentialEditor()
                         } else {
-                            editingProvider = providerID
-                            credentialFieldA = ""
-                            credentialFieldB = ""
-                            credentialFeedback = nil
+                            closeCredentialEditor()
+                            editingProvider = provider
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
+                ControlGroup {
+                    Button("Move Up", systemImage: "chevron.up") { move(provider, by: -1) }.disabled(index == 0)
+                    Button("Move Down", systemImage: "chevron.down") { move(provider, by: 1) }.disabled(index == total - 1)
+                }
+                .labelStyle(.iconOnly)
+                .fixedSize()
+            }
+            .controlSize(.small)
+        }
+        if isEditing { credentialEditor(provider, hasCredentials: hasCredentials) }
+    }
 
-                HStack(spacing: 4) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            appState.moveArtworkProvider(providerID, offset: -1)
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up").font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(index == 0)
+    private func move(_ provider: ArtworkProviderID, by offset: Int) {
+        withAnimation(LarMotion.quick) { appState.moveArtworkProvider(provider, offset: offset) }
+    }
 
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            appState.moveArtworkProvider(providerID, offset: 1)
-                        }
-                    } label: {
-                        Image(systemName: "chevron.down").font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(index == total - 1)
+    @ViewBuilder
+    private func credentialEditor(_ provider: ArtworkProviderID, hasCredentials: Bool) -> some View {
+        if provider == .steamGridDB {
+            SecureField("SteamGridDB API Key", text: $credentialFieldA)
+        } else if provider == .igdb {
+            TextField("Twitch Client ID", text: $credentialFieldA).autocorrectionDisabled(true)
+            SecureField("Twitch Client Secret", text: $credentialFieldB)
+        }
+        HStack {
+            if let credentialFeedback {
+                Text(credentialFeedback).font(.caption).foregroundStyle(LarColor.warning)
+            }
+            Spacer()
+            if hasCredentials {
+                Button("Remove Key", role: .destructive) {
+                    _ = appState.deleteSecrets(
+                        forAccounts: provider == .steamGridDB
+                            ? [KeychainAccount.steamGridDBAPIKey]
+                            : [KeychainAccount.igdbClientID, KeychainAccount.igdbClientSecret]
+                    )
+                    closeCredentialEditor()
                 }
             }
-
-            if isEditing {
-                VStack(alignment: .leading, spacing: 8) {
-                    if providerID == .steamGridDB {
-                        SecureField("SteamGridDB API Key", text: $credentialFieldA)
-                            .textFieldStyle(.roundedBorder)
-                    } else if providerID == .igdb {
-                        TextField("Twitch Client ID", text: $credentialFieldA)
-                            .textFieldStyle(.roundedBorder)
-                            .autocorrectionDisabled(true)
-                        SecureField("Twitch Client Secret", text: $credentialFieldB)
-                            .textFieldStyle(.roundedBorder)
-                    }
-                    if let credentialFeedback {
-                        Text(credentialFeedback).font(.caption).foregroundStyle(warningTint)
-                    }
-                    HStack {
-                        Button("Save") {
-                            let pairs: [(account: String, value: String)] = providerID == .steamGridDB
-                                ? [(KeychainAccount.steamGridDBAPIKey, credentialFieldA)]
-                                : [(KeychainAccount.igdbClientID, credentialFieldA), (KeychainAccount.igdbClientSecret, credentialFieldB)]
-                            if let err = appState.saveSecrets(pairs) {
-                                credentialFeedback = err
-                            } else {
-                                appState.toggleArtworkProvider(providerID, enabled: true)
-                                appState.startBackgroundArtworkHydrationIfNeeded(forceRetryAttempted: true)
-                                closeCredentialEditor()
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
-
-                        if hasCreds {
-                            Button("Remove", role: .destructive) {
-                                let accts = providerID == .steamGridDB
-                                    ? [KeychainAccount.steamGridDBAPIKey]
-                                    : [KeychainAccount.igdbClientID, KeychainAccount.igdbClientSecret]
-                                _ = appState.deleteSecrets(forAccounts: accts)
-                                closeCredentialEditor()
-                            }
-                            .controlSize(.small)
-                        }
-                    }
+            Button("Save Key") {
+                let pairs: [(account: String, value: String)] = provider == .steamGridDB
+                    ? [(KeychainAccount.steamGridDBAPIKey, credentialFieldA)]
+                    : [(KeychainAccount.igdbClientID, credentialFieldA), (KeychainAccount.igdbClientSecret, credentialFieldB)]
+                if let error = appState.saveSecrets(pairs) {
+                    credentialFeedback = error
+                } else {
+                    appState.toggleArtworkProvider(provider, enabled: true)
+                    appState.startBackgroundArtworkHydrationIfNeeded(forceRetryAttempted: true)
+                    closeCredentialEditor()
                 }
-                .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
             }
         }
     }
@@ -949,188 +626,108 @@ struct SettingsView: View {
         credentialFeedback = nil
     }
 
-    // MARK: - Runtimes & Updates Pane
+    // MARK: - Runtimes and updates
 
     private var updatesPane: some View {
-        let appUpdate = appState.runtimeUpdatesByID["lar-games-app"]
-        return Form {
-            Section {
-                Toggle("Automatically install missing runtimes in the background", isOn: $appState.autoInstallMissingRuntimes)
-                Text("Installs missing emulators and cores automatically in the background and immediately when you click Play. When off, Play asks before downloading.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                let hasActiveRuntimeOps = appState.isChangingRuntimeLocation
-                    || !appState.activeRuntimeInstalls.isEmpty
-                    || appState.activeLaunchPreparation != nil
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Runtime Location")
-                            .font(.subheadline.weight(.medium))
-                        Text(appState.customRuntimesPath ?? "This Mac (Default)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("New emulators and cores are installed here. Emulators in the previous location aren't moved and won't be used.")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                    Button(appState.paths.isUsingCustomRuntimesRoot ? "Change Location…" : "Choose Location…") {
-                        let panel = NSOpenPanel()
-                        panel.canChooseDirectories = true
-                        panel.canChooseFiles = false
-                        panel.canCreateDirectories = true
-                        panel.prompt = "Choose Location"
-                        if panel.runModal() == .OK, let url = panel.url {
-                            Task {
-                                runtimeStorageFeedback = await appState.setCustomRuntimesRoot(url.path)
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(hasActiveRuntimeOps)
+        Form {
+            Section("Runtimes") {
+                Toggle(isOn: $appState.autoInstallMissingRuntimes) {
+                    Text("Install Missing Automatically")
+                    Text("Installs missing emulators and cores automatically in the background and when you click Play. When off, Play asks before downloading.")
+                }
+                LarActionRow(
+                    "Keep Emulators On",
+                    detail: appState.customRuntimesPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "This Mac"
+                ) {
                     if appState.paths.isUsingCustomRuntimesRoot {
                         Button("Use This Mac") {
-                            Task {
-                                runtimeStorageFeedback = await appState.setCustomRuntimesRoot(nil)
-                            }
+                            Task { runtimeStorageFeedback = await appState.setCustomRuntimesRoot(nil) }
                         }
-                        .controlSize(.small)
-                        .disabled(hasActiveRuntimeOps)
+                        .disabled(!appState.canChangeRuntimeLocation)
                     }
+                    Button("Choose Location…", action: pickRuntimesFolder)
+                        .disabled(!appState.canChangeRuntimeLocation)
+                        .help(
+                            appState.canChangeRuntimeLocation
+                                ? "New emulators and cores are installed there. Ones in the previous location aren’t moved or used."
+                                : "Finish or cancel active runtime downloads before changing location."
+                        )
                 }
-
                 if let runtimeStorageFeedback {
                     Text(runtimeStorageFeedback)
                         .font(.caption)
-                        .foregroundStyle(warningTint)
+                        .foregroundStyle(LarColor.warning)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Installed Runtimes & Emulators")
-                            .font(.subheadline.weight(.medium))
-                        Text("Check versions, install updates, or reinstall managed runtimes.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                LarActionRow("Installed Runtimes", detail: "Versions, updates and reinstalling.") {
+                    Button("Show…") {
+                        appState.open(.runtimes)
+                        showMainWindow()
                     }
-                    Spacer()
-                    Button("Open Runtimes & Updates…") {
-                        appState.selectedSection = .runtimes
-                        openWindow(id: "main")
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
-                    .controlSize(.small)
                 }
-            } header: {
-                Text("Runtimes")
             }
-
             Section("App Updates") {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Lar Games v\(appState.appVersionString)")
-                            .font(.subheadline.weight(.semibold))
-                        if let appUpdate {
-                            switch appUpdate.state {
-                            case let .upToDate(ver):
-                                Text("Up to date (\(ver))")
-                                    .font(.caption)
-                                    .foregroundStyle(successTint)
-                            case let .updateAvailable(ver, _, _, _):
-                                Text("Version \(ver) is available.")
-                                    .font(.caption)
-                                    .foregroundStyle(accent)
-                            case let .checkFailed(err):
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            default:
-                                EmptyView()
-                            }
-                        } else {
-                            Text(
-                                appDelegate.hasConfiguredUpdaterKey
-                                    ? (autoChecks ? "Automatic update checks are on" : "Automatic update checks are off")
-                                    : "Development build"
-                            )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
+                Toggle("Check Automatically", isOn: $autoChecks)
+                    .disabled(!appDelegate.hasConfiguredUpdaterKey)
+                    .onChange(of: autoChecks) { _, newValue in appDelegate.automaticallyChecksForUpdates = newValue }
+                LarActionRow("Lar Games \(appState.appVersionString)", detail: appUpdateDetail) {
                     Button(appState.isCheckingRuntimeUpdates ? "Checking…" : "Check Now") {
                         Task { await appState.checkAllRuntimeAndAppUpdates() }
-                        if appDelegate.hasConfiguredUpdaterKey {
-                            appDelegate.checkForUpdates()
-                        }
+                        if appDelegate.hasConfiguredUpdaterKey { appDelegate.checkForUpdates() }
                     }
                     .disabled(appState.isCheckingRuntimeUpdates)
                 }
-
-                Toggle("Automatically check for updates", isOn: $autoChecks)
-                    .disabled(!appDelegate.hasConfiguredUpdaterKey)
-                    .onChange(of: autoChecks) { _, newValue in
-                        appDelegate.automaticallyChecksForUpdates = newValue
-                    }
             }
         }
     }
 
-    // MARK: - About Pane (Lar Video `LarSettingsAppHeader` Craft)
+    private var appUpdateDetail: String? {
+        switch appState.runtimeUpdatesByID["lar-games-app"]?.state {
+        case .upToDate: "Up to date"
+        case let .updateAvailable(version, _, _, _): "Version \(version) is available"
+        case let .checkFailed(reason): reason
+        default: appDelegate.hasConfiguredUpdaterKey ? nil : "Development build"
+        }
+    }
+
+    private func pickRuntimesFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose Location"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { runtimeStorageFeedback = await appState.setCustomRuntimesRoot(url.path) }
+    }
+
+    // MARK: - About
 
     private var aboutPane: some View {
         Form {
             Section {
-                HStack {
-                    Text("Version")
-                    Spacer()
-                    Text("\(appState.appVersionString) (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"))")
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                HStack {
-                    Text("Architecture")
-                    Spacer()
-                    Text(appState.hostCapabilities.isAppleSilicon ? "Apple Silicon" : "Unsupported")
-                        .foregroundStyle(.secondary)
-                }
-                HStack {
-                    Text("Updates & Releases")
-                    Spacer()
-                    Button("Open GitHub Releases…") {
-                        NSWorkspace.shared.open(RuntimeUpdateService.larGamesReleasesURL)
-                    }
-                    .buttonStyle(.link)
-                }
-            } header: {
-                VStack(spacing: 8) {
+                VStack(spacing: LarSpacing.related) {
                     Image(nsImage: NSApp.applicationIconImage)
                         .resizable()
-                        .frame(width: 72, height: 72)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    LarLockupView(fontSize: 20)
-                    Text("All your games, native on Mac.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .frame(width: 88, height: 88)
+                        .accessibilityHidden(true)
+                    LarLockupView(fontSize: 22)
+                    Text("All your games, native on Mac.").foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .padding(.vertical, LarSpacing.standard)
+            }
+            Section {
+                LabeledContent("Version") {
+                    Text("\(appState.appVersionString) (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"))")
+                        .monospacedDigit()
+                        .textSelection(.enabled)
+                }
+                LabeledContent("Releases") {
+                    Button("Open on GitHub…") { NSWorkspace.shared.open(RuntimeUpdateService.larGamesReleasesURL) }
+                        .buttonStyle(.link)
+                }
             }
         }
-    }
-
-    private func statusPill(_ title: String, tint: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(tint.opacity(colorScheme == .dark ? 0.20 : 0.12)))
     }
 
     private func pickFolder(kind: LibraryFolderKind) {

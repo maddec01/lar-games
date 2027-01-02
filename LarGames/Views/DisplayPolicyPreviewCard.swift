@@ -1,82 +1,32 @@
 import LarGamesCore
 import SwiftUI
 
-/// Interactive visual mockup showing how each `DisplayPolicy` appears on a Mac display.
-struct DisplayPolicyPreviewCard: View {
-    let policy: DisplayPolicy
-    let isSelected: Bool
-    let action: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var isHovering = false
-
-    private var accentColor: Color {
-        LarTheme.accent(for: colorScheme)
-    }
+/// The display modes side by side, each drawn as it looks on a Mac's screen.
+struct DisplayPolicyPicker: View {
+    @Binding var selection: DisplayPolicy
 
     var body: some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 10) {
-                displayMockup
-                    .frame(height: 120)
-                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(
-                                isSelected ? accentColor : Color.primary.opacity(isHovering ? 0.25 : 0.14),
-                                lineWidth: isSelected ? 2 : 1
-                            )
-                    )
-                    .shadow(color: .black.opacity(0.12), radius: 4, y: 2)
-
-                HStack(spacing: 6) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(isSelected ? accentColor : .secondary)
-                        .font(.system(size: 13, weight: .semibold))
-                    Text(policy.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+        HStack(alignment: .top, spacing: LarSpacing.standard) {
+            ForEach(DisplayPolicy.allCases) { policy in
+                LarChoiceCard(title: policy.title, detail: policy.subtitle, isSelected: selection == policy) {
+                    selection = policy
+                } preview: {
+                    DisplayPolicyMockup(policy: policy).frame(height: 116)
                 }
-
-                Text(policy.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        isSelected
-                            ? accentColor.opacity(colorScheme == .dark ? 0.16 : 0.09)
-                            : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.65 : 0.85)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? accentColor.opacity(0.75) : Color.primary.opacity(0.09),
-                        lineWidth: isSelected ? 1.5 : 1
-                    )
-            )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.15)) {
-                isHovering = hovering
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+        .fixedSize(horizontal: false, vertical: true)
     }
+}
+
+private struct DisplayPolicyMockup: View {
+    let policy: DisplayPolicy
+
+    var body: some View { displayMockup.accessibilityHidden(true) }
 
     @ViewBuilder
     private var displayMockup: some View {
         ZStack {
-            // Subtle macOS Sonoma/Sequoia-inspired wallpaper backdrop
             LinearGradient(
                 colors: [
                     Color(red: 0.11, green: 0.14, blue: 0.22),
@@ -122,7 +72,7 @@ struct DisplayPolicyPreviewCard: View {
                     menuBarStrip
                         .overlay(
                             Rectangle()
-                                .fill(accentColor.opacity(0.55))
+                                .fill(LarColor.accent.opacity(0.55))
                                 .frame(height: 1),
                             alignment: .bottom
                         )
@@ -166,7 +116,7 @@ struct DisplayPolicyPreviewCard: View {
         HStack(spacing: 4) {
             ForEach(0..<5, id: \.self) { idx in
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(idx == 2 ? accentColor : Color.white.opacity(0.34))
+                    .fill(idx == 2 ? LarColor.accent : Color.white.opacity(0.34))
                     .frame(width: 8, height: 8)
             }
         }

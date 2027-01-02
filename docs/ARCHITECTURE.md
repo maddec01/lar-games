@@ -18,19 +18,22 @@ Design invariants:
 
 ```
 lar-games/
-├── LarGames.xcodeproj/              # Native macOS arm64 app project (macOS 15+ target, Sparkle 2 SPM)
+├── LarGames.xcodeproj/              # Native macOS arm64 app project (macOS 26+ target, Sparkle 2 SPM)
 ├── LarGames/                        # Native SwiftUI + AppKit macOS application
-│   ├── LarGamesApp.swift            # App entry point, WindowGroups, commands
+│   ├── LarGamesApp.swift            # App entry point, main and Settings windows, commands
 │   ├── AppDelegate.swift            # Sparkle 2 SPUStandardUpdaterController, lifecycle
 │   ├── Brand/                       # Lar mark/lockup SwiftUI shapes matching lar-brand geometry
 │   ├── Controller/                  # GCController navigation (DualSense, Xbox, Nintendo)
-│   ├── Views/                       # Sidebar, Grid, Detail, Overrides Sheet, Settings + Display Previews,
+│   ├── DesignSystem/                # Spacing, metrics, semantic colors, motion, shared components and the floating
+│   │                                # sidebar pane, matching lar-apple's LarDesignSystem
+│   ├── State/                       # AppState, LibraryIndex (derived shelves), play state shared by every page
+│   ├── Views/                       # Sidebar, Home, Search, Grid, Detail, Overrides Sheet, Settings + Display Previews,
 │   │                                # Achievements Feed, Save Vault, Runtimes & Updates, Couch Mode
 │   ├── Assets.xcassets/             # AppIcon generated from lar-brand geometry (hue 345)
 │   ├── Info.plist                   # Bundle metadata + Sparkle 2 SUFeedURL / SUPublicEDKey
 │   └── LarGames.entitlements
 ├── Packages/
-│   └── LarGamesCore/                # SwiftPM core library (macOS 15+, Swift 6 strict concurrency)
+│   └── LarGamesCore/                # SwiftPM core library (macOS 26+, Swift 6 strict concurrency)
 │       ├── Package.swift
 │       ├── Sources/LarGamesCore/
 │       │   ├── Models/              # Domain models & sync metadata
@@ -184,7 +187,7 @@ Synced tables carry `sync_id TEXT UNIQUE NOT NULL`, `updated_at REAL NOT NULL`, 
 - **Local Library Discovery (zero sign-in required):** Read-only parsing of `~/Library/Application Support/Steam/steamapps/libraryfolders.vdf` (plus user-added Steam roots) and `appmanifest_*.acf`. Detects macOS `.app` bundles, Windows `.exe` targets, `InstallScript.vdf`, and pending updates (`StateFlags` bit `0x2` OR non-empty non-zero `TargetBuildID != buildid`). Never reads binary AppInfo V42 caches, never writes `config.vdf`, and never queries third-party metadata proxies.
 - **Owned-Library & Platform Availability Discovery (uninstalled games):**
   - Users sign in via native **Steam Mobile App QR Code** (`IAuthenticationService/BeginAuthSessionViaQR` + `PollAuthSessionStatus` + automatic `GenerateAccessTokenForApp` refresh, storing `steamAccessToken`, `steamRefreshToken`, `steamAccountName`, and JWT-extracted `steamID64` in `KeychainStore`) — or optionally via a Steam Web API key. Local `loginusers.vdf` is read strictly read-only as a setup hint.
-  - `IPlayerService/GetOwnedGames` lists owned installed and uninstalled titles (with playtime and last-played timestamps) in both the library and the dedicated **Steam Library** browser.
+  - `IPlayerService/GetOwnedGames` lists owned installed and uninstalled titles (with playtime and last-played timestamps) in both the library and the dedicated **Steam** page.
   - Platform availability (`mac` vs. `windows`) for uninstalled titles is fetched lazily (one app per request with local caching, throttling, and backoff) from Valve's first-party Store API (`https://store.steampowered.com/api/appdetails?appids=<appId>&filters=platforms`, requires no API key). If offline/unknown, the install sheet lets the user pick macOS or Windows explicitly.
 - **Depot Installation & Build Selection (`install()` → `InstallOutcome`):**
   - `install()` returns `InstallOutcome`: `.installed(GameInstallation)` | `.handedOffToSteam(appID: Int)` | `.cancelled`.
@@ -389,7 +392,11 @@ Additional invariants:
 
 ### 9. Native UI, Controller Support, Sparkle 2 & Release Pipeline
 
-- **UI:** Pure native SwiftUI + AppKit (`NavigationSplitView` sidebar, lazy artwork grid, Game Detail, unobtrusive Game Options sheet, Settings with interactive Display Mode Visual Previews, Achievements Feed, Save Vault timeline, Runtimes & Updates, Couch Fullscreen).
+- **UI:** Pure native SwiftUI + AppKit (`NavigationSplitView` sidebar, lazy artwork grid, Game Detail, unobtrusive Game Options sheet, Settings with interactive Display Mode Visual Previews, Achievements Feed, Save Vault timeline, Runtimes & Updates, Couch Mode).
+- **Design system:** `LarGames/DesignSystem` holds the spacing scale, radii, semantic colors and shared components (cards, row groups, section headers, tags, notices, sheets). Views take every padding, color and animation from it rather than picking their own. Text uses the system's text styles. `larSidebarPane()` and `larSettingsWindow()` port lar-apple's floating sidebar and Settings window; Settings is a `Window` rather than a `Settings` scene, which would keep its sidebar narrow and flush.
+- **Library index:** `LibraryIndex` derives the account-scoped shelves, platforms and lookups once per library change, so pages read stored arrays instead of filtering and sorting in `body`.
+- **Play state:** `AppState.playState(for:)` and `performMainAction(for:)` decide what a game's main button says and does for Home, the game page and Couch Mode alike.
+- **Images:** Covers are downsampled off the main actor and kept in a cost-limited memory cache. A cover that doesn't fit its frame sits on an 8×8 pixel sample of itself, stretched, instead of a live blur. That sample, and the trimming of a logo's clear margins, are made with the image off the main actor (`ArtworkTreatment`).
 - **Controller Navigation:** Apple `GameController` (`GCController`) supporting DualSense, Xbox, and Nintendo controllers across the grid, detail view, and Couch Fullscreen.
 - **Sparkle 2:** Identical lifecycle to `lar-awake` — `SPUStandardUpdaterController` disabled gracefully on unsigned local builds and enabled when `SUPublicEDKey` is injected at Release time. Sparkle verifies EdDSA archive signatures (`sparkle:edSignature`) against embedded `SUPublicEDKey` over HTTPS GitHub Releases (stable feed: `releases/latest/download/appcast.xml`, nightly feed: `releases/download/nightly-feed/appcast.xml`).
 - **CI & Release:** Matches `lar-awake` exactly — `.github/workflows/ci.yml` (exact workflow name/file preserved for Release's exact-SHA CI gate), `conventional-commits.yml`, manual `release.yml` (`nightly` from CI-green `main`, `stable` rebuilding latest nightly), `scripts/build-release.sh` (arm64 Release build, sign, notarize, staple, DMG/ZIP, Sparkle appcast, SHA256SUMS), and `scripts/release-secrets.sh`.

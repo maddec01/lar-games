@@ -2,7 +2,7 @@
 
 ## Develop
 
-Xcode 16+ (macOS 15 SDK or newer; Xcode 26+ recommended for macOS 26+ runners) on Apple silicon, plus Node 20+ for CI/release script tests. From the repository root:
+Xcode 26+ (macOS 26 SDK or newer) on Apple silicon, plus Node 20+ for CI/release script tests. From the repository root:
 
 ```bash
 swift test --package-path Packages/LarGamesCore            # core unit tests
@@ -16,7 +16,7 @@ You can also open `LarGames.xcodeproj` in Xcode and run the **Lar Games** scheme
 Note:
 - Unsigned local builds use ad-hoc signing (`ENABLE_HARDENED_RUNTIME=NO`) so the app launches locally without a Developer ID certificate.
 - Sparkle automatic updates require a signed Release build (`SUPublicEDKey` is derived and injected during the Release workflow).
-- Native macOS games and emulators run on macOS 15+. Windows Steam games via an intact signed native ARM64 Proton + FEX + Metal runtime require macOS 27+.
+- Native macOS games and emulators run on macOS 26+. Windows Steam games via an intact signed native ARM64 Proton + FEX + Metal runtime require macOS 27+.
 
 ## Compatibility Profiles
 

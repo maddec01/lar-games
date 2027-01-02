@@ -61,7 +61,6 @@ struct InstallProgressSheet: View {
     let context: InstallSheetContext
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedBuild: BuildVariant
     @State private var showTechnicalLog = false
 
@@ -74,10 +73,6 @@ struct InstallProgressSheet: View {
         self.context = context
         self.onDismiss = onDismiss
         _selectedBuild = State(initialValue: context.defaultBuild)
-    }
-
-    private var accent: Color {
-        LarTheme.accent(for: colorScheme)
     }
 
     private var isInstalling: Bool {
@@ -133,296 +128,140 @@ struct InstallProgressSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Install \(context.game.game.title)")
-                    .font(.title3.weight(.semibold))
-                Text(headerSubtitle)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .padding(20)
-
-            Divider()
-
+        let qrImage = renderedQRImage
+        let log = nonQRLogLines
+        LarSheet("Install \(context.game.game.title)", subtitle: headerSubtitle) {
+            LarPlatformTile(system: context.game.game.platformSystem, size: 44)
+        } content: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                if !isInstalling && !didSucceed {
-                    let knownBuilds = context.availableBuilds.isEmpty ? context.game.game.supportedBuilds : context.availableBuilds
-                    let macAvailable = knownBuilds.isEmpty || knownBuilds.contains(.macOS)
-                    let windowsAvailable = knownBuilds.isEmpty || knownBuilds.contains(.windows)
-                    let windowsRuntimeStatus = appState.runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status
-                    let protiumReady = windowsRuntimeStatus?.isReady ?? false
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Choose How to Install")
-                            .font(.subheadline.weight(.semibold))
-
-                        HStack(spacing: 12) {
-                            if macAvailable {
-                                buildOptionCard(
-                                    variant: .macOS,
-                                    icon: "desktopcomputer",
-                                    title: "Mac Version",
-                                    badge: "Native",
-                                    description: "Runs natively on your Mac. Installs and plays through Steam."
-                                )
-                            }
-                            if windowsAvailable {
-                                buildOptionCard(
-                                    variant: .windows,
-                                    icon: "bolt.shield.fill",
-                                    title: "Windows Version",
-                                    badge: "Windows Runtime",
-                                    description: "Downloads directly inside Lar Games and runs on Apple silicon using the Windows runtime."
-                                )
-                            }
-                        }
-
-                        if selectedBuild == .windows && !appState.depotDownloaderStatus.isReady {
-                            HStack(spacing: 8) {
-                                Image(systemName: "sparkles")
-                                    .foregroundStyle(accent)
-                                Text("Lar Games will automatically set up the Windows Steam Downloader first.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-
-                        if selectedBuild == .windows && !protiumReady {
-                            let windowsNotice: String = {
-                                switch windowsRuntimeStatus {
-                                case .unsupportedHost:
-                                    return "Playing Windows games requires macOS 27 or later on Apple silicon. You can still download this game now."
-                                case .invalidSignature:
-                                    return "Protium failed verification. Reinstall Protium in Runtimes & Updates to play Windows games."
-                                default:
-                                    return "Playing Windows games requires the Windows Runtime (Protium). Lar Games can install it automatically when you launch the game."
-                                }
-                            }()
-                            HStack(spacing: 8) {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(windowsNotice)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
+                VStack(alignment: .leading, spacing: LarSpacing.control) {
+                    if !isInstalling && !didSucceed { buildChoice }
+                    if let statusMessage { status(statusMessage) }
+                    if let qrImage { confirmation(qrImage) }
+                    if !log.isEmpty { technicalDetails(log) }
                 }
-
-                if let statusMessage {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            if isInstalling {
-                                ProgressView()
-                                    .controlSize(.small)
-                            } else if didSucceed {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
-                            } else if didFail {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.42, blue: 0.42) : Color(red: 0.78, green: 0.12, blue: 0.12))
-                            } else {
-                                Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(accent)
-                            }
-                            Text(statusMessage)
-                                .font(.callout.weight(.medium))
-                                .lineLimit(2)
-                            Spacer()
-                            if isInstalling, let frac = appState.installProgressFractionByGameID[context.game.id] {
-                                Text("\(Int((min(max(frac, 0), 1) * 100).rounded()))%")
-                                    .font(.callout.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(accent)
-                            }
-                        }
-                        if isInstalling {
-                            if let frac = appState.installProgressFractionByGameID[context.game.id] {
-                                ProgressView(value: min(max(frac, 0), 1))
-                                    .progressViewStyle(.linear)
-                                    .tint(accent)
-                            } else {
-                                ProgressView()
-                                    .progressViewStyle(.linear)
-                                    .tint(accent)
-                            }
-                        }
-                    }
-                    .padding(12)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                    )
-                }
-
-                if let qrImage = renderedQRImage {
-                    HStack(alignment: .center, spacing: 18) {
-                        Image(nsImage: qrImage)
-                            .interpolation(.none)
-                            .resizable()
-                            .aspectRatio(1, contentMode: .fit)
-                            .frame(width: 210, height: 210)
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                            )
-                            .shadow(color: .black.opacity(0.10), radius: 6, y: 2)
-
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Confirm in Steam Mobile App")
-                                .font(.headline)
-                            Text("Open the Steam app on your phone and scan this QR code to start downloading \(context.game.game.title) directly into Lar Games.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(14)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-                }
-
-                if !nonQRLogLines.isEmpty {
-                    DisclosureGroup("Technical Details", isExpanded: $showTechnicalLog) {
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                Text(nonQRLogLines.joined(separator: "\n"))
-                                    .font(.system(size: 11, weight: .regular, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(10)
-                                    .id("bottom")
-                            }
-                            .frame(minHeight: 100, maxHeight: 140)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color(nsColor: .textBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
-                            )
-                            .onChange(of: nonQRLogLines.count) { _, _ in
-                                proxy.scrollTo("bottom", anchor: .bottom)
-                            }
-                        }
-                        .padding(.top, 6)
-                    }
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, LarSpacing.spacious)
+                .padding(.bottom, LarSpacing.spacious)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            Divider()
-
-            HStack {
-                Spacer()
-                if isInstalling {
-                    Button("Cancel Install", role: .destructive) {
-                        appState.cancelActiveInstall()
-                    }
-                    .buttonStyle(.bordered)
-                    .keyboardShortcut(.cancelAction)
-                } else if didSucceed {
-                    Button("Done") {
-                        onDismiss()
-                    }
+        } footer: {
+            Spacer()
+            if isInstalling {
+                Button("Cancel Install", role: .destructive) { appState.cancelActiveInstall() }
+                Button("Continue in Background", action: onDismiss).keyboardShortcut(.cancelAction)
+            } else if didSucceed {
+                Button("Done", action: onDismiss)
                     .buttonStyle(.borderedProminent)
                     .tint(LarTheme.brandFill)
                     .keyboardShortcut(.defaultAction)
-                } else {
-                    Button("Close") {
-                        onDismiss()
-                    }
-                    .keyboardShortcut(.cancelAction)
-
-                    Button(selectedBuild == .macOS ? "Install Mac Version" : (logLines.isEmpty ? "Install Windows Version" : "Retry Download")) {
-                        appState.startInstall(for: context.game, buildVariant: selectedBuild)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(LarTheme.brandFill)
-                    .keyboardShortcut(.defaultAction)
+            } else {
+                Button("Cancel", action: onDismiss).keyboardShortcut(.cancelAction)
+                Button(selectedBuild == .macOS ? "Install Mac Version" : log.isEmpty ? "Install Windows Version" : "Try Again") {
+                    appState.startInstall(for: context.game, buildVariant: selectedBuild)
                 }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .keyboardShortcut(.defaultAction)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
         }
-        .frame(width: 620, height: sheetHeight)
+        .frame(width: 620, height: showTechnicalLog && !log.isEmpty ? 600 : qrImage != nil ? 500 : 420)
     }
 
-    private func buildOptionCard(
-        variant: BuildVariant,
-        icon: String,
-        title: String,
-        badge: String,
-        description: String
-    ) -> some View {
-        let isSelected = selectedBuild == variant
-        return Button {
-            withAnimation(.easeInOut(duration: 0.14)) {
-                selectedBuild = variant
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(isSelected ? accent : .secondary)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Spacer()
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(isSelected ? accent : .secondary)
+    // MARK: - Versions
+
+    private var buildChoice: some View {
+        let known = context.availableBuilds.isEmpty ? context.game.game.supportedBuilds : context.availableBuilds
+        let runtime = appState.runtimeSummaries.first(where: { $0.runnerID == .windowsProton })?.status
+        return VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            HStack(alignment: .top, spacing: LarSpacing.standard) {
+                if known.isEmpty || known.contains(.macOS) {
+                    buildCard(.macOS, title: "Mac Version", detail: "Made for your Mac. Installs and plays through Steam.")
                 }
-                Text(badge)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(isSelected ? accent : .secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill((isSelected ? accent : Color.secondary).opacity(colorScheme == .dark ? 0.20 : 0.12)))
-                Text(description)
-                    .font(.caption)
+                if known.isEmpty || known.contains(.windows) {
+                    buildCard(
+                        .windows, title: "Windows Version",
+                        detail: "Downloads here in Lar Games and plays with the Windows runtime."
+                    )
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            if selectedBuild == .windows {
+                if runtime?.isReady != true { LarNotice(.warning, windowsNotice(runtime)) }
+                if !appState.depotDownloaderStatus.isReady {
+                    LarNotice(.info, "Lar Games sets up the Windows Steam Downloader first.")
+                }
+            }
+        }
+    }
+
+    private func windowsNotice(_ runtime: RuntimeStatus?) -> String {
+        switch runtime {
+        case .unsupportedHost:
+            "Playing Windows games requires macOS 27 or later on Apple silicon. You can still download this game now."
+        case .invalidSignature:
+            "Protium failed verification. Reinstall it from Runtimes to play Windows games."
+        default:
+            "Playing Windows games requires the Windows Runtime (Protium). Lar Games can install it automatically when you launch the game."
+        }
+    }
+
+    private func buildCard(_ build: BuildVariant, title: String, detail: String) -> some View {
+        LarChoiceCard(title: title, detail: detail, isSelected: selectedBuild == build) {
+            selectedBuild = build
+        } preview: {
+            LarPlatformTile(system: build == .macOS ? .macOS : .windows, size: 40)
+        }
+    }
+
+    // MARK: - Progress
+
+    private func status(_ message: String) -> some View {
+        let fraction = appState.installProgressFractionByGameID[context.game.id].map { min(max($0, 0), 1) }
+        return VStack(alignment: .leading, spacing: LarSpacing.related) {
+            LarNotice(isInstalling ? .progress : didSucceed ? .success : didFail ? .critical : .info, message) {
+                if isInstalling, let fraction {
+                    Text(fraction, format: .percent.precision(.fractionLength(0))).font(.callout).monospacedDigit()
+                }
+            }
+            if isInstalling, let fraction { LarProgressBar(value: fraction) }
+        }
+    }
+
+    private func confirmation(_ image: NSImage) -> some View {
+        HStack(spacing: LarSpacing.spacious) {
+            Image(nsImage: image)
+                .interpolation(.none)
+                .resizable()
+                .aspectRatio(1, contentMode: .fit)
+                .frame(width: 200, height: 200)
+                .background(.white)
+                .clipShape(.rect(cornerRadius: LarMetrics.controlCornerRadius, style: .continuous))
+                .accessibilityLabel("Steam confirmation code")
+            VStack(alignment: .leading, spacing: LarSpacing.related) {
+                Text("Confirm on Your Phone").font(.headline)
+                Text("Scan this code with the Steam app to start downloading \(context.game.game.title).")
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, minHeight: 112, alignment: .topLeading)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected
-                          ? accent.opacity(colorScheme == .dark ? 0.16 : 0.09)
-                          : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(isSelected ? accent : Color.primary.opacity(0.09), lineWidth: isSelected ? 1.5 : 1)
-            )
+            Spacer(minLength: 0)
         }
-        .buttonStyle(.plain)
+        .larCard()
     }
 
-    private var sheetHeight: CGFloat {
-        if renderedQRImage != nil { return showTechnicalLog ? 610 : 500 }
-        if showTechnicalLog && !nonQRLogLines.isEmpty { return 480 }
-        return 380
+    private func technicalDetails(_ log: [String]) -> some View {
+        DisclosureGroup("Technical Details", isExpanded: $showTechnicalLog) {
+            ScrollView {
+                Text(verbatim: log.joined(separator: "\n"))
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .defaultScrollAnchor(.bottom)
+            .frame(height: 140)
+            .larCard(padding: LarSpacing.standard, cornerRadius: LarMetrics.controlCornerRadius)
+            .padding(.top, LarSpacing.related)
+        }
+        .foregroundStyle(.secondary)
     }
 
     private var headerSubtitle: String {

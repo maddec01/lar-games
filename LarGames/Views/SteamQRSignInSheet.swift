@@ -51,10 +51,9 @@ struct SteamQRSignInSheet: View {
     @Bindable var appState: AppState
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var challenge: SteamQRChallenge?
     @State private var qrImage: NSImage?
-    @State private var statusText: String = "Generating Steam QR code…"
+    @State private var statusText: String = "Getting a code from Steam…"
     @State private var errorMessage: String?
     @State private var isLoading = true
     @State private var isSignedIn = false
@@ -64,77 +63,44 @@ struct SteamQRSignInSheet: View {
     @State private var manualAPIKey: String = ""
     @State private var pollTask: Task<Void, Never>?
 
-    private var accent: Color {
-        LarTheme.accent(for: colorScheme)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(LarTheme.brandFill.opacity(colorScheme == .dark ? 0.24 : 0.14))
-                        .frame(width: 40, height: 40)
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Sign In to Steam")
-                        .font(.title3.weight(.semibold))
-                    Text("Scan with the Steam Mobile App to sync your library, playtime, and achievements.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(20)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 18) {
+        LarSheet(
+            "Sign In to Steam", subtitle: "Brings in the games you own with their playtime and achievements."
+        ) {
+            LarIconTile(systemImage: "qrcode", size: 44)
+        } content: {
+            VStack(alignment: .leading, spacing: LarSpacing.control) {
                 if isSignedIn {
-                    signedInSuccessView
+                    LarNotice(
+                        .success, "Signed in as \(signedInAccountName ?? "your Steam account")",
+                        message: "Your games, playtime and achievements are syncing. The sign-in is kept encrypted on this Mac."
+                    )
                 } else {
                     qrSignInContent
                 }
-
-                DisclosureGroup("Advanced: Sign In with Steam Web API Key", isExpanded: $showingAdvancedAPIKey) {
-                    advancedAPIKeyForm
-                        .padding(.top, 10)
+                DisclosureGroup("Use a Web API Key Instead", isExpanded: $showingAdvancedAPIKey) {
+                    advancedAPIKeyForm.padding(.top, LarSpacing.standard)
                 }
-                .font(.callout.weight(.medium))
                 .foregroundStyle(.secondary)
             }
-            .padding(20)
-
-            Spacer(minLength: 0)
-            Divider()
-
-            HStack {
-                if !isSignedIn {
-                    Button("New QR Code") {
-                        restartQRSession()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isLoading)
-                }
-                Spacer()
-                Button(isSignedIn ? "Done" : "Cancel") {
-                    pollTask?.cancel()
-                    onDismiss()
-                }
-                .keyboardShortcut(isSignedIn ? .defaultAction : .cancelAction)
-                .buttonStyle(.borderedProminent)
-                .tint(isSignedIn ? LarTheme.brandFill : Color.secondary.opacity(0.35))
+            .padding(.horizontal, LarSpacing.spacious)
+            .padding(.bottom, LarSpacing.spacious)
+            .frame(maxHeight: .infinity, alignment: .top)
+        } footer: {
+            if !isSignedIn {
+                Button("New Code") { restartQRSession() }.disabled(isLoading)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            Spacer()
+            if isSignedIn {
+                Button("Done", action: close)
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
+                    .tint(LarTheme.brandFill)
+            } else {
+                Button("Cancel", action: close).keyboardShortcut(.cancelAction)
+            }
         }
-        .frame(width: 560, height: showingAdvancedAPIKey ? 580 : 472)
+        .frame(width: 560, height: showingAdvancedAPIKey ? 550 : 430)
         .onAppear {
             manualSteamID = appState.steamID64.isEmpty
                 ? (appState.localSteamUserHints.first?.steamID64 ?? "")
@@ -147,148 +113,83 @@ struct SteamQRSignInSheet: View {
         }
     }
 
-    private var qrSignInContent: some View {
-        HStack(alignment: .center, spacing: 22) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: 196, height: 196)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+    private func close() {
+        pollTask?.cancel()
+        onDismiss()
+    }
 
+    private var qrSignInContent: some View {
+        HStack(spacing: LarSpacing.spacious) {
+            ZStack {
+                // White in every appearance, as a phone needs the contrast to read the code.
+                RoundedRectangle(cornerRadius: LarMetrics.controlCornerRadius, style: .continuous).fill(.white)
                 if let qrImage {
                     Image(nsImage: qrImage)
                         .interpolation(.none)
                         .resizable()
                         .aspectRatio(1, contentMode: .fit)
-                        .frame(width: 182, height: 182)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(LarSpacing.related)
+                        .accessibilityLabel("Steam sign-in code")
                 } else if isLoading {
-                    ProgressView()
+                    ProgressView().environment(\.colorScheme, .light)
                 } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "qrcode")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.secondary)
-                        Text("Expired")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
+                    Label("Expired", systemImage: "qrcode").foregroundStyle(.black.opacity(0.6))
                 }
             }
+            .frame(width: 196, height: 196)
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Scan with Steam Mobile App")
-                    .font(.headline)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    stepLine("1", "Open the **Steam** app on your phone")
-                    stepLine("2", "Tap the **Steam Guard** shield tab")
-                    stepLine("3", "Scan this QR code and tap **Sign In**")
-                }
-
-                HStack(spacing: 6) {
-                    if errorMessage == nil && !isLoading {
-                        ProgressView()
-                            .controlSize(.mini)
-                    }
+            VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                stepLine("1", "Open the **Steam** app on your phone")
+                stepLine("2", "Tap **Steam Guard**")
+                stepLine("3", "Scan this code and tap **Sign In**")
+                HStack(spacing: LarSpacing.related) {
+                    if errorMessage == nil && !isLoading { ProgressView().controlSize(.mini) }
                     Text(errorMessage ?? statusText)
                         .font(.caption)
-                        .foregroundStyle(errorMessage != nil ? .orange : .secondary)
+                        .foregroundStyle(errorMessage != nil ? LarColor.warning : .secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(.top, 2)
-
                 if let localHint = appState.localSteamUserHints.first {
-                    Text("Local Steam detected: **\(localHint.personaName)**")
-                        .font(.caption2)
+                    Text("Steam on this Mac is signed in as **\(localHint.personaName)**.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-
             Spacer(minLength: 0)
         }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        )
+        .larCard()
     }
 
-    private func stepLine(_ num: String, _ text: LocalizedStringKey) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(num)
-                .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .frame(width: 18, height: 18)
-                .background(Circle().fill(LarTheme.brandFill))
-            Text(text)
-                .font(.callout)
-                .foregroundStyle(.secondary)
+    private func stepLine(_ number: String, _ text: LocalizedStringKey) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: LarSpacing.related) {
+            Text(number)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(LarColor.accent)
+                .frame(width: 20, height: 20)
+                .background(LarColor.accent.opacity(0.14), in: .circle)
+            Text(text).fixedSize(horizontal: false, vertical: true)
         }
-    }
-
-    private var signedInSuccessView: some View {
-        HStack(spacing: 16) {
-            Image(systemName: "checkmark.seal.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(colorScheme == .dark ? Color(red: 0.42, green: 0.88, blue: 0.56) : Color(red: 0.06, green: 0.44, blue: 0.18))
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Signed In as \(signedInAccountName ?? "Steam User")")
-                    .font(.headline)
-                Text("Your Steam session is saved encrypted locally on this Mac. Games, playtime, and achievements are syncing in the background.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-        }
-        .padding(18)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.green.opacity(colorScheme == .dark ? 0.14 : 0.09))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.green.opacity(0.28), lineWidth: 1)
-        )
+        .accessibilityElement(children: .combine)
     }
 
     private var advancedAPIKeyForm: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            TextField("SteamID64 (e.g. 76561198012345678)", text: $manualSteamID)
-                .textFieldStyle(.roundedBorder)
-                .autocorrectionDisabled(true)
-            SecureField("Steam Web API Key (steamcommunity.com/dev/apikey)", text: $manualAPIKey)
-                .textFieldStyle(.roundedBorder)
+        VStack(alignment: .leading, spacing: LarSpacing.related) {
+            TextField("SteamID64", text: $manualSteamID).autocorrectionDisabled(true)
+            SecureField("Web API Key", text: $manualAPIKey)
             HStack {
-                Button("Open Steam API Key Page…") {
-                    if let url = URL(string: "https://steamcommunity.com/dev/apikey") {
-                        NSWorkspace.shared.open(url)
-                    }
+                Button("Get a Key from Steam…") {
+                    if let url = URL(string: "https://steamcommunity.com/dev/apikey") { NSWorkspace.shared.open(url) }
                 }
                 .buttonStyle(.link)
-                .font(.caption)
                 Spacer()
-                Button("Save Key & Sync") {
-                    saveManualAPIKey()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(LarTheme.brandFill)
-                .controlSize(.small)
-                .disabled(
-                    manualSteamID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || manualAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
+                Button("Save and Sync") { saveManualAPIKey() }
+                    .disabled(
+                        manualSteamID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || manualAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
             }
         }
+        .textFieldStyle(.roundedBorder)
     }
 
     private func saveManualAPIKey() {
@@ -307,7 +208,7 @@ struct SteamQRSignInSheet: View {
         isLoading = true
         errorMessage = nil
         qrImage = nil
-        statusText = "Generating Steam QR code…"
+        statusText = "Getting a code from Steam…"
 
         pollTask = Task { @MainActor in
             do {
@@ -350,7 +251,7 @@ struct SteamQRSignInSheet: View {
                             self.qrImage = CoreImageQRRenderer.render(text: updated.challengeURL)
                         }
                     case let .scannedAwaitingApproval(updated):
-                        self.statusText = "QR code scanned. Tap Sign In on your phone to finish…"
+                        self.statusText = "Code scanned. Tap Sign In on your phone to finish…"
                         if let updated {
                             currentChallenge = updated
                             self.challenge = updated
@@ -369,16 +270,16 @@ struct SteamQRSignInSheet: View {
                     case .expired:
                         if autoRenewalsRemaining > 0 {
                             autoRenewalsRemaining -= 1
-                            self.statusText = "Refreshing QR code…"
+                            self.statusText = "Refreshing code…"
                             currentChallenge = try await appState.beginSteamQRLogin()
                             guard !Task.isCancelled else { return }
                             self.challenge = currentChallenge
                             self.qrImage = CoreImageQRRenderer.render(text: currentChallenge.challengeURL)
-                            self.statusText = "QR code refreshed — waiting for confirmation on your phone…"
+                            self.statusText = "Code refreshed — waiting for confirmation on your phone…"
                             continue
                         }
                         self.qrImage = nil
-                        self.errorMessage = "QR code expired. Click “New QR Code” to try again."
+                        self.errorMessage = "Code expired. Click “New Code” to try again."
                         return
                     }
                 }

@@ -2183,11 +2183,6 @@ struct ExecutionEngineTests {
 
         let steamSignedOut = LibraryGame.visibleSteamGames(in: all, activeSteamID64: "", isSteamConnected: false)
         #expect(steamSignedOut.map(\.game.title) == ["Installed Steam"])
-
-        // Couch Mode empty-selection fallback when NO games are installed: MUST still exclude Account A & ownerless preserved!
-        let uninstalledOnly = [acctBOwned, acctAPreservedOwnerlessFav, acctAOwned, nonSteamROM]
-        let couchForB = LibraryGame.couchModeFallbackGames(in: uninstalledOnly, activeSteamID64: "76561198000000002", isSteamConnected: true)
-        #expect(Set(couchForB.map(\.game.title)) == ["Account B Owned", "Super Mario World"])
     }
 
     @Test("SteamCredentialCoordinator serializes concurrent refresh against sign-out, API-key switch, and deletion failures")

@@ -74,13 +74,6 @@ enum LarTheme {
         green: LarBrandGeometry.accentSRGB.g,
         blue: LarBrandGeometry.accentSRGB.b
     )
-
-    /// High-contrast interactive tint on the same cobalt hue (darker in Light mode, luminous in Dark mode).
-    static func accent(for colorScheme: ColorScheme) -> Color {
-        colorScheme == .dark
-            ? Color(red: 0x6F / 255.0, green: 0x93 / 255.0, blue: 0xE8 / 255.0)
-            : brandFill
-    }
 }
 
 /// Lockup: [mark]ar Games, flush with cap height per `lar-brand/brand/SPEC.md`.

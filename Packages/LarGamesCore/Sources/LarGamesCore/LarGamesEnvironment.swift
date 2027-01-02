@@ -48,9 +48,9 @@ public struct HostCapabilities: Sendable, Equatable {
         )
     }
 
-    /// Native macOS games and emulators require macOS 15+.
+    /// Native macOS games and emulators require macOS 26+.
     public var supportsNativeAndEmulators: Bool {
-        isAppleSilicon && macOSMajorVersion >= 15
+        isAppleSilicon && macOSMajorVersion >= 26
     }
 
     /// Windows Steam games via the native ARM64 FEX runtime require macOS 27+.

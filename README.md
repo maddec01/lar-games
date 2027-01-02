@@ -71,7 +71,7 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
 ## Get started
 
 1. Download **Lar Games** for Apple silicon from [GitHub Releases](https://github.com/maddec01/lar-games/releases).
-   - Native macOS games and emulators require macOS 15+.
+   - Native macOS games and emulators require macOS 26+.
    - Windows Steam games via the native ARM64 FEX runtime require macOS 27+.
 2. Open Lar Games — your existing local Steam libraries and emulators are detected automatically, or add your ROM folders and connect Steam / RetroAchievements in Settings.
 3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) and grid layout (**Adaptive Shelf** or **Uniform 2:3 Posters**).
@@ -79,7 +79,7 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
 
 ## Building & testing from source
 
-Requires Xcode 16+ on Apple silicon macOS 15+ (Swift 6).
+Requires Xcode 26+ on Apple silicon macOS 26+ (Swift 6).
 
 ```bash
 # Run the core SwiftPM test suite (persistence, discovery, artwork, runners, achievements, Save Vault)

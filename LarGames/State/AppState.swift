@@ -4,6 +4,7 @@ import LarGamesCore
 import Observation
 
 enum SidebarSection: Hashable, Identifiable {
+    case search
     case home
     case systems
     case allGames
@@ -17,6 +18,7 @@ enum SidebarSection: Hashable, Identifiable {
 
     var id: String {
         switch self {
+        case .search: return "search"
         case .home: return "home"
         case .systems: return "systems"
         case .allGames: return "all"
@@ -32,12 +34,13 @@ enum SidebarSection: Hashable, Identifiable {
 
     var title: String {
         switch self {
+        case .search: return "Search"
         case .home: return "Home"
-        case .systems: return "Systems"
+        case .systems: return "All Systems"
         case .allGames: return "All Games"
         case .recentlyPlayed: return "Recently Played"
         case .favorites: return "Favorites"
-        case .steamLibrary: return "Steam Library"
+        case .steamLibrary: return "Steam"
         case let .platform(sys): return sys.displayName
         case .achievements: return "Achievements"
         case .saveVault: return "Save Vault"
@@ -47,8 +50,9 @@ enum SidebarSection: Hashable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .search: return "magnifyingglass"
         case .home: return "house"
-        case .systems: return "square.grid.3x3.square"
+        case .systems: return "rectangle.stack"
         case .allGames: return "square.grid.2x2"
         case .recentlyPlayed: return "clock"
         case .favorites: return "star"
@@ -62,7 +66,9 @@ enum SidebarSection: Hashable, Identifiable {
 }
 
 enum LibraryFilterMode: String, CaseIterable, Identifiable {
-    case all = "All"
+    case all = "All Games"
+    case installed = "Installed"
+    case notInstalled = "Not Installed"
     case macOS = "macOS"
     case windows = "Windows"
     case emulated = "Emulated"
@@ -186,11 +192,24 @@ final class AppState {
     private let steamClient: SteamWebAPIClient
     private var pendingRescan = false
 
-    var games: [LibraryGame] = []
+    var games: [LibraryGame] = [] {
+        didSet { rebuildLibraryIndex() }
+    }
+    /// What the shelves, sidebar and Couch Mode read: `games` scoped to the signed-in account, sorted and counted once
+    /// per change instead of on every view update.
+    private(set) var library = LibraryIndex()
+    /// The last result of `filteredGames`, reused while nothing it depends on changed.
+    @ObservationIgnored private var filteredGamesCache: (key: LibraryQuery, games: [LibraryGame])?
     var folders: [LibraryFolder] = []
     var selectedSection: SidebarSection = .home
     var selectedGameID: String?
+    /// The game whose details the window shows over its page.
+    var openGameID: String?
+    /// The game whose artwork is being changed.
+    var artworkPickerGame: LibraryGame?
     var searchText: String = ""
+    /// Set as the Search page opens, which then moves the keyboard into its field.
+    var isSearchFocusRequested = false
     var filterMode: LibraryFilterMode = .all
     var sortMode: LibrarySortMode = .title
     var isScanning: Bool = false
@@ -203,16 +222,13 @@ final class AppState {
     private var steamPlatformProbeTask: Task<Void, Never>?
     private var steamPlatformProbedAppIDs: Set<Int> = []
     var steamPlatformUnavailableAppIDs: Set<Int> = []
-    var isRefreshingRuntimes: Bool = false
     var isSyncingSteamOwned: Bool = false
-    var lastScanSummary: LibraryScanSummary?
-    var statusMessage: String?
     var errorMessage: String?
     var isCouchModeActive: Bool = false
     var artworkAutomatedCacheBytes: Int64 = 0
     var artworkCustomOverrideBytes: Int64 = 0
     var unhydratedRemoteArtworkCount: Int = 0
-    var artworkCacheBytes: Int64 { artworkAutomatedCacheBytes + artworkCustomOverrideBytes }
+
     /// Live runtime verification summaries for `RuntimesView`.
     var runtimeSummaries: [DetectedRuntimeSummary] = []
     var installedRetroArchCores: Set<String> = []
@@ -227,9 +243,13 @@ final class AppState {
     var installProgressFractionByGameID: [String: Double] = [:]
     /// Dismissible post-install outcome notice keyed by `gameID` (never disables Play/Install!).
     var installStatusBannerByGameID: [String: String] = [:]
+    /// What the last launch or runtime action had to say, shown on the game's page until dismissed.
+    var launchNotesByGameID: [String: String] = [:]
     /// Active interactive install sheet & streaming terminal/QR lines.
     var activeInstallSheet: InstallSheetContext?
     var installingGameID: String?
+    /// The install under way, whose sheet can be closed and opened again.
+    private(set) var runningInstall: InstallSheetContext?
     var activeInstallID: UUID?
     var activeInstallPhase: InstallAttemptPhase = .idle
     var installTerminalLines: [String] = []
@@ -241,9 +261,15 @@ final class AppState {
     var ambiguousExecutablePrompt: AmbiguousExecutablePrompt?
     /// Cached in-memory credential presence map so SwiftUI `body` never queries Keychain synchronously.
     var providerCredentialStatus: [ArtworkProviderID: Bool] = [:]
-    var hasSteamWebAPIKey: Bool = false
-    var hasSteamQRSession: Bool = false
-    var steamSessionExpired: Bool = false
+    var hasSteamWebAPIKey: Bool = false {
+        didSet { if hasSteamWebAPIKey != oldValue { rebuildLibraryIndex() } }
+    }
+    var hasSteamQRSession: Bool = false {
+        didSet { if hasSteamQRSession != oldValue { rebuildLibraryIndex() } }
+    }
+    var steamSessionExpired: Bool = false {
+        didSet { if steamSessionExpired != oldValue { rebuildLibraryIndex() } }
+    }
     var steamAccountName: String? = nil
     var screenScraperUsername: String? = nil
     var localSteamUserHints: [LocalSteamUserHint] = []
@@ -251,28 +277,21 @@ final class AppState {
         ((hasSteamQRSession && !steamSessionExpired) || hasSteamWebAPIKey)
             && !steamID64.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    /// Account-scoped library games visible across all browsing shelves (`All Games`, `Favorites`,
-    /// `Recently Played`, `Platforms`, `Home`, `Systems`, and `Couch Mode`). Preserved uninstalled
-    /// Steam entries from a prior account stay in `games` for Save Vault recovery but never appear
-    /// in another Steam account's library shelves.
-    var visibleLibraryGames: [LibraryGame] {
-        LibraryGame.visibleLibraryGames(
-            in: games,
+    private func rebuildLibraryIndex() {
+        let previous = library
+        library = LibraryIndex(
+            games: games,
             activeSteamID64: steamID64,
-            isSteamConnected: isSteamConnected
+            isSteamConnected: isSteamConnected,
+            revision: library.revision + 1
         )
+        // Another account's games leave the pages along with the lists.
+        let hasLeft = { [library] (id: String) in previous.isVisible(id) && !library.isVisible(id) }
+        if let id = openGameID, hasLeft(id) { openGameID = nil }
+        if let id = selectedGameID, hasLeft(id) { selectedGameID = nil }
     }
 
-    /// Steam titles visible for the active session: installed Steam games are always shown,
-    /// while uninstalled Steam catalog entries require an active signed-in session AND an exact
-    /// `steamOwnerAccountID` match (never showing ownerless preserved entries from a prior account).
-    var visibleSteamLibraryGames: [LibraryGame] {
-        LibraryGame.visibleSteamGames(
-            in: games,
-            activeSteamID64: steamID64,
-            isSteamConnected: isSteamConnected
-        )
-    }
+    func game(id: String) -> LibraryGame? { library.byID[id] }
     var hasBundledScreenScraperDevCreds: Bool {
         ScreenScraperDeveloperCredentials.hasBundledCredentials()
     }
@@ -382,6 +401,7 @@ final class AppState {
             } else {
                 UserDefaults.standard.set(trimmed, forKey: Self.steamID64Key)
             }
+            if steamID64 != oldValue { rebuildLibraryIndex() }
         }
     }
 
@@ -554,6 +574,7 @@ final class AppState {
         } catch {
             self.errorMessage = error.localizedDescription
         }
+        rebuildLibraryIndex()
     }
 
     /// Preview/screenshot initializer with pre-populated in-memory state (zero disk or Keychain I/O).
@@ -648,6 +669,7 @@ final class AppState {
         if let previewSaveVaultStats {
             self.saveVaultStats = previewSaveVaultStats
         }
+        rebuildLibraryIndex()
     }
 
     func bootstrap() async {
@@ -703,8 +725,10 @@ final class AppState {
         do {
             async let loadedGames = repository.fetchLibraryGames()
             async let loadedFolders = repository.fetchLibraryFolders()
-            self.games = try await loadedGames
-            self.folders = try await loadedFolders
+            let (newGames, newFolders) = try await (loadedGames, loadedFolders)
+            // An unchanged library keeps every shelf as it is.
+            if newGames != games { games = newGames }
+            if newFolders != folders { folders = newFolders }
         } catch {
             self.errorMessage = "Failed to load library: \(error.localizedDescription)"
         }
@@ -724,8 +748,7 @@ final class AppState {
         repeat {
             pendingRescan = false
             do {
-                let summary = try await scanner.scanAll()
-                self.lastScanSummary = summary
+                _ = try await scanner.scanAll()
                 await reloadFromDatabase()
                 for cachedGameID in Array(hasSaveLocationsByGameID.keys) {
                     await refreshSaveLocationStatus(forGameID: cachedGameID)
@@ -912,6 +935,9 @@ final class AppState {
             try await repository.hideGame(gameID: gameID)
             if selectedGameID == gameID {
                 selectedGameID = nil
+            }
+            if openGameID == gameID {
+                openGameID = nil
             }
             await reloadFromDatabase()
         } catch {
@@ -1140,10 +1166,6 @@ final class AppState {
         }
     }
 
-    func saveSecret(_ value: String, forAccount account: String) -> String? {
-        saveSecrets([(account: account, value: value)])
-    }
-
     private func refreshCredentialState() {
         providerCredentialStatus = Self.computeCredentialStatus(using: secretStore)
         hasSteamWebAPIKey = secretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
@@ -1190,7 +1212,6 @@ final class AppState {
             achievementKPIs = AchievementKPIs()
         }
         refreshCredentialState()
-        statusMessage = "Signed in to Steam as \(tokens.accountName)."
         Task { [weak self] in
             guard let self else { return }
             _ = await self.syncOwnedSteamGames()
@@ -1382,23 +1403,12 @@ final class AppState {
     }
 
     func effectiveDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
-        if let overridePolicy = game.override?.displayPolicy {
-            return overridePolicy
-        }
-        if let profilePolicy = profileStore.mergedProfile(for: game.game)?.displayPolicy {
-            return profilePolicy
-        }
-        return globalDisplayPolicy
+        game.override?.displayPolicy ?? defaultDisplayPolicy(for: game)
     }
 
-    func displayPolicySourceCaption(for game: LibraryGame) -> String {
-        if game.override?.displayPolicy != nil {
-            return "Custom for this game"
-        }
-        if profileStore.mergedProfile(for: game.game)?.displayPolicy != nil {
-            return "Recommended for this game"
-        }
-        return "Default"
+    /// How a game opens without a choice of its own: as its compatibility profile recommends, or as Settings says.
+    func defaultDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
+        profileStore.mergedProfile(for: game.game)?.displayPolicy ?? globalDisplayPolicy
     }
 
     /// Selects the active installation honoring per-game override, game preference, and compatibility profile `preferredBuild`.
@@ -1442,8 +1452,6 @@ final class AppState {
 
     func refreshRuntimes() async {
         guard let runtimeManager else { return }
-        isRefreshingRuntimes = true
-        defer { isRefreshingRuntimes = false }
         runtimeSummaries = await runtimeManager.inspectAllRuntimes()
         installedRetroArchCores = Set(await runtimeManager.installedRetroArchCoreNames())
         depotDownloaderStatus = await runtimeManager.resolveDepotDownloaderBinary()
@@ -1585,8 +1593,7 @@ final class AppState {
             installation: installation,
             runner: runner,
             mergedProfile: mergedProfile,
-            sessionMonitor: sessionMonitor,
-            suppressGlobalError: false
+            sessionMonitor: sessionMonitor
         )
         switch result {
         case .launched, .cancelled:
@@ -1730,8 +1737,7 @@ final class AppState {
                         installation: installation,
                         runner: runner,
                         mergedProfile: mergedProfile,
-                        sessionMonitor: sessionMonitor,
-                        suppressGlobalError: true
+                        sessionMonitor: sessionMonitor
                     )
                     self.launchingGameIDs.remove(game.id)
                     guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
@@ -1802,8 +1808,11 @@ final class AppState {
         pendingLaunchPrepExecution = nil
         activeLaunchPreparation = nil
         Task {
-            // Explicit user retry always starts immediately without mutating user preferences.
-            _ = await launchGame(game, autoConfirmPreparation: true)
+            // Explicit user retry always starts immediately without mutating user preferences. With everything installed by
+            // now it launches without the sheet, so the game's page says why it couldn't.
+            guard let note = await launchGame(game, autoConfirmPreparation: true) else { return }
+            launchNotesByGameID[game.id] = note
+            if !isCouchModeActive { open(game) }
         }
     }
 
@@ -1812,8 +1821,7 @@ final class AppState {
         installation: GameInstallation,
         runner: any GameRunner,
         mergedProfile: CompatibilityProfile?,
-        sessionMonitor: ProcessSessionMonitor,
-        suppressGlobalError: Bool
+        sessionMonitor: ProcessSessionMonitor
     ) async -> LaunchExecutionResult {
         if Task.isCancelled { return .cancelled }
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
@@ -1885,11 +1893,7 @@ final class AppState {
         } catch is CancellationError {
             return .cancelled
         } catch {
-            let msg = error.localizedDescription
-            if !suppressGlobalError {
-                self.errorMessage = msg
-            }
-            return .failed(msg)
+            return .failed(error.localizedDescription)
         }
     }
 
@@ -1900,7 +1904,7 @@ final class AppState {
             try await repository.setCustomExecutablePath(installationID: prompt.installation.id, path: chosenPath)
             await reloadFromDatabase()
             if let refreshed = games.first(where: { $0.id == prompt.game.id }) {
-                _ = await launchGame(refreshed)
+                launchNotesByGameID[refreshed.id] = await launchGame(refreshed)
             }
         } catch {
             self.errorMessage = "Could not save chosen executable: \(error.localizedDescription)"
@@ -1917,9 +1921,17 @@ final class AppState {
         await refreshActiveSessions()
     }
 
+    /// Why another game can't be installed now: one installs at a time, as a second would cancel the first.
+    private var otherInstallNote: String? {
+        installingGameID.map {
+            "\(game(id: $0)?.game.title ?? "Another game") is still installing. Install this one when it’s done."
+        }
+    }
+
     func presentInstallSheet(for libraryGame: LibraryGame) async -> String? {
+        if let note = otherInstallNote { return note }
         guard let appID = libraryGame.game.steamAppID else {
-            return "Add local ROM or standalone macOS folders in Settings → Library."
+            return "Add local ROM or standalone macOS folders in Settings → Folders."
         }
 
         var supportedBuilds = libraryGame.game.supportedBuilds
@@ -1960,6 +1972,8 @@ final class AppState {
             }
         }()
 
+        // Another install may have begun while this one's versions were looked up.
+        if let note = otherInstallNote { return note }
         installTerminalLines = []
         activeInstallPhase = .idle
         activeInstallSheet = InstallSheetContext(
@@ -1972,11 +1986,13 @@ final class AppState {
     }
 
     func dismissInstallStatusBanner(for gameID: String) {
-        installStatusBannerByGameID.removeValue(forKey: gameID)
+        let outcome = installStatusBannerByGameID.removeValue(forKey: gameID)
+        if outcome == errorMessage { errorMessage = nil }
     }
 
     func startInstall(for libraryGame: LibraryGame, buildVariant: BuildVariant) {
         activeInstallTask?.cancel()
+        runningInstall = activeInstallSheet
         let attemptID = UUID()
         activeInstallID = attemptID
         installingGameID = libraryGame.id
@@ -1993,6 +2009,7 @@ final class AppState {
             self.installProgressByGameID.removeValue(forKey: libraryGame.id)
             self.installProgressFractionByGameID.removeValue(forKey: libraryGame.id)
             self.installingGameID = nil
+            self.runningInstall = nil
             switch result {
             case let .succeeded(msg):
                 self.activeInstallPhase = .succeeded(msg)
@@ -2022,6 +2039,7 @@ final class AppState {
             installStatusBannerByGameID[id] = "Installation cancelled."
         }
         installingGameID = nil
+        runningInstall = nil
         activeInstallPhase = .cancelled
     }
 
@@ -2040,7 +2058,7 @@ final class AppState {
             return .failed("Lar Games couldn't open your library. Quit and reopen the app.")
         }
         guard let appID = libraryGame.game.steamAppID else {
-            return .failed("Add local ROM or standalone macOS folders in Settings → Library.")
+            return .failed("Add local ROM or standalone macOS folders in Settings → Folders.")
         }
         if Task.isCancelled { return .cancelled }
 
@@ -3185,18 +3203,6 @@ final class AppState {
         errorMessage = nil
     }
 
-    // MARK: - Filtered / Derived Views
-
-    var discoveredPlatforms: [(system: PlatformSystem, count: Int)] {
-        var counts: [PlatformSystem: Int] = [:]
-        for item in visibleLibraryGames {
-            counts[item.game.platformSystem, default: 0] += 1
-        }
-        return counts
-            .map { (system: $0.key, count: $0.value) }
-            .sorted { $0.system.displayName < $1.system.displayName }
-    }
-
     // MARK: - Unified Achievements Actions
 
     func refreshAchievementsFromDB() async {
@@ -3739,70 +3745,25 @@ final class AppState {
         }
     }
 
-    /// Games displayed in Couch Mode: uses `filteredGames` when on a library shelf, or falls back to
-    /// the full playable library (installed first, then recently played / title) when invoked from
-    /// Home, Systems, Achievements, Save Vault, or Runtimes so Couch Mode never opens empty!
-    var couchModeGames: [LibraryGame] {
-        let filtered = filteredGames
-        if !filtered.isEmpty { return filtered }
-        return LibraryGame.couchModeFallbackGames(
-            in: games,
-            activeSteamID64: steamID64,
-            isSteamConnected: isSteamConnected
+    /// What the selected page shows, so a view can tell when that changed.
+    var libraryQuery: LibraryQuery {
+        LibraryQuery(
+            section: selectedSection, filter: filterMode, sort: sortMode,
+            text: selectedSection == .search ? searchText.trimmingCharacters(in: .whitespacesAndNewlines) : "",
+            revision: library.revision
         )
     }
 
     var filteredGames: [LibraryGame] {
-        var list = visibleLibraryGames
-
-        switch selectedSection {
-        case .allGames:
-            break
-        case .recentlyPlayed:
-            list = list.filter { $0.lastPlayedAt != nil }
-        case .favorites:
-            list = list.filter { $0.game.isFavorite }
-        case .steamLibrary:
-            list = list.filter { $0.game.source == .steam }
-        case let .platform(system):
-            list = list.filter { $0.game.platformSystem == system }
-        case .home, .systems, .achievements, .saveVault, .runtimes:
-            return []
-        }
-
-        switch filterMode {
-        case .all: break
-        case .macOS:
-            list = list.filter { $0.game.platformSystem == .macOS || $0.installations.contains { $0.buildVariant == .macOS } }
-        case .windows:
-            list = list.filter { $0.game.platformSystem == .windows || $0.installations.contains { $0.buildVariant == .windows } }
-        case .emulated:
-            list = list.filter { $0.game.platformSystem.isEmulated }
-        }
-
-        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            list = list.filter {
-                $0.game.title.localizedCaseInsensitiveContains(trimmed)
-                    || $0.game.platformSystem.displayName.localizedCaseInsensitiveContains(trimmed)
-            }
-        }
-
-        switch sortMode {
-        case .title:
-            list.sort { $0.game.title.localizedCaseInsensitiveCompare($1.game.title) == .orderedAscending }
-        case .recentlyPlayed:
-            list.sort { ($0.lastPlayedAt ?? .distantPast) > ($1.lastPlayedAt ?? .distantPast) }
-        case .playtime:
-            list.sort { $0.combinedPlaytimeSeconds > $1.combinedPlaytimeSeconds }
-        }
-
-        return list
+        let query = libraryQuery
+        if let cached = filteredGamesCache, cached.key == query { return cached.games }
+        let games = library.games(matching: query)
+        filteredGamesCache = (query, games)
+        return games
     }
 
     var selectedGame: LibraryGame? {
-        guard let selectedGameID else { return nil }
-        return games.first { $0.id == selectedGameID }
+        selectedGameID.flatMap(game(id:))
     }
 
     static func formatPlaytime(seconds: Int) -> String {

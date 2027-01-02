@@ -3,11 +3,11 @@ import Testing
 
 @Suite("Foundation invariants")
 struct FoundationTests {
-    @Test("Host capabilities enforce macOS 15+ native and macOS 27+ Windows ARM64 requirements")
+    @Test("Host capabilities enforce macOS 26+ native and macOS 27+ Windows ARM64 requirements")
     func hostCapabilitiesGate() {
-        let mac15 = HostCapabilities(macOSMajorVersion: 15, macOSMinorVersion: 0, isAppleSilicon: true)
-        #expect(mac15.supportsNativeAndEmulators)
-        #expect(!mac15.supportsWindowsARM64Runtime)
+        let mac26 = HostCapabilities(macOSMajorVersion: 26, macOSMinorVersion: 0, isAppleSilicon: true)
+        #expect(mac26.supportsNativeAndEmulators)
+        #expect(!mac26.supportsWindowsARM64Runtime)
 
         let mac27 = HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 3, isAppleSilicon: true)
         #expect(mac27.supportsNativeAndEmulators)
