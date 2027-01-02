@@ -2,10 +2,12 @@ import AppKit
 import LarGamesCore
 import SwiftUI
 
-/// Every system in the library with how it stands and what it still needs, then the others the app can play.
+/// Every system in the library with how it stands and which Apple Silicon emulator is chosen, then the other consoles
+/// the app supports.
 struct SystemsOverviewView: View {
     @Bindable var appState: AppState
     @State private var note: String?
+    @State private var choosingEmulatorForSystem: PlatformSystem?
 
     var body: some View {
         let games = appState.library.all
@@ -31,7 +33,12 @@ struct SystemsOverviewView: View {
                     LarSectionHeader("Your Systems")
                     grid(minimum: 290) {
                         ForEach(appState.library.platforms) { platform in
-                            SystemCard(appState: appState, system: platform.system, note: $note)
+                            SystemCard(
+                                appState: appState,
+                                system: platform.system,
+                                note: $note,
+                                onChooseEmulator: { choosingEmulatorForSystem = platform.system }
+                            )
                         }
                     }
                 }
@@ -62,6 +69,11 @@ struct SystemsOverviewView: View {
             }
         }
         .toolbar { CouchModeToolbarItem(appState: appState) }
+        .sheet(item: $choosingEmulatorForSystem) { system in
+            ConsoleEmulatorPickerSheet(appState: appState, system: system) { feedback in
+                if let feedback { note = feedback }
+            }
+        }
     }
 
     private func grid(minimum: CGFloat, @ViewBuilder content: () -> some View) -> some View {
@@ -85,18 +97,16 @@ struct SystemsOverviewView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             await appState.addFolder(url: url, kind: .roms, systemHint: system)
-            if appState.autoInstallMissingRuntimes {
-                await appState.autoInstallMissingDependenciesInBackground(for: [system], includeWindowsSteam: false)
-            }
         }
     }
 }
 
-/// A system in the library, which opens its games: how many there are, how far along, and what its runtime needs.
+/// A system in the library, which opens its games: how many there are, how far along, and which emulator it uses.
 private struct SystemCard: View {
     @Bindable var appState: AppState
     let system: PlatformSystem
     @Binding var note: String?
+    let onChooseEmulator: () -> Void
 
     private enum Readiness {
         case ready
@@ -105,23 +115,16 @@ private struct SystemCard: View {
     }
 
     private var runnerID: RunnerID {
-        switch system {
-        case .macOS: .nativeMacOS
-        case .windows: .windowsProton
-        case .psp: .ppsspp
-        case .gameCube, .wii: .dolphin
-        case .nintendoSwitch: .switchMetal
-        default: .retroArch
-        }
+        appState.resolvedRunnerID(for: system)
     }
 
     private var activeInstall: RuntimeInstall? {
-        let core = RetroArchRunner.coreFilename(for: system)
+        let core = (runnerID == .retroArch) ? RetroArchRunner.coreFilename(for: system) : nil
         return appState.runtimeInstall(runnerID.rawValue, core.map { "retroarch-core:\($0)" })
     }
 
     private var readiness: Readiness {
-        let core = RetroArchRunner.coreFilename(for: system)
+        let core = (runnerID == .retroArch) ? RetroArchRunner.coreFilename(for: system) : nil
         if activeInstall != nil {
             return .installing
         }
@@ -137,7 +140,7 @@ private struct SystemCard: View {
             switch runnerID {
             case .nativeMacOS: return .ready
             case .windowsProton: return .needs("Runtime Missing", action: "Install Runtime")
-            default: return .needs("Emulator Missing", action: "Install Emulator")
+            default: return .needs("Choose Emulator", action: "Choose Emulator…")
             }
         }
     }
@@ -151,16 +154,21 @@ private struct SystemCard: View {
         }
         let playtime = games.reduce(0) { $0 + $1.combinedPlaytimeSeconds }
         let count = games.count == 1 ? "1 game" : "\(games.count) games"
-        // The card is a button behind its text, so the one that fixes its runtime can stand in it.
+        let hasMultipleEmulators = system.isEmulated && appState.emulatorOptions(for: system).count > 1
+
         VStack(alignment: .leading, spacing: LarSpacing.standard) {
             Group {
                 HStack(spacing: LarSpacing.standard) {
                     LarPlatformTile(system: system, size: 44)
                     VStack(alignment: .leading, spacing: LarSpacing.hairline) {
                         Text(system.displayName).font(.headline).larSingleLine()
-                        Text("\(count) · \(games.count(where: \.isInstalled)) installed")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            system.isEmulated
+                                ? "\(count) · \(runnerID.displayName)"
+                                : "\(count) · \(games.count(where: \.isInstalled)) installed"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                 }
@@ -189,6 +197,10 @@ private struct SystemCard: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(appState.isChangingRuntimeLocation)
+                    } else if hasMultipleEmulators {
+                        Button("Emulators…", action: onChooseEmulator)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                     }
                 }
                 .frame(height: 24)
@@ -214,10 +226,123 @@ private struct SystemCard: View {
     }
 
     private func fix() {
+        if system.isEmulated {
+            switch appState.runtimeSummaries.first(where: { $0.runnerID == runnerID })?.status {
+            case .ready:
+                Task { note = await appState.ensureRetroArchCoreInstalled(for: system) }
+            case .invalidSignature:
+                appState.open(.runtimes)
+            default:
+                onChooseEmulator()
+            }
+            return
+        }
         switch appState.runtimeSummaries.first(where: { $0.runnerID == runnerID })?.status {
-        case .ready: Task { note = await appState.ensureRetroArchCoreInstalled(for: system) }
         case .invalidSignature: appState.open(.runtimes)
         default: Task { note = await appState.installOrUpdateRuntime(id: runnerID.rawValue) }
         }
+    }
+}
+
+/// Sheet letting the user compare, pick, and install an Apple Silicon native emulator for a console.
+private struct ConsoleEmulatorPickerSheet: View {
+    @Bindable var appState: AppState
+    let system: PlatformSystem
+    let onFeedback: (String?) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let options = appState.emulatorOptions(for: system)
+        let activeRunner = appState.resolvedRunnerID(for: system)
+        LarSheet(
+            "\(system.displayName) Emulators",
+            subtitle: "Choose an Apple Silicon native emulator. Lar Games downloads and verifies your choice in-app."
+        ) {
+            LarPlatformTile(system: system, size: 44)
+        } content: {
+            VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                LarRowGroup(dividerInset: 52) {
+                    ForEach(options) { option in
+                        let rid = option.suggestion.runnerID
+                        let isSelected = activeRunner == rid
+                        let isInstalled = appState.isEmulatorInstalled(rid)
+                        let activeProgress = appState.activeRuntimeInstalls[rid.rawValue]
+                        let isExternalOnly: Bool = {
+                            if case .externalReleasesPage = option.suggestion.upstreamSource { return true }
+                            return false
+                        }()
+
+                        HStack(alignment: .top, spacing: LarSpacing.standard) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSelected ? LarColor.accent : .secondary)
+                                .frame(width: 24, height: 24)
+                            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                                HStack(spacing: LarSpacing.related) {
+                                    Text(option.suggestion.displayName).font(.callout.weight(.semibold))
+                                    if option.isRecommended { LarTag("Recommended", tint: LarColor.accent) }
+                                    if isInstalled { LarTag("Installed", tint: LarColor.success) }
+                                    LarTag(option.suggestion.scopeSummary)
+                                }
+                                Text(option.note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let activeProgress {
+                                    RuntimeProgressView(progress: activeProgress) {
+                                        appState.cancelRuntimeInstall(id: rid.rawValue)
+                                    }
+                                    .padding(.top, LarSpacing.compact)
+                                }
+                            }
+                            Spacer(minLength: LarSpacing.standard)
+                            if activeProgress == nil {
+                                if isInstalled {
+                                    if !isSelected {
+                                        Button("Use") {
+                                            appState.setPreferredEmulator(rid, for: system)
+                                            onFeedback("\(option.suggestion.displayName) set as default for \(system.displayName).")
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                } else if isExternalOnly {
+                                    Button("Official Releases…") {
+                                        appState.setPreferredEmulator(rid, for: system)
+                                        NSWorkspace.shared.open(option.suggestion.releasesPageURL)
+                                    }
+                                    .controlSize(.small)
+                                } else {
+                                    Button("Install") {
+                                        appState.setPreferredEmulator(rid, for: system)
+                                        Task {
+                                            let msg = await appState.installOrUpdateRuntime(id: rid.rawValue)
+                                            onFeedback(msg)
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(LarTheme.brandFill)
+                                    .controlSize(.small)
+                                    .disabled(appState.isChangingRuntimeLocation)
+                                }
+                            }
+                        }
+                    }
+                }
+                Text("All emulators are optional third-party Apple Silicon native apps and are never installed without your choice.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, LarSpacing.spacious)
+            .padding(.bottom, LarSpacing.spacious)
+        } footer: {
+            Spacer()
+            Button("Done") { dismiss() }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .keyboardShortcut(.defaultAction)
+        }
+        .frame(width: 600)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }

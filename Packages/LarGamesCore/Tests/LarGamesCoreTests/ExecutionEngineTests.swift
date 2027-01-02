@@ -2884,6 +2884,168 @@ struct ExecutionEngineTests {
         }
     }
 
+    @Test("EmulatorSuggestionCatalog covers every emulated console with Apple Silicon native choices and one recommendation")
+    func testEmulatorSuggestionCatalogAndPreferences() async throws {
+        // Every emulated PlatformSystem (excluding .other) must have at least one suggested emulator
+        // and exactly one marked isRecommended.
+        for system in PlatformSystem.allCases where system.isEmulated && system != .other {
+            let options = EmulatorSuggestionCatalog.options(for: system)
+            #expect(!options.isEmpty, "Missing emulator suggestions for \(system.rawValue)")
+            let recommended = options.filter(\.isRecommended)
+            #expect(recommended.count == 1, "Expected exactly one recommendation for \(system.rawValue)")
+            #expect(options.first?.isRecommended == true)
+            for opt in options {
+                #expect(opt.suggestion.runnerID.isEmulator)
+                #expect(opt.suggestion.supportedSystems.contains(system))
+            }
+        }
+
+        // Switch 1 offers MacGlantine (Switch 1 & 2, Recommended) plus individual Switch 1 (Ryubing) and others.
+        let switch1 = EmulatorSuggestionCatalog.options(for: .nintendoSwitch)
+        #expect(switch1.first?.suggestion.runnerID == .switchMetal)
+        #expect(switch1.map(\.suggestion.runnerID).contains(.ryubing))
+        #expect(switch1.map(\.suggestion.runnerID).contains(.lichii))
+        #expect(switch1.map(\.suggestion.runnerID).contains(.eglantine))
+
+        // Switch 2 offers MacGlantine (Recommended) + Lichii + Eglantine, never Switch 1-only Ryubing.
+        let switch2 = EmulatorSuggestionCatalog.options(for: .nintendoSwitch2)
+        #expect(switch2.first?.suggestion.runnerID == .switchMetal)
+        #expect(!switch2.map(\.suggestion.runnerID).contains(.ryubing))
+        #expect(switch2.map(\.suggestion.runnerID).contains(.lichii))
+
+        // PS2 strictly uses Apple Silicon native ARMSX2 and Play! (zero Rosetta emulators).
+        let ps2 = EmulatorSuggestionCatalog.options(for: .ps2)
+        #expect(ps2.map(\.suggestion.runnerID) == [.armsx2, .playPS2])
+
+        // Verify RunnerRegistry honors override > preferredSystemRunnerID > recommended suggestion.
+        let root = try makeTempDir("runner-pref")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = LarGamesPaths(applicationSupportRoot: root)
+        let rtMgr = RuntimeManager(paths: paths, applicationsDirectory: root.appendingPathComponent("Apps", isDirectory: true))
+        let registry = RunnerRegistry(runtimeManager: rtMgr, paths: paths)
+
+        let switchGame = GameRecord(canonicalKey: "rom:switch:1", title: "Odyssey", source: .rom, platformSystem: .nintendoSwitch)
+        #expect(registry.resolveRunner(for: switchGame, installation: nil, override: nil)?.id == .switchMetal)
+        #expect(registry.resolveRunner(for: switchGame, installation: nil, override: nil, preferredSystemRunnerID: .ryubing)?.id == .ryubing)
+        let explicitOverride = GameOverride(gameID: switchGame.id, runnerID: .lichii)
+        #expect(registry.resolveRunner(for: switchGame, installation: nil, override: explicitOverride, preferredSystemRunnerID: .ryubing)?.id == .lichii)
+
+        // Verify nested managed `.app` resolution & StandaloneEmulatorRunner CLI launch arguments (Cemu `-f -g <rom>`).
+        let nestedAppBin = paths.runtimesDirectory
+            .appendingPathComponent("cemu/2.6/Cemu-macos-arm64/Cemu.app/Contents/MacOS/Cemu")
+        try FileManager.default.createDirectory(at: nestedAppBin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: nestedAppBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nestedAppBin.path)
+        let currentLink = paths.runtimesDirectory.appendingPathComponent("cemu/current")
+        try FileManager.default.createSymbolicLink(atPath: currentLink.path, withDestinationPath: "2.6")
+
+        let romURL = root.appendingPathComponent("botw.wua")
+        try Data("wua".utf8).write(to: romURL)
+        let wiiUGame = GameRecord(canonicalKey: "rom:wiiu:1", title: "Breath", source: .rom, platformSystem: .wiiU)
+        let cemuRunner = try #require(registry.runner(for: .cemu))
+        let cemuPlan = try await cemuRunner.prepareLaunch(
+            game: wiiUGame,
+            installation: GameInstallation(gameID: wiiUGame.id, buildVariant: .rom, installOwner: .user, installPath: romURL.path),
+            displayPolicy: .couchFullscreen,
+            profile: nil,
+            override: nil,
+            credentialHandoff: nil
+        )
+        if case let .spawnProcess(exe, args, _, _) = cemuPlan.action {
+            #expect(exe.lastPathComponent == "Cemu")
+            #expect(args == ["-f", "-g", romURL.path])
+        } else {
+            Issue.record("Expected spawnProcess for Cemu standalone runner")
+        }
+    }
+
+    @Test("RuntimeUpdateService.checkEmulatorUpdate prefers arm64 assets, rejects x86_64 builds, and falls back to external release pages")
+    func testGenericEmulatorUpdateChecksAppleSiliconOnly() async throws {
+        let root = try makeTempDir("emu-arm64-check")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = LarGamesPaths(applicationSupportRoot: root)
+        let shaHex = String(repeating: "b", count: 64)
+
+        let mockHTTP = MockSteamHTTPClient { req in
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("azahar-emu/azahar") {
+                let json = """
+                [
+                  {
+                    "tag_name": "2121.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/azahar-emu/azahar/releases/tag/2121.0",
+                    "assets": [
+                      {
+                        "name": "azahar-2121.0-macos-x86_64.zip",
+                        "browser_download_url": "https://github.com/azahar-emu/azahar/releases/download/2121.0/azahar-2121.0-macos-x86_64.zip",
+                        "digest": "sha256:\(shaHex)"
+                      },
+                      {
+                        "name": "azahar-2121.0-macos-arm64.zip",
+                        "browser_download_url": "https://github.com/azahar-emu/azahar/releases/download/2121.0/azahar-2121.0-macos-arm64.zip",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            if url.contains("ARMSX2/ARMSX2") {
+                // Only x86_64 asset present -> MUST be rejected (manualRecommendation, never download Rosetta build!).
+                let json = """
+                [
+                  {
+                    "tag_name": "v1.0.0",
+                    "prerelease": false,
+                    "draft": false,
+                    "html_url": "https://github.com/ARMSX2/ARMSX2/releases/tag/v1.0.0",
+                    "assets": [
+                      {
+                        "name": "ARMSX2-macos-x86_64.tar.xz",
+                        "browser_download_url": "https://github.com/ARMSX2/ARMSX2/releases/download/v1.0.0/ARMSX2-macos-x86_64.tar.xz",
+                        "digest": "sha256:\(shaHex)"
+                      }
+                    ]
+                  }
+                ]
+                """
+                return ArtworkHTTPResponse(statusCode: 200, headers: [:], data: Data(json.utf8))
+            }
+            return ArtworkHTTPResponse(statusCode: 404, headers: [:], data: Data())
+        }
+
+        let rtMgr = RuntimeManager(paths: paths, applicationsDirectory: root.appendingPathComponent("Apps", isDirectory: true))
+        let updater = RuntimeUpdateService(runtimeManager: rtMgr, httpClient: mockHTTP)
+
+        let azaharInfo = await updater.checkEmulatorUpdate(for: .azahar, status: .missing(guidance: ""))
+        if case let .installAvailable(ver, url?, _, sha) = azaharInfo.state {
+            #expect(ver == "2121.0")
+            #expect(url.lastPathComponent == "azahar-2121.0-macos-arm64.zip")
+            #expect(sha == shaHex)
+        } else {
+            Issue.record("Expected Azahar .installAvailable with arm64 zip, got \(azaharInfo.state)")
+        }
+
+        // x86_64-only release must never return .installAvailable
+        let armsx2Info = await updater.checkEmulatorUpdate(for: .armsx2, status: .missing(guidance: ""))
+        if case .manualRecommendation = armsx2Info.state {
+            // Expected
+        } else {
+            Issue.record("Expected ARMSX2 x86_64-only mock to return .manualRecommendation, got \(armsx2Info.state)")
+        }
+
+        // External Forgejo release page (Ryubing) returns .manualRecommendation with official URL
+        let ryubingInfo = await updater.checkEmulatorUpdate(for: .ryubing, status: .missing(guidance: ""))
+        if case let .manualRecommendation(_, pageURL, _) = ryubingInfo.state {
+            #expect(pageURL.host == "git.ryujinx.app")
+        } else {
+            Issue.record("Expected Ryubing .manualRecommendation, got \(ryubingInfo.state)")
+        }
+    }
+
     // MARK: - Helper
 
     private func createTarGz(from directory: URL, to archiveURL: URL) throws {

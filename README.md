@@ -9,7 +9,7 @@ Install one app, point at your libraries or sign in to Steam, and press Play.
 ## What you get
 
 - **One library for everything you play.** Browse your native macOS Steam games, Windows Steam games, standalone macOS games, Nintendo Switch, PSP, Game Boy, GameCube/Wii, and other emulated systems side by side with consistent artwork, filtering, and search.
-- **Zero-setup runtimes.** Lar Games automatically detects local signed runtimes and emulators (including Protium's ARM64 runtime, RetroArch + libretro cores, PPSSPP, and Dolphin) and downloads pinned, SHA-256–verified runtimes and cores on demand when missing — without ever hacking or patching your Mac Steam installation.
+- **Opt-in Apple Silicon native emulator suggestions.** Lar Games never bundles or auto-installs emulators. For every supported console, Lar Games suggests strictly native Apple Silicon (`arm64` / Universal) emulators with one clearly marked **Recommended** — pick the option you want (for example, MacGlantine for Switch 1 & 2, or Ryubing for Switch 1; Azahar or Panda3DS for 3DS; ARMSX2 or Play! for PS2; DuckStation, RetroArch, or ares for PS1) and install & verify it directly inside the app (or auto-detect copies in `/Applications`).
 - **Mac native first, Windows when needed.** Uses a game's native Apple silicon macOS build by default when available, and runs the Windows build through an intact signed native ARM64 Proton/FEX + Metal runtime when it isn't — with a per-game switch if you prefer the other version.
 - **Consistent display and windowing.** Pick how you want to play once, with interactive visual previews in Settings:
   - **Desktop Window** — clean resizable macOS windows.
@@ -21,14 +21,16 @@ Install one app, point at your libraries or sign in to Steam, and press Play.
 
 ## Supported platforms
 
-| Platform | Runner | Achievements | Save Vault |
+| Platform | Suggested Apple Silicon Emulators / Runners | Achievements | Save Vault |
 | --- | --- | --- | --- |
 | **Steam (macOS)** | Native Apple silicon | Steam Achievements (Web API) | Local + Ludusavi paths |
-| **Steam (Windows)** | Intact signed ARM64 Proton + FEX + Metal | Steam Achievements (Web API) | Isolated Wine prefix + Ludusavi paths |
-| **PlayStation Portable** | Managed or local PPSSPP (Metal) | RetroAchievements (sign in inside PPSSPP + RA feed sync) | `PSP/SAVEDATA` |
-| **Game Boy / GBC / GBA / Retro** | Managed or local RetroArch + libretro cores | RetroAchievements (automatic token handoff + feed sync) | Core save files & states |
-| **GameCube / Wii** | Managed or local Dolphin (Metal) | RetroAchievements (sign in inside Dolphin; GC/Wii matching planned) | GC/Wii save directories |
-| **Nintendo Switch** | Local Switch emulator (detection-only) | — | NAND save directory |
+| **Steam (Windows)** | Intact signed ARM64 Proton + FEX + Metal (Protium) | Steam Achievements (Web API) | Isolated Wine prefix + Ludusavi paths |
+| **Nintendo Switch (1 & 2)** | **MacGlantine** (Recommended, Switch 1 & 2), Ryubing (Switch 1), Lichii, Eglantine | — | Custom / emulator save paths |
+| **Wii U / Wii / GameCube** | **Cemu** (Wii U), **Dolphin** (Recommended, GC/Wii), RetroArch | RetroAchievements (Dolphin) | Cemu / Dolphin save folders |
+| **Nintendo 3DS / DS** | **Azahar** (Recommended), Panda3DS, **melonDS** (Recommended), RetroArch | RetroAchievements (DS) | Emulator save directories |
+| **PlayStation 1 / 2 / 3 / PSP / Vita** | **DuckStation** (PS1), **ARMSX2** / Play! (PS2), **RPCS3** (PS3), **PPSSPP** (PSP), **Vita3K** (Vita), RetroArch, ares | RetroAchievements (PS1/PSP) | Memory cards & save containers |
+| **Xbox** | **xemu** (Recommended) | — | Custom save paths |
+| **Retro Consoles & Handhelds** | **RetroArch** (arm64 cores), **ares**, **Mesen**, **mGBA**, **SameBoy**, **Flycast** (NES, SNES, N64, GB/GBC/GBA, Virtual Boy, Genesis, Sega CD, 32X, Saturn, Dreamcast, Master System, Game Gear, PC Engine, Atari 2600/7800/Lynx, Neo Geo, Neo Geo Pocket, WonderSwan, Arcade) | RetroAchievements (automatic token handoff in RetroArch) | Core save files & states |
 
 Additional emulated systems plug into the same `GameRunner` interface.
 

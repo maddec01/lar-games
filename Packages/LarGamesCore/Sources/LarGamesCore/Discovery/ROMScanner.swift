@@ -12,27 +12,39 @@ public struct ROMScanner: Sendable {
     /// Standard ROM folder names mapped to `PlatformSystem`.
     public static let folderNameToSystem: [String: PlatformSystem] = [
         "switch": .nintendoSwitch, "nsw": .nintendoSwitch, "nintendoswitch": .nintendoSwitch,
-        "psp": .psp,
-        "gb": .gameBoy, "gameboy": .gameBoy,
-        "gbc": .gameBoyColor, "gameboycolor": .gameBoyColor,
-        "gba": .gameBoyAdvance, "gameboyadvance": .gameBoyAdvance,
-        "gc": .gameCube, "gamecube": .gameCube, "ngc": .gameCube,
+        "switch2": .nintendoSwitch2, "nsw2": .nintendoSwitch2, "nintendoswitch2": .nintendoSwitch2,
+        "wiiu": .wiiU, "wii-u": .wiiU, "wii_u": .wiiU,
         "wii": .wii,
+        "gc": .gameCube, "gamecube": .gameCube, "ngc": .gameCube,
+        "n3ds": .n3ds, "3ds": .n3ds,
+        "nds": .nds, "ds": .nds,
+        "n64": .n64,
         "snes": .snes, "sfc": .snes, "supernes": .snes,
         "nes": .nes, "fc": .nes, "famicom": .nes,
-        "n64": .n64,
-        "nds": .nds, "ds": .nds,
-        "n3ds": .n3ds, "3ds": .n3ds,
+        "gba": .gameBoyAdvance, "gameboyadvance": .gameBoyAdvance,
+        "gbc": .gameBoyColor, "gameboycolor": .gameBoyColor,
+        "gb": .gameBoy, "gameboy": .gameBoy,
+        "virtualboy": .virtualBoy, "vb": .virtualBoy,
+        "ps3": .ps3, "playstation3": .ps3,
+        "ps2": .ps2, "playstation2": .ps2,
         "psx": .psx, "ps1": .psx, "ps": .psx, "playstation": .psx,
-        "saturn": .saturn,
+        "psvita": .psVita, "vita": .psVita, "playstationvita": .psVita,
+        "psp": .psp,
+        "xbox": .xbox, "ogxbox": .xbox,
         "dreamcast": .dreamcast, "dc": .dreamcast,
-        "genesis": .genesis, "megadrive": .genesis, "md": .genesis, "segacd": .genesis,
+        "saturn": .saturn,
+        "genesis": .genesis, "megadrive": .genesis, "md": .genesis,
+        "segacd": .segaCD, "megacd": .segaCD, "scd": .segaCD,
+        "sega32x": .sega32X, "32x": .sega32X,
         "mastersystem": .masterSystem, "sms": .masterSystem,
         "gamegear": .gameGear, "gg": .gameGear,
         "pcengine": .pcEngine, "pcenginecd": .pcEngine, "pce": .pcEngine, "tg16": .pcEngine,
         "atari2600": .atari2600, "a2600": .atari2600,
+        "atari7800": .atari7800, "a7800": .atari7800,
+        "atarilynx": .atariLynx, "lynx": .atariLynx,
         "neogeo": .neoGeo,
         "ngp": .neoGeoPocket, "ngpc": .neoGeoPocket,
+        "wonderswan": .wonderSwan, "wonderswancolor": .wonderSwan, "ws": .wonderSwan, "wsc": .wonderSwan,
         "arcade": .arcade, "fbneo": .arcade, "mame": .arcade,
         "cps1": .arcade, "cps2": .arcade, "cps3": .arcade,
     ]
@@ -42,29 +54,37 @@ public struct ROMScanner: Sendable {
     /// `.md` is accepted only inside a Genesis/MegaDrive folder context when not a common doc filename.
     public static let extensionToSystem: [String: PlatformSystem] = [
         "nsp": .nintendoSwitch, "xci": .nintendoSwitch, "nca": .nintendoSwitch,
+        "wua": .wiiU, "wux": .wiiU, "wud": .wiiU, "rpx": .wiiU,
         "gb": .gameBoy,
         "gbc": .gameBoyColor,
         "gba": .gameBoyAdvance,
+        "vb": .virtualBoy, "vboy": .virtualBoy,
         "rvz": .gameCube, "gcz": .gameCube, "gcm": .gameCube,
         "wbfs": .wii, "wad": .wii,
         "sfc": .snes, "smc": .snes,
         "nes": .nes,
         "z64": .n64, "n64": .n64, "v64": .n64,
         "nds": .nds,
-        "3ds": .n3ds, "cci": .n3ds, "cia": .n3ds,
+        "3ds": .n3ds, "cci": .n3ds, "cia": .n3ds, "cxi": .n3ds,
+        "vpk": .psVita,
         "cso": .psp,
+        "xiso": .xbox, "xbe": .xbox,
         "gen": .genesis, "smd": .genesis,
+        "32x": .sega32X,
         "sms": .masterSystem,
         "gg": .gameGear,
         "pce": .pcEngine,
         "a26": .atari2600,
+        "a78": .atari7800,
+        "lnx": .atariLynx,
         "ngp": .neoGeoPocket, "ngc": .neoGeoPocket,
+        "ws": .wonderSwan, "wsc": .wonderSwan,
         "gdi": .dreamcast, "cdi": .dreamcast,
     ]
 
     /// Container/disc extensions valid only when a system is already known from folder context.
     public static let genericROMExtensions: Set<String> = [
-        "zip", "7z", "iso", "chd", "cue", "pbp", "m3u", "bin",
+        "zip", "7z", "iso", "chd", "cue", "pbp", "m3u", "bin", "pkg",
     ]
 
     /// Common documentation filenames excluded when `.md` appears inside a Genesis folder.
@@ -373,6 +393,12 @@ public struct ROMScanner: Sendable {
         if let folderSystem {
             if folderSystem == .wii && (ext == "rvz" || ext == "gcz" || ext == "iso") {
                 return .wii
+            }
+            if folderSystem == .nintendoSwitch2 && (ext == "nsp" || ext == "xci" || ext == "nca") {
+                return .nintendoSwitch2
+            }
+            if folderSystem == .ps2 && (ext == "cso" || ext == "iso" || ext == "chd" || ext == "bin" || ext == "cue") {
+                return .ps2
             }
             if let explicit = extensionToSystem[ext], explicit == folderSystem {
                 return explicit

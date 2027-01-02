@@ -1,8 +1,9 @@
+import AppKit
 import LarGamesCore
 import SwiftUI
 
-/// Gets a game whose runtime or core is missing ready to play: each step with its progress, then the game itself. A
-/// sheet in the window and a panel over Couch Mode, where a controller answers it.
+/// Gets a game whose runtime or core is missing ready to play: lets the user pick among suggested Apple Silicon
+/// native emulators (highlighting our recommendation), installs & verifies their choice in-app, and launches.
 struct GameLaunchPreparationView: View {
     let appState: AppState
     let preparation: GameLaunchPreparation
@@ -14,9 +15,16 @@ struct GameLaunchPreparationView: View {
         if case .failed(.launch, _) = preparation.phase { true } else { false }
     }
 
+    private var showsEmulatorPicker: Bool {
+        !preparation.availableEmulators.isEmpty
+            && (preparation.phase == .awaitingConfirmation || preparation.phase.isFailed || preparation.phase == .cancelled)
+    }
+
     private var title: String {
         switch preparation.phase {
-        case .awaitingConfirmation, .preparing: "Preparing to Play"
+        case .awaitingConfirmation:
+            showsEmulatorPicker ? "Choose an Emulator" : "Preparing to Play"
+        case .preparing: "Preparing to Play"
         case .launching: "Launching…"
         case .completed: "Ready"
         case .failed: didFailToLaunch ? "Couldn’t Launch" : "Couldn’t Prepare"
@@ -27,11 +35,14 @@ struct GameLaunchPreparationView: View {
     private var subtitle: String {
         let name = game.game.title
         return switch preparation.phase {
-        case .awaitingConfirmation: "\(name) needs these first. Lar Games downloads and verifies them for you."
+        case .awaitingConfirmation:
+            showsEmulatorPicker
+                ? "Pick an Apple Silicon native emulator for \(game.game.platformSystem.displayName). Lar Games downloads and verifies your choice in-app."
+                : "\(name) needs these first. Lar Games downloads and verifies them for you."
         case .preparing: "\(name) opens by itself when everything is ready."
         case .launching, .completed: "\(name) is starting."
         case .failed where didFailToLaunch: "Everything is installed, but \(name) couldn’t start."
-        case .failed: "Something \(name) needs couldn’t be installed."
+        case .failed: "Something \(name) needs couldn’t be installed. You can pick another emulator or open its official downloads page."
         case .cancelled: "\(name) wasn’t started."
         }
     }
@@ -44,12 +55,22 @@ struct GameLaunchPreparationView: View {
                 cacheRoot: appState.paths.artworkCacheDirectory
             )
         } content: {
-            LarRowGroup(dividerInset: 52) {
-                ForEach(preparation.steps) { row($0) }
+            VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                if showsEmulatorPicker {
+                    emulatorPickerSection
+                }
+                LarRowGroup(dividerInset: 52) {
+                    ForEach(preparation.steps) { row($0) }
+                }
             }
             .padding(.horizontal, LarSpacing.spacious)
             .padding(.bottom, LarSpacing.spacious)
         } footer: {
+            if let manualURL = preparation.manualDownloadURL, preparation.phase.isFailed {
+                Button("Open Official Downloads…") {
+                    NSWorkspace.shared.open(manualURL)
+                }
+            }
             Spacer()
             if let cancelTitle = preparation.cancelTitle {
                 Button(cancelTitle, action: appState.cancelLaunchPreparation).keyboardShortcut(.cancelAction)
@@ -64,8 +85,54 @@ struct GameLaunchPreparationView: View {
             }
         }
         .controlSize(isInCouchMode ? .extraLarge : .regular)
-        .frame(width: isInCouchMode ? 640 : 520)
+        .frame(width: isInCouchMode ? 680 : 560)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var emulatorPickerSection: some View {
+        VStack(alignment: .leading, spacing: LarSpacing.related) {
+            LarRowGroup(dividerInset: 48) {
+                ForEach(preparation.availableEmulators) { option in
+                    let isSelected = preparation.selectedRunnerID == option.suggestion.runnerID
+                    let isInstalled = appState.isEmulatorInstalled(option.suggestion.runnerID)
+                    Button {
+                        appState.selectLaunchPreparationEmulator(option.suggestion.runnerID)
+                    } label: {
+                        HStack(alignment: .top, spacing: LarSpacing.standard) {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundStyle(isSelected ? LarColor.accent : .secondary)
+                                .frame(width: 24, height: 24)
+                            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                                HStack(spacing: LarSpacing.related) {
+                                    Text(option.suggestion.displayName)
+                                        .font(.callout.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    if option.isRecommended {
+                                        LarTag("Recommended", tint: LarColor.accent)
+                                    }
+                                    if isInstalled {
+                                        LarTag("Installed", tint: LarColor.success)
+                                    }
+                                    LarTag(option.suggestion.scopeSummary)
+                                }
+                                Text(option.note)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Text("All suggested emulators are optional third-party Apple Silicon native apps.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func row(_ step: LaunchPreparationStep) -> some View {

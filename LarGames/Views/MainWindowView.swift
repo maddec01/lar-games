@@ -262,6 +262,14 @@ struct MainWindowView: View {
     private func handle(_ command: GamepadCommand) -> Bool {
         if let preparation = appState.activeLaunchPreparation {
             switch command {
+            case .moveUp, .moveDown:
+                let options = preparation.availableEmulators
+                if options.count > 1,
+                   preparation.phase == .awaitingConfirmation || preparation.phase.isFailed || preparation.phase == .cancelled {
+                    let currentIdx = options.firstIndex { $0.suggestion.runnerID == preparation.selectedRunnerID } ?? 0
+                    let nextIdx = (currentIdx + (command == .moveDown ? 1 : -1) + options.count) % options.count
+                    appState.selectLaunchPreparationEmulator(options[nextIdx].suggestion.runnerID)
+                }
             case .confirm:
                 if preparation.confirmTitle != nil { appState.confirmLaunchPreparation() }
             case .back:

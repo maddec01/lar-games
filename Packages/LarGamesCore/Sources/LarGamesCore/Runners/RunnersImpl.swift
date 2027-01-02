@@ -887,9 +887,11 @@ public struct RetroArchRunner: GameRunner, Sendable {
     public let id: RunnerID = .retroArch
     public let displayName: String = "RetroArch"
     public let supportedSystems: Set<PlatformSystem> = [
-        .gameBoy, .gameBoyColor, .gameBoyAdvance, .snes, .nes, .n64,
-        .nds, .psx, .saturn, .dreamcast, .genesis, .masterSystem,
-        .gameGear, .pcEngine, .atari2600, .neoGeo, .neoGeoPocket, .arcade,
+        .gameBoy, .gameBoyColor, .gameBoyAdvance, .virtualBoy, .snes, .nes, .n64,
+        .gameCube, .wii, .nds, .n3ds, .psx, .psp, .saturn, .dreamcast,
+        .genesis, .segaCD, .sega32X, .masterSystem, .gameGear,
+        .pcEngine, .atari2600, .atari7800, .atariLynx,
+        .neoGeo, .neoGeoPocket, .wonderSwan, .arcade,
     ]
 
     private let runtimeManager: RuntimeManager
@@ -917,18 +919,26 @@ public struct RetroArchRunner: GameRunner, Sendable {
         switch system {
         case .gameBoy, .gameBoyColor: return "gambatte_libretro.dylib"
         case .gameBoyAdvance: return "mgba_libretro.dylib"
+        case .virtualBoy: return "mednafen_vb_libretro.dylib"
         case .snes: return "snes9x_libretro.dylib"
         case .nes: return "mesen_libretro.dylib"
         case .n64: return "mupen64plus_next_libretro.dylib"
+        case .gameCube, .wii: return "dolphin_libretro.dylib"
         case .nds: return "melondsds_libretro.dylib"
+        case .n3ds: return "azahar_libretro.dylib"
         case .psx: return "swanstation_libretro.dylib"
+        case .psp: return "ppsspp_libretro.dylib"
         case .saturn: return "mednafen_saturn_libretro.dylib"
         case .dreamcast: return "flycast_libretro.dylib"
-        case .genesis, .masterSystem, .gameGear: return "genesis_plus_gx_libretro.dylib"
+        case .genesis, .segaCD, .masterSystem, .gameGear: return "genesis_plus_gx_libretro.dylib"
+        case .sega32X: return "picodrive_libretro.dylib"
         case .pcEngine: return "mednafen_pce_fast_libretro.dylib"
         case .atari2600: return "stella_libretro.dylib"
+        case .atari7800: return "prosystem_libretro.dylib"
+        case .atariLynx: return "mednafen_lynx_libretro.dylib"
         case .neoGeo, .arcade: return "fbneo_libretro.dylib"
         case .neoGeoPocket: return "mednafen_ngp_libretro.dylib"
+        case .wonderSwan: return "mednafen_wswan_libretro.dylib"
         default: return nil
         }
     }
@@ -1489,12 +1499,12 @@ public struct DolphinRunner: GameRunner, Sendable {
     }
 }
 
-// MARK: - 6. Switch Runner (Managed MacGlantine or Detected Local Switch Emulator)
+// MARK: - 6. Switch Runner (MacGlantine for Switch 1 & 2)
 
 public struct SwitchRunner: GameRunner, Sendable {
     public let id: RunnerID = .switchMetal
-    public let displayName: String = "Switch Emulator"
-    public let supportedSystems: Set<PlatformSystem> = [.nintendoSwitch]
+    public let displayName: String = "MacGlantine"
+    public let supportedSystems: Set<PlatformSystem> = [.nintendoSwitch, .nintendoSwitch2]
 
     private let runtimeManager: RuntimeManager
     private let profileStore: CompatibilityProfileStore
@@ -1507,7 +1517,7 @@ public struct SwitchRunner: GameRunner, Sendable {
         self.profileStore = profileStore
     }
 
-    public static let detectedSwitchAppNames: [String] = ["MacGlantine", "Ryujinx", "Eden", "Sudachi"]
+    public static let detectedSwitchAppNames: [String] = ["MacGlantine"]
 
     public func runtimeStatus() async -> RuntimeStatus {
         await runtimeManager.resolveEmulatorApp(names: Self.detectedSwitchAppNames, managedID: "switch-metal")
@@ -1531,7 +1541,7 @@ public struct SwitchRunner: GameRunner, Sendable {
     ) async throws -> LaunchPlan {
         let status = await runtimeStatus()
         guard case let .ready(_, appPath, source, _) = status else {
-            throw RunnerError.runtimeUnavailable("Install MacGlantine in Runtimes & Updates, or install Ryujinx, Eden, or Sudachi in /Applications to launch Switch games.")
+            throw RunnerError.runtimeUnavailable("Choose and install MacGlantine (or another Switch emulator) to launch \(game.platformSystem.displayName) games.")
         }
         let romURL = URL(fileURLWithPath: installation.installPath)
         guard FileManager.default.fileExists(atPath: romURL.path) else {
@@ -1543,7 +1553,7 @@ public struct SwitchRunner: GameRunner, Sendable {
         let binaryURL = Self.resolveAppExecutable(in: appURL, preferGlantineCLI: isMacGlantine)
         guard let binaryURL,
               PathConfinement.isContained(binaryURL, inside: appURL) else {
-            throw RunnerError.runtimeUnavailable("This Switch emulator appears to be incomplete. Reinstall it in Runtimes & Updates.")
+            throw RunnerError.runtimeUnavailable("MacGlantine appears to be incomplete. Reinstall it in Runtimes & Updates.")
         }
 
         let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
@@ -1601,7 +1611,7 @@ public struct SwitchRunner: GameRunner, Sendable {
         return specs
     }
 
-    private static func resolveAppExecutable(in appURL: URL, preferGlantineCLI: Bool = false) -> URL? {
+    static func resolveAppExecutable(in appURL: URL, preferGlantineCLI: Bool = false) -> URL? {
         let fm = FileManager.default
         if preferGlantineCLI {
             let cliURL = appURL.appendingPathComponent("Contents/MacOS/glantine-cli")
@@ -1626,6 +1636,145 @@ public struct SwitchRunner: GameRunner, Sendable {
     }
 }
 
+// MARK: - 7. Generic Standalone Apple Silicon Emulator Runner
+
+public struct StandaloneEmulatorRunner: GameRunner, Sendable {
+    public let suggestion: EmulatorSuggestion
+    public var id: RunnerID { suggestion.runnerID }
+    public var displayName: String { suggestion.displayName }
+    public var supportedSystems: Set<PlatformSystem> { suggestion.supportedSystems }
+
+    private let runtimeManager: RuntimeManager
+    private let profileStore: CompatibilityProfileStore
+    private let homeDirectory: URL
+
+    public init(
+        suggestion: EmulatorSuggestion,
+        runtimeManager: RuntimeManager,
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) {
+        self.suggestion = suggestion
+        self.runtimeManager = runtimeManager
+        self.profileStore = profileStore
+        self.homeDirectory = homeDirectory
+    }
+
+    public func runtimeStatus() async -> RuntimeStatus {
+        await runtimeManager.resolveEmulatorApp(
+            names: suggestion.appBundleNames,
+            managedID: suggestion.managedRuntimeID
+        )
+    }
+
+    public func displayPolicySupport(for policy: DisplayPolicy) -> DisplayPolicySupport {
+        DisplayPolicyEngine.support(for: policy, runnerID: id)
+    }
+
+    public func install(
+        request: InstallRequest,
+        progress: @escaping @Sendable (InstallProgress) -> Void
+    ) async throws -> InstallOutcome {
+        throw RunnerError.installationNotSupported("\(request.game.platformSystem.displayName) ROMs are added from local folders in Settings → Library.")
+    }
+
+    public func prepareLaunch(
+        game: GameRecord,
+        installation: GameInstallation,
+        displayPolicy: DisplayPolicy,
+        profile: CompatibilityProfile?,
+        override: GameOverride?,
+        credentialHandoff: RunnerCredentialHandoff?
+    ) async throws -> LaunchPlan {
+        let status = await runtimeStatus()
+        guard case let .ready(_, appPath, source, _) = status else {
+            if case let .missing(guidance) = status, !guidance.isEmpty {
+                throw RunnerError.runtimeUnavailable(guidance)
+            }
+            throw RunnerError.runtimeUnavailable("Choose and install \(displayName) to launch \(game.platformSystem.displayName) games.")
+        }
+        let romURL = URL(fileURLWithPath: installation.installPath)
+        guard FileManager.default.fileExists(atPath: romURL.path) else {
+            throw RunnerError.missingExecutable("Game file not found at \(romURL.path).")
+        }
+
+        let appURL = URL(fileURLWithPath: appPath)
+        guard let binaryURL = SwitchRunner.resolveAppExecutable(in: appURL),
+              PathConfinement.isContained(binaryURL, inside: appURL) else {
+            throw RunnerError.runtimeUnavailable("\(displayName) appears to be incomplete. Reinstall it in Runtimes & Updates.")
+        }
+
+        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
+        let sessionID = UUID().uuidString.lowercased()
+        let env = try EnvironmentAllowlist.mergeEnvironment(
+            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
+            overrideEnv: override?.envVars ?? [:],
+            runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
+        )
+
+        var arguments: [String] = []
+        let spec = suggestion.launchSpec
+        if displayPolicy == .couchFullscreen, let flag = spec.fullscreenFlag {
+            arguments.append(flag)
+        } else if displayPolicy != .couchFullscreen, let flag = spec.windowedFlag {
+            arguments.append(flag)
+        }
+        switch spec.romStyle {
+        case .positional:
+            arguments.append(romURL.path)
+        case let .flagged(flag):
+            arguments.append(contentsOf: [flag, romURL.path])
+        }
+        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+
+        let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
+        let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
+
+        return LaunchPlan(
+            sessionID: sessionID,
+            gameID: game.id,
+            installationID: installation.id,
+            runnerID: id,
+            action: .spawnProcess(
+                executableURL: binaryURL,
+                arguments: arguments,
+                workingDirectory: romURL.deletingLastPathComponent(),
+                environment: env
+            ),
+            completionStrategy: .childProcess,
+            requestedDisplayPolicy: displayPolicy,
+            effectiveDisplayPolicy: resolvedDisplay.effective,
+            displayPolicySupport: resolvedDisplay.support,
+            displayPolicyNote: resolvedDisplay.note,
+            pinnedRuntimePath: source == .managed ? appPath : nil,
+            protectedSaveRoots: saveSpecs.map(\.path),
+            trackedExecutablePath: romURL.path
+        )
+    }
+
+    public func savePathSpecs(
+        for game: GameRecord,
+        installation: GameInstallation,
+        override: GameOverride?
+    ) async throws -> [SavePathSpec] {
+        var specs: [SavePathSpec] = []
+        if let rel = suggestion.launchSpec.defaultSaveSubpathRelativeToHome, !rel.isEmpty {
+            let path = homeDirectory.appendingPathComponent(rel, isDirectory: true).standardizedFileURL.path
+            specs.append(SavePathSpec(
+                rootID: "\(id.rawValue)-saves",
+                path: path,
+                isolation: .sharedDirectory,
+                note: suggestion.launchSpec.saveNote ?? "Shared \(displayName) save container."
+            ))
+        }
+        for custom in (override?.customSavePaths ?? []) where !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let expanded = CustomSavePathExpander.expand(custom)
+            specs.append(SavePathSpec(rootID: SaveRootIDGenerator.customRootID(expandedPath: expanded), path: expanded, isolation: .gameScoped))
+        }
+        return specs
+    }
+}
+
 // MARK: - Runner Registry
 
 public struct RunnerRegistry: Sendable {
@@ -1640,7 +1789,7 @@ public struct RunnerRegistry: Sendable {
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.profileStore = profileStore
-        let all: [any GameRunner] = [
+        let specialized: [any GameRunner] = [
             NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities, profileStore: profileStore),
             WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore),
             RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
@@ -1648,19 +1797,24 @@ public struct RunnerRegistry: Sendable {
             DolphinRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
             SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore),
         ]
-        self.runners = Dictionary(uniqueKeysWithValues: all.map { ($0.id, $0) })
+        let specializedIDs = Set(specialized.map(\.id))
+        let standalone: [any GameRunner] = EmulatorSuggestionCatalog.allSuggestions
+            .filter { !specializedIDs.contains($0.runnerID) }
+            .map { StandaloneEmulatorRunner(suggestion: $0, runtimeManager: runtimeManager, profileStore: profileStore) }
+        self.runners = Dictionary(uniqueKeysWithValues: (specialized + standalone).map { ($0.id, $0) })
     }
 
     public func runner(for id: RunnerID) -> (any GameRunner)? {
         runners[id]
     }
 
-    /// Resolves the appropriate runner for a logical game + selected installation + optional profile/override.
+    /// Resolves the appropriate runner for a logical game + selected installation + optional profile/override/system preference.
     public func resolveRunner(
         for game: GameRecord,
         installation: GameInstallation?,
         override: GameOverride?,
-        profile: CompatibilityProfile? = nil
+        profile: CompatibilityProfile? = nil,
+        preferredSystemRunnerID: RunnerID? = nil
     ) -> (any GameRunner)? {
         if let explicitID = override?.runnerID, let explicit = runners[explicitID] {
             return explicit
@@ -1676,13 +1830,12 @@ public struct RunnerRegistry: Sendable {
         if let profileRunnerID = effectiveProfile?.runnerID, let profRunner = runners[profileRunnerID] {
             return profRunner
         }
-        switch game.platformSystem {
-        case .macOS: return runners[.nativeMacOS]
-        case .windows: return runners[.windowsProton]
-        case .psp: return runners[.ppsspp]
-        case .gameCube, .wii: return runners[.dolphin]
-        case .nintendoSwitch: return runners[.switchMetal]
-        default: return runners[.retroArch]
+        if let preferredSystemRunnerID,
+           EmulatorSuggestionCatalog.isSupported(preferredSystemRunnerID, for: game.platformSystem),
+           let preferred = runners[preferredSystemRunnerID] {
+            return preferred
         }
+        let recommended = EmulatorSuggestionCatalog.recommendedRunnerID(for: game.platformSystem)
+        return runners[recommended] ?? runners[.retroArch]
     }
 }

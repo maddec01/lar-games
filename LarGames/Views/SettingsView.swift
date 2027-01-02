@@ -631,12 +631,17 @@ struct SettingsView: View {
     private var updatesPane: some View {
         Form {
             Section("Runtimes") {
-                Toggle(isOn: $appState.autoInstallMissingRuntimes) {
-                    Text("Install Missing Automatically")
-                    Text("Installs missing emulators and cores automatically in the background and when you click Play. When off, Play asks before downloading.")
+                LarActionRow(
+                    "Emulators",
+                    detail: "All emulators are optional Apple Silicon native suggestions chosen per console or game."
+                ) {
+                    Button("Browse Suggestions…") {
+                        appState.open(.runtimes)
+                        showMainWindow()
+                    }
                 }
                 LarActionRow(
-                    "Keep Emulators On",
+                    "Keep Runtimes On",
                     detail: appState.customRuntimesPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "This Mac"
                 ) {
                     if appState.paths.isUsingCustomRuntimesRoot {
@@ -649,7 +654,7 @@ struct SettingsView: View {
                         .disabled(!appState.canChangeRuntimeLocation)
                         .help(
                             appState.canChangeRuntimeLocation
-                                ? "New emulators and cores are installed there. Ones in the previous location aren’t moved or used."
+                                ? "New runtimes and cores are installed there. Ones in the previous location aren’t moved or used."
                                 : "Finish or cancel active runtime downloads before changing location."
                         )
                 }

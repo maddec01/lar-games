@@ -70,11 +70,14 @@ public enum DisplayPolicyEngine: Sendable {
         case (.nativeMacOS, .desktopWindow), (.nativeMacOS, .fullscreenWithMenuBar), (.nativeMacOS, .couchFullscreen):
             return .approximate
 
-        case (.switchMetal, .desktopWindow):
+        case (_, .couchFullscreen):
+            if let spec = EmulatorSuggestionCatalog.suggestion(for: runnerID)?.launchSpec,
+               spec.fullscreenFlag != nil {
+                return .supported
+            }
             return .approximate
-        case (.switchMetal, .couchFullscreen):
-            return .supported
-        case (.switchMetal, .fullscreenWithMenuBar):
+
+        case (_, .desktopWindow), (_, .fullscreenWithMenuBar):
             return .approximate
         }
     }
@@ -100,15 +103,23 @@ public enum DisplayPolicyEngine: Sendable {
         case (.nativeMacOS, _):
             effective = requested
             note = "Native macOS games manage their own display mode. Adjust window or fullscreen settings in-game if needed."
-        case (.switchMetal, .desktopWindow):
-            effective = .desktopWindow
-            note = "Opens in the Switch emulator's windowed mode."
-        case (.switchMetal, .fullscreenWithMenuBar):
-            effective = .desktopWindow
-            note = "Switch emulators support windowed or fullscreen modes; launching windowed so the macOS menu bar stays reachable."
-        default:
+        case (.retroArch, _), (.dolphin, _), (.ppsspp, _):
             effective = requested
             note = nil
+        default:
+            switch requested {
+            case .desktopWindow:
+                effective = .desktopWindow
+                note = "Opens in \(runnerID.displayName)'s windowed mode."
+            case .fullscreenWithMenuBar:
+                effective = .desktopWindow
+                note = "\(runnerID.displayName) manages its own window bounds; launching windowed so the macOS menu bar stays reachable."
+            case .couchFullscreen:
+                effective = .couchFullscreen
+                note = supportLevel == .supported
+                    ? nil
+                    : "\(runnerID.displayName) manages fullscreen inside its own settings."
+            }
         }
 
         return ResolvedDisplayPolicy(

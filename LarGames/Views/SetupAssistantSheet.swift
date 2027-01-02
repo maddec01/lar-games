@@ -4,10 +4,10 @@ import SwiftUI
 
 enum SetupPlayCategory: String, CaseIterable, Identifiable {
     case steam
-    case retroConsoles
-    case gameCubeWii
-    case psp
     case nintendoSwitch
+    case nintendoConsoles
+    case playStation
+    case segaXboxRetro
     case standaloneMac
 
     var id: String { rawValue }
@@ -15,10 +15,10 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .steam: return "Steam Games"
-        case .retroConsoles: return "Retro Consoles & Handhelds"
-        case .gameCubeWii: return "GameCube & Wii"
-        case .psp: return "PlayStation Portable"
         case .nintendoSwitch: return "Nintendo Switch (1 & 2)"
+        case .nintendoConsoles: return "Nintendo Consoles & Handhelds"
+        case .playStation: return "PlayStation & Handhelds"
+        case .segaXboxRetro: return "Sega, Xbox, Atari & Arcade"
         case .standaloneMac: return "Standalone macOS Games"
         }
     }
@@ -26,10 +26,10 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .steam: return "Mac and Windows Steam games via QR sign-in."
-        case .retroConsoles: return "NES, SNES, N64, Game Boy, GBA, DS, PlayStation, Sega, and Arcade."
-        case .gameCubeWii: return "Play GameCube and Wii games with Dolphin."
-        case .psp: return "Play PSP games with PPSSPP."
-        case .nintendoSwitch: return "Works with MacGlantine, Ryujinx, Eden, or Sudachi."
+        case .nintendoSwitch: return "Choose from MacGlantine (Switch 1 & 2), Ryubing, Lichii, or Eglantine."
+        case .nintendoConsoles: return "NES, SNES, N64, GameCube, Wii, Wii U, GB/GBC/GBA, DS, 3DS, and Virtual Boy."
+        case .playStation: return "PS1, PS2, PS3, PSP, and PS Vita with Apple Silicon native emulators."
+        case .segaXboxRetro: return "Genesis, Sega CD, 32X, Saturn, Dreamcast, Xbox, PC Engine, Atari, Neo Geo, and Arcade."
         case .standaloneMac: return "Mac .app games outside Steam."
         }
     }
@@ -37,10 +37,10 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .steam: return "cloud.fill"
-        case .retroConsoles: return "gamecontroller.fill"
-        case .gameCubeWii: return "opticaldisc.fill"
-        case .psp: return "dpad.fill"
         case .nintendoSwitch: return "rectangle.on.rectangle.angled"
+        case .nintendoConsoles: return "gamecontroller.fill"
+        case .playStation: return "dpad.fill"
+        case .segaXboxRetro: return "opticaldisc.fill"
         case .standaloneMac: return "desktopcomputer"
         }
     }
@@ -48,10 +48,10 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
     var targetSystems: Set<PlatformSystem> {
         switch self {
         case .steam: return [.macOS, .windows]
-        case .retroConsoles: return [.nes, .snes, .n64, .gameBoy, .gameBoyColor, .gameBoyAdvance, .nds, .psx, .genesis, .arcade]
-        case .gameCubeWii: return [.gameCube, .wii]
-        case .psp: return [.psp]
-        case .nintendoSwitch: return [.nintendoSwitch]
+        case .nintendoSwitch: return [.nintendoSwitch, .nintendoSwitch2]
+        case .nintendoConsoles: return [.nes, .snes, .n64, .gameCube, .wii, .wiiU, .gameBoy, .gameBoyColor, .gameBoyAdvance, .nds, .n3ds, .virtualBoy]
+        case .playStation: return [.psx, .ps2, .ps3, .psp, .psVita]
+        case .segaXboxRetro: return [.genesis, .segaCD, .sega32X, .saturn, .dreamcast, .masterSystem, .gameGear, .xbox, .pcEngine, .atari2600, .atari7800, .atariLynx, .neoGeo, .neoGeoPocket, .wonderSwan, .arcade]
         case .standaloneMac: return [.macOS]
         }
     }
@@ -64,7 +64,7 @@ struct SetupAssistantSheet: View {
     let onDismiss: () -> Void
 
     @State private var step: Int = 0
-    @State private var selectedCategories: Set<SetupPlayCategory> = [.steam, .retroConsoles]
+    @State private var selectedCategories: Set<SetupPlayCategory> = [.steam, .nintendoConsoles]
     @State private var showingSteamSheet = false
     @State private var showingRASheet = false
     @State private var ssUsername = ""
@@ -78,7 +78,7 @@ struct SetupAssistantSheet: View {
     @State private var portableVolumeWarning: String?
 
     private var wantsROMs: Bool {
-        !selectedCategories.intersection([.retroConsoles, .gameCubeWii, .psp, .nintendoSwitch]).isEmpty
+        !selectedCategories.intersection([.nintendoSwitch, .nintendoConsoles, .playStation, .segaXboxRetro]).isEmpty
     }
 
     var body: some View {
@@ -209,12 +209,20 @@ struct SetupAssistantSheet: View {
             if wantsROMs {
                 let count = appState.folders.count(where: { $0.kind == .roms })
                 LarActionRow(
-                    "Game Folder", detail: "Folders inside it named for a console, like gba, snes or psx, are recognized.",
+                    "Game Folder", detail: "Folders inside it named for a console, like gba, snes, ps2, switch, switch2, or wiiu, are recognized.",
                     systemImage: "folder.fill",
                     tag: count == 0
                         ? nil : LarTag(count == 1 ? "1 added" : "\(count) added", systemImage: "checkmark", tint: LarColor.success)
                 ) {
                     Button("Add Folder…") { pickFolder(kind: .roms) }
+                }
+                LarActionRow(
+                    "Apple Silicon Emulators",
+                    detail: "Emulators are optional suggestions, never bundled or auto-installed. When you play a console game, you choose which native emulator to use.",
+                    systemImage: "gamecontroller.fill",
+                    tag: LarTag("On Demand", tint: LarColor.accent)
+                ) {
+                    EmptyView()
                 }
                 LarActionRow(
                     "RetroAchievements", detail: "Optional. Earn achievements in classic games.", systemImage: "trophy.fill",
@@ -224,7 +232,6 @@ struct SetupAssistantSheet: View {
                 }
                 if appState.hasBundledScreenScraperDevCreds { screenScraper }
             }
-            if selectedCategories.contains(.nintendoSwitch) { switchEmulator }
             if selectedCategories.contains(.standaloneMac) {
                 LarActionRow("Mac Games", detail: "A folder of games that aren’t from Steam.", systemImage: "desktopcomputer") {
                     Button("Add Folder…") { pickFolder(kind: .standaloneApps) }
@@ -262,51 +269,16 @@ struct SetupAssistantSheet: View {
         }
     }
 
-    private var switchEmulator: some View {
-        let status = appState.runtimeSummaries.first(where: { $0.runnerID == .switchMetal })?.status
-        let isReady = status?.isReady ?? false
-        let name = status?.resolvedPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
-        let activeProgress = appState.activeRuntimeInstalls[RunnerID.switchMetal.rawValue]
-        return VStack(alignment: .leading, spacing: LarSpacing.standard) {
-            LarActionRow(
-                "Nintendo Switch (1 & 2)",
-                detail: isReady
-                    ? "\(name ?? "MacGlantine") is ready to launch Switch games."
-                    : "Lar Games installs MacGlantine automatically into your chosen runtime location when you finish setup, or uses Ryujinx, Eden, or Sudachi if installed.",
-                systemImage: "rectangle.on.rectangle.angled",
-                tag: isReady
-                    ? LarTag("Ready", systemImage: "checkmark", tint: LarColor.success)
-                    : LarTag("Installs Automatically", tint: LarColor.accent)
-            ) {
-                EmptyView()
-            }
-            if let activeProgress {
-                RuntimeProgressView(progress: activeProgress) {
-                    appState.cancelRuntimeInstall(id: RunnerID.switchMetal.rawValue)
-                }
-                .padding(.leading, 48)
-            }
-        }
-    }
-
     // MARK: - Display and storage
 
     private var displayAndFinishStep: some View {
         VStack(alignment: .leading, spacing: LarSpacing.spacious) {
             DisplayPolicyPicker(selection: $appState.globalDisplayPolicy)
             LarRowGroup(dividerInset: 64) {
-                LarActionRow(
-                    "Install What’s Missing", detail: "Gets the emulators and cores your games need in the background.",
-                    systemImage: "arrow.down.circle.fill"
-                ) {
-                    Toggle("Install What’s Missing", isOn: $appState.autoInstallMissingRuntimes)
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                }
                 VStack(alignment: .leading, spacing: LarSpacing.standard) {
                     let path = pendingCustomRuntimesPath.flatMap { $0.isEmpty ? nil : $0 }
                     LarActionRow(
-                        "Keep Emulators On", detail: path ?? "This Mac",
+                        "Keep Runtimes On", detail: path ?? "This Mac",
                         systemImage: path == nil ? "internaldrive.fill" : "externaldrive.fill"
                     ) {
                         if path != nil {
@@ -395,7 +367,6 @@ struct SetupAssistantSheet: View {
         let needsStorageUpdate = (chosenPortablePath != appState.customRuntimesPath)
             || shouldMoveVault
             || (vaultCurrentlyInChosenRoot && !alsoMoveSaveVaultToPortable)
-        let shouldAutoInstall = appState.autoInstallMissingRuntimes
 
         Task {
             var storageFailed = false
@@ -404,10 +375,11 @@ struct SetupAssistantSheet: View {
                     storageFailed = true
                 }
             }
-            if shouldAutoInstall && !storageFailed {
+            // Prepare Windows Steam tooling when Steam was selected; emulators are never auto-installed.
+            if wantsSteam && !storageFailed {
                 await appState.autoInstallMissingDependenciesInBackground(
-                    for: wantedSystems,
-                    includeWindowsSteam: wantsSteam
+                    for: wantedSystems.intersection([.macOS, .windows]),
+                    includeWindowsSteam: true
                 )
             }
         }
