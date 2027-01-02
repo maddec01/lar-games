@@ -229,6 +229,12 @@ final class AppState {
     var isSyncingSteamOwned: Bool = false
     var errorMessage: String?
     var isCouchModeActive: Bool = false
+    /// Games the user stopped from Lar Games, so a quick exit isn't reported as a problem.
+    private var stoppedGameIDs: Set<String> = []
+    /// Game waiting for the one-time question about Accessibility permission.
+    var windowControlPromptGame: LibraryGame?
+    let presentationSettings: PresentationSettings
+    let presentation: GamePresentationController
     var artworkAutomatedCacheBytes: Int64 = 0
     var artworkCustomOverrideBytes: Int64 = 0
     var unhydratedRemoteArtworkCount: Int = 0
@@ -452,6 +458,9 @@ final class AppState {
     }
 
     init(paths: LarGamesPaths? = nil, secretStore: (any SecretStore)? = nil) {
+        let presentationSettings = PresentationSettings(store: .standard)
+        self.presentationSettings = presentationSettings
+        self.presentation = GamePresentationController(settings: presentationSettings)
         let savedCustomRuntimesPath = UserDefaults.standard.string(forKey: Self.customRuntimesPathKey)
         let customRuntimesURL: URL? = savedCustomRuntimesPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
         let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(customRuntimesRoot: customRuntimesURL)
@@ -532,16 +541,12 @@ final class AppState {
         let rtManager = RuntimeManager(paths: resolvedPaths, hostCapabilities: hostCapabilities)
         self.runtimeManager = rtManager
         self.runtimeUpdateService = RuntimeUpdateService(runtimeManager: rtManager)
-        let registry = RunnerRegistry(
+        let registry = Self.makeRunnerRegistry(
             runtimeManager: rtManager,
             paths: resolvedPaths,
             hostCapabilities: hostCapabilities,
             profileStore: profileStore,
-            screenMetricsProvider: {
-                await MainActor.run {
-                    WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
-                }
-            }
+            presentationSettings: presentationSettings
         )
         self.runnerRegistry = registry
         self.savePathResolver = SavePathResolver(
@@ -617,6 +622,9 @@ final class AppState {
         previewSaveVaultStats: SaveVaultStats? = nil,
         previewSavePlans: [String: ResolvedSavePlan] = [:]
     ) {
+        let presentationSettings = PresentationSettings(store: nil)
+        self.presentationSettings = presentationSettings
+        self.presentation = GamePresentationController(settings: presentationSettings)
         self.paths = .defaultLocal()
         self.hostCapabilities = previewHostCapabilities
         let memStore = InMemorySecretStore(initial: previewSecrets)
@@ -709,6 +717,7 @@ final class AppState {
             }
         }
         await refreshActiveSessions()
+        presentation.recover(liveSessionIDs: Set(activeSessionsByGameID.values.map(\.sessionID)))
         await reloadFromDatabase()
         await refreshAchievementsFromDB()
         await refreshSaveVaultSummary()
@@ -1499,7 +1508,8 @@ final class AppState {
     func resolvedDisplayPolicy(for game: LibraryGame) -> ResolvedDisplayPolicy {
         DisplayPolicyEngine.resolve(
             requested: effectiveDisplayPolicy(for: game),
-            runnerID: resolvedRunnerID(for: game)
+            runnerID: resolvedRunnerID(for: game),
+            windowControl: presentationSettings.canControlWindows
         )
     }
 
@@ -1511,6 +1521,7 @@ final class AppState {
                 uniquingKeysWith: { existing, _ in existing }
             )
             pendingRecoveryLockedGameIDs = await sessionMonitor.pendingRecoveryLockedGameIDs()
+            presentation.update(activeSessions: live)
         }
         await refreshSharedLockedGameIDs()
     }
@@ -1566,6 +1577,10 @@ final class AppState {
         }
         guard let installation = preferredInstallation(for: libraryGame) else {
             return await presentInstallSheet(for: libraryGame)
+        }
+        if shouldAskForWindowControl(launching: libraryGame) {
+            windowControlPromptGame = libraryGame
+            return nil
         }
 
         // Reserve launch slot BEFORE the first `await` to eliminate double-click reentrancy races.
@@ -1990,6 +2005,8 @@ final class AppState {
         sessionMonitor: ProcessSessionMonitor
     ) async -> LaunchExecutionResult {
         if Task.isCancelled { return .cancelled }
+        presentation.prepare(game: libraryGame, cacheRoot: paths.artworkCacheDirectory)
+        defer { presentation.endPreparing() }
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
         let credentialHandoff: RunnerCredentialHandoff?
         if runner.id == .retroArch, let achievementsService {
@@ -2047,8 +2064,16 @@ final class AppState {
                     candidateExecutables: plan.candidateExecutables
                 )
             }
-            _ = try await sessionMonitor.launch(plan: plan)
+            stoppedGameIDs.remove(libraryGame.id)
+            presentation.begin(plan: plan, game: libraryGame, cacheRoot: paths.artworkCacheDirectory)
+            do {
+                _ = try await sessionMonitor.launch(plan: plan)
+            } catch {
+                presentation.launchFailed(sessionID: plan.sessionID)
+                throw error
+            }
             await refreshActiveSessions()
+            presentation.launched(sessionID: plan.sessionID)
             return .launched
         } catch let RunnerError.ambiguousExecutable(candidates) {
             return .needsExecutableSelection(AmbiguousExecutablePrompt(
@@ -2060,6 +2085,57 @@ final class AppState {
             return .cancelled
         } catch {
             return .failed(error.localizedDescription)
+        }
+    }
+
+    private static func makeRunnerRegistry(
+        runtimeManager: RuntimeManager,
+        paths: LarGamesPaths,
+        hostCapabilities: HostCapabilities,
+        profileStore: CompatibilityProfileStore,
+        presentationSettings: PresentationSettings
+    ) -> RunnerRegistry {
+        RunnerRegistry(
+            runtimeManager: runtimeManager,
+            paths: paths,
+            hostCapabilities: hostCapabilities,
+            profileStore: profileStore,
+            screenMetricsProvider: {
+                await MainActor.run {
+                    WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
+                }
+            },
+            windowControlProvider: {
+                await MainActor.run {
+                    presentationSettings.refreshPermission()
+                    return presentationSettings.canControlWindows
+                }
+            }
+        )
+    }
+
+    /// Asks once, before the first game that needs it. Never in Couch Mode, where a controller can't answer.
+    private func shouldAskForWindowControl(launching game: LibraryGame) -> Bool {
+        presentationSettings.refreshPermission()
+        let policy = effectiveDisplayPolicy(for: game)
+        // RetroArch places its own borderless window below the menu bar.
+        let needsNoHelp = policy == .desktopWindow
+            || (policy == .fullscreenWithMenuBar && resolvedRunnerID(for: game) == .retroArch)
+        return presentationSettings.windowControl
+            && !presentationSettings.isWindowControlGranted
+            && !presentationSettings.hasAskedForWindowControl
+            && !isCouchModeActive
+            && !needsNoHelp
+    }
+
+    /// Allowing opens the macOS prompt, so the game waits for the next Play. Declining starts it right away.
+    func answerWindowControlPrompt(for game: LibraryGame, allow: Bool) {
+        windowControlPromptGame = nil
+        presentationSettings.hasAskedForWindowControl = true
+        if allow {
+            WindowControlPermission.request()
+        } else {
+            Task { _ = await launchGame(game) }
         }
     }
 
@@ -2078,6 +2154,7 @@ final class AppState {
     }
 
     func stopGame(_ gameID: String) async {
+        stoppedGameIDs.insert(gameID)
         await sessionMonitor?.stopSession(gameID: gameID)
         await refreshActiveSessions()
     }
@@ -2951,16 +3028,12 @@ final class AppState {
 
         if let runtimeManager {
             await runtimeManager.updatePaths(newPaths)
-            let registry = RunnerRegistry(
+            let registry = Self.makeRunnerRegistry(
                 runtimeManager: runtimeManager,
                 paths: newPaths,
                 hostCapabilities: hostCapabilities,
                 profileStore: profileStore,
-                screenMetricsProvider: {
-                    await MainActor.run {
-                        WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
-                    }
-                }
+                presentationSettings: presentationSettings
             )
             self.runnerRegistry = registry
             self.savePathResolver = SavePathResolver(
@@ -3796,6 +3869,12 @@ final class AppState {
     }
 
     private func handleSessionFinished(_ session: PlaySessionRecord) async {
+        let showedWindow = presentation.ended(sessionID: session.id)
+        let wasStopped = stoppedGameIDs.remove(session.gameID) != nil
+        if !showedWindow, !wasStopped, session.durationSeconds < 30,
+           let title = games.first(where: { $0.id == session.gameID })?.game.title {
+            errorMessage = "\(title) closed before it opened. Try again, or check its settings in Game Options."
+        }
         await reloadFromDatabase()
         await capturePostExitSnapshot(for: session)
         if let updatedGame = games.first(where: { $0.id == session.gameID }) {

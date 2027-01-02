@@ -44,9 +44,9 @@ extension FocusedValues {
     @Entry var isMainWindow: Bool?
 }
 
-/// Takes the keyboard for Couch Mode. An AppKit responder, as SwiftUI's focus doesn't reliably leave the sidebar's list
+/// Takes the keyboard for what is laid over the pages, Couch Mode or a starting game. An AppKit responder, as SwiftUI's focus doesn't reliably leave the sidebar's list
 /// for a view laid over it. It takes the keyboard back from a button clicked or a sheet closed in the meantime.
-private struct CouchKeyboard: NSViewRepresentable {
+private struct WindowKeyboard: NSViewRepresentable {
     /// False while the view fades out, when the keyboard is the window's again.
     let isActive: @MainActor () -> Bool
     let onCommand: @MainActor (GamepadCommand) -> Void
@@ -104,6 +104,7 @@ struct MainWindowView: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var navigator = GridNavigator()
     @State private var couch = CouchModel()
+    @State private var couchFullScreen = CouchFullScreen()
     @State private var achievementFilters = AchievementsView.Filters()
     /// Counts presses of Return or A on a game's page, each of which presses its main action.
     @State private var confirmations = 0
@@ -118,6 +119,11 @@ struct MainWindowView: View {
         }
     }
 
+    /// A starting game takes over the window, whatever page it was started from.
+    private var isStartingGame: Bool { appState.presentation.launchScreen.isInMainWindow }
+    /// Something laid over the split view has the window to itself.
+    private var isCovered: Bool { appState.isCouchModeActive || isStartingGame }
+
     private var openGame: LibraryGame? { appState.openGameID.flatMap(appState.game(id:)) }
 
     var body: some View {
@@ -131,21 +137,32 @@ struct MainWindowView: View {
                 .navigationSubtitle(subtitle)
                 .toolbar { pageToolbar }
                 // A game's page is named by its hero and Couch Mode has no title bar; the window keeps the name.
-                .toolbar(removing: openGame != nil || appState.isCouchModeActive ? .title : nil)
-                .toolbarVisibility(appState.isCouchModeActive ? .hidden : .visible, for: .windowToolbar)
+                .toolbar(removing: openGame != nil || isCovered ? .title : nil)
+                .toolbarVisibility(isCovered ? .hidden : .visible, for: .windowToolbar)
         }
-        .disabled(appState.isCouchModeActive)
-        .accessibilityHidden(appState.isCouchModeActive)
+        .disabled(isCovered)
+        .accessibilityHidden(isCovered)
         .overlay {
             if appState.isCouchModeActive {
                 CouchModeView(appState: appState, gamepad: gamepad, model: couch, onExit: leaveCouchMode)
                     .ignoresSafeArea()
-                    .background(CouchKeyboard(isActive: { appState.isCouchModeActive }) { handle($0) })
+                    .background(WindowKeyboard(isActive: { appState.isCouchModeActive }) { handle($0) })
+                    .transition(.opacity)
+                    .accessibilityHidden(isStartingGame)
+            }
+        }
+        .overlay {
+            if isStartingGame {
+                GameLaunchScreen(model: appState.presentation.launchScreen)
+                    .background {
+                        // Couch Mode has the keyboard already and hands its commands on.
+                        if !appState.isCouchModeActive { WindowKeyboard(isActive: { isStartingGame }) { handle($0) } }
+                    }
                     .transition(.opacity)
             }
         }
         .larTransparentTitleBar(
-            isClear: openGame != nil || appState.isCouchModeActive || showsEmptyLibrary
+            isClear: openGame != nil || isCovered || showsEmptyLibrary
         )
         .defaultFocus($focus, .sidebar)
         .onKeyPress(phases: [.down, .repeat]) { press in
@@ -156,8 +173,16 @@ struct MainWindowView: View {
         .onChange(of: appState.openGameID) { _, id in
             if !appState.isCouchModeActive { focus = id == nil && !showsGrid ? .sidebar : .page }
         }
+        .onChange(of: isStartingGame) { _, isStarting in
+            if !isStarting, !appState.isCouchModeActive { focus = openGame != nil || showsGrid ? .page : .sidebar }
+        }
         .onChange(of: appState.selectedSection) { achievementFilters = .init() }
         .onChange(of: appState.isCouchModeActive) { _, isActive in
+            couchFullScreen.couchModeChanged(
+                isActive: isActive,
+                entersFullScreen: appState.presentationSettings.couchModeEntersFullScreen,
+                window: gamepad.mainWindow
+            )
             if isActive {
                 couch.enter(appState: appState)
             } else {
@@ -165,8 +190,9 @@ struct MainWindowView: View {
             }
         }
         .background(
-            MainWindowRegistrar(isCouchModeActive: appState.isCouchModeActive, isOverDarkPage: openGame != nil) {
+            MainWindowRegistrar(isCouchModeActive: appState.isCouchModeActive, isOverDarkPage: openGame != nil || isStartingGame) {
                 gamepad.mainWindow = $0
+                appState.presentation.mainWindow = $0
             }
         )
         .modifier(MainWindowSheets(appState: appState))
@@ -174,8 +200,12 @@ struct MainWindowView: View {
         .focusedSceneValue(\.isMainWindow, true)
         .task {
             gamepad.onCommand = { handle($0) }
-            gamepad.allowsAttachedSheet = { appState.activeLaunchPreparation != nil }
-            if appState.isCouchModeActive { couch.enter(appState: appState) }
+            gamepad.allowsAttachedSheet = { appState.visibleLaunchPreparation != nil }
+            if appState.hasCompletedOnboarding, appState.presentationSettings.startsInCouchMode {
+                appState.isCouchModeActive = true
+            } else if appState.isCouchModeActive {
+                couch.enter(appState: appState)
+            }
             await appState.bootstrap()
         }
         .onDisappear {
@@ -260,7 +290,11 @@ struct MainWindowView: View {
 
     @discardableResult
     private func handle(_ command: GamepadCommand) -> Bool {
-        if let preparation = appState.activeLaunchPreparation {
+        if isStartingGame {
+            if command == .back { appState.presentation.dismissStage() }
+            return true
+        }
+        if let preparation = appState.visibleLaunchPreparation {
             switch command {
             case .moveUp, .moveDown:
                 let options = preparation.availableEmulators
@@ -369,6 +403,22 @@ private struct MainWindowSheets: ViewModifier {
 
     func body(content: Content) -> some View {
         content
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                appState.presentationSettings.refreshPermission()
+            }
+            .alert(
+                "Let Lar Games arrange game windows?",
+                isPresented: Binding(
+                    get: { appState.windowControlPromptGame != nil },
+                    set: { if !$0 { appState.windowControlPromptGame = nil } }
+                ),
+                presenting: appState.windowControlPromptGame
+            ) { game in
+                Button("Continue") { appState.answerWindowControlPrompt(for: game, allow: true) }
+                Button("Not Now", role: .cancel) { appState.answerWindowControlPrompt(for: game, allow: false) }
+            } message: { _ in
+                Text("This is how every game opens in your display mode. macOS asks you to allow Lar Games under Accessibility, then press Play again. You can change this in Settings → Display.")
+            }
             .sheet(item: $appState.artworkPickerGame) { game in
                 ChangeArtworkSheet(appState: appState, libraryGame: game)
             }
@@ -385,7 +435,7 @@ private struct MainWindowSheets: ViewModifier {
                 InstallProgressSheet(appState: appState, context: context) { appState.activeInstallSheet = nil }
             }
             .sheet(item: Binding(
-                get: { appState.isCouchModeActive ? nil : appState.activeLaunchPreparation },
+                get: { appState.isCouchModeActive ? nil : appState.visibleLaunchPreparation },
                 set: { if $0 == nil, !appState.isCouchModeActive { appState.cancelLaunchPreparation() } }
             )) { preparation in
                 GameLaunchPreparationView(appState: appState, preparation: preparation)

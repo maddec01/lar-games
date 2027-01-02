@@ -1,21 +1,24 @@
 import LarGamesCore
 import SwiftUI
 
-/// The display modes side by side, each drawn as it looks on a Mac's screen.
+/// The display modes two by two, each drawn as it looks on a Mac's screen.
 struct DisplayPolicyPicker: View {
     @Binding var selection: DisplayPolicy
 
     var body: some View {
-        HStack(alignment: .top, spacing: LarSpacing.standard) {
-            ForEach(DisplayPolicy.allCases) { policy in
-                LarChoiceCard(title: policy.title, detail: policy.subtitle, isSelected: selection == policy) {
-                    selection = policy
-                } preview: {
-                    DisplayPolicyMockup(policy: policy).frame(height: 116)
-                }
-            }
+        Grid(horizontalSpacing: LarSpacing.standard, verticalSpacing: LarSpacing.standard) {
+            GridRow { card(.desktopWindow); card(.fullscreenWithMenuBar) }
+            GridRow { card(.couchFullscreen); card(.entireScreen) }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func card(_ policy: DisplayPolicy) -> some View {
+        LarChoiceCard(title: policy.title, detail: policy.subtitle, isSelected: selection == policy) {
+            selection = policy
+        } preview: {
+            DisplayPolicyMockup(policy: policy).frame(height: 116)
+        }
     }
 }
 
@@ -79,9 +82,18 @@ private struct DisplayPolicyMockup: View {
                     gameCanvas(badge: "Menu Bar Visible")
                 }
 
+            case .entireScreen:
+                ZStack(alignment: .top) {
+                    gameCanvas(badge: "Every Pixel")
+                    cameraNotch
+                }
+
             case .couchFullscreen:
                 ZStack(alignment: .bottom) {
-                    gameCanvas(badge: "Edge-to-Edge")
+                    VStack(spacing: 0) {
+                        Color.black.frame(height: 13).overlay(alignment: .top) { cameraNotch }
+                        gameCanvas(badge: "No Menu Bar")
+                    }
                     HStack(spacing: 8) {
                         controllerPill("A", label: "Play")
                         controllerPill("B", label: "Back")
@@ -96,6 +108,12 @@ private struct DisplayPolicyMockup: View {
                 }
             }
         }
+    }
+
+    private var cameraNotch: some View {
+        UnevenRoundedRectangle(bottomLeadingRadius: 4, bottomTrailingRadius: 4)
+            .fill(.black)
+            .frame(width: 34, height: 10)
     }
 
     private var menuBarStrip: some View {

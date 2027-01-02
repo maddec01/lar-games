@@ -23,9 +23,23 @@ final class WorkspaceSessionBridgeImpl: WorkspaceSessionBridge, @unchecked Senda
     }
 
     func openURL(_ url: URL) async -> Bool {
-        await MainActor.run {
+        if url.scheme == "steam", url.host() == "rungameid", PresentationSettings.isSeamlessLaunchEnabled,
+           await openQuietly(url) {
+            return true
+        }
+        return await MainActor.run {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    /// Hands a game to Steam without bringing Steam forward. `-silent` is Steam's own option for starting
+    /// without its window, and has no effect when Steam is already running.
+    private func openQuietly(_ url: URL) async -> Bool {
+        guard let handler = NSWorkspace.shared.urlForApplication(toOpen: url) else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.arguments = ["-silent"]
+        return (try? await NSWorkspace.shared.open([url], withApplicationAt: handler, configuration: config)) != nil
     }
 
     func openApplication(

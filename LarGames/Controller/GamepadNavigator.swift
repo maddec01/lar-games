@@ -213,6 +213,11 @@ final class GamepadNavigator {
     }
 
     private func emit(_ command: GamepadCommand) {
+        // While a game starts from a fullscreen library, the launch screen is a window of its own.
+        if NSApp.isActive, let stage = NSApp.keyWindow as? GameStageWindow {
+            if command == .back { stage.onCancel() }
+            return
+        }
         // Accept gamepad input ONLY when the app is active, the main library window is key
         // (never Settings, whose title follows the active tab), and either no sheet is attached
         // or the attached sheet explicitly handles controller commands.

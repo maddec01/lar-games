@@ -24,6 +24,7 @@ lar-games/
 │   ├── AppDelegate.swift            # Sparkle 2 SPUStandardUpdaterController, lifecycle
 │   ├── Brand/                       # Lar mark/lockup SwiftUI shapes matching lar-brand geometry
 │   ├── Controller/                  # GCController navigation (DualSense, Xbox, Nintendo)
+│   ├── Presentation/                # Window control, launch screen, Couch Mode fullscreen
 │   ├── DesignSystem/                # Spacing, metrics, semantic colors, motion, shared components and the floating
 │   │                                # sidebar pane, matching lar-apple's LarDesignSystem
 │   ├── State/                       # AppState, LibraryIndex (derived shelves), play state shared by every page
@@ -40,6 +41,7 @@ lar-games/
 │       │   ├── Persistence/         # Direct SQLite3 store, migrations, minimal sync hooks
 │       │   ├── Discovery/           # Read-only VDF/ACF parser, Steam, Standalone & ROM scanners
 │       │   ├── DisplayPolicy/       # DisplayPolicy + Runner × Mode capability matrix & translator
+│       │   ├── Presentation/        # Window planner, per-game menu bar preference, session process identity
 │       │   ├── Compatibility/       # Strict allowlisted bundled + user JSON compatibility profiles
 │       │   ├── Runtimes/            # Signed-bundle RuntimeCatalog, SHA-256 + codesign verify, zip-slip guard, rollback, local detection, update checker
 │       │   ├── Runners/             # GameRunner protocol + Native macOS, Windows Proton/FEX, RetroArch, PPSSPP, Dolphin, detection-only Switch
@@ -282,21 +284,39 @@ public protocol GameRunner: Sendable {
 
 Global display modes:
 1. **Desktop Window (`desktopWindow`)**: Standard resizable macOS window.
-2. **Fullscreen + Menu Bar (`fullscreenWithMenuBar`)**: Borderless/sized window filling the display frame below the macOS menu bar (`screen.frame` minus top menu bar height, distinct from `visibleFrame` which also excludes the Dock).
-3. **Couch Fullscreen (`couchFullscreen`)**: Edge-to-edge fullscreen built for gamepads and TVs.
+2. **Fullscreen + Menu Bar (`fullscreenWithMenuBar`)**: Fills the display frame below the macOS menu bar with no title bar (`screen.frame` minus top menu bar height, distinct from `visibleFrame` which also excludes the Dock).
+3. **Couch Fullscreen (`couchFullscreen`)**: macOS fullscreen with the menu bar hidden. macOS keeps it below the camera housing.
+4. **Entire Screen (`entireScreen`)**: the full panel, including beside the camera housing. Only a game that draws its own borderless window can do this.
 
 Honest capability matrix (every `Fullscreen + Menu Bar` entry remains `Approximate` until live verification in PR 4 confirms the macOS menu bar stays visible and interactive):
 
-| Runner | Desktop Window | Fullscreen + Menu Bar | Couch Fullscreen |
-| --- | --- | --- | --- |
-| **RetroArch** | Supported (`video_fullscreen="false"`, `video_window_show_decorations="true"`) | Supported (live-verified borderless below menu bar via `video_fullscreen="false"`, `video_window_show_decorations="false"`, `video_window_custom_size_enable="true"`, and explicit `video_windowed_position_*`) | Supported (`video_fullscreen="true"`, `video_windowed_fullscreen="true"`) |
-| **Dolphin** | Supported (`Fullscreen=False`, `RenderToMain=False`, `RenderWindowAutoSize=False`, `1280×720`) | Approximate (sized windowed frame below menu bar via `RenderToMain=False`, `RenderWindowAutoSize=False`, and `RenderWindowXPos`/`YPos`/`Width`/`Height`) | Supported (`Fullscreen=True`, `RenderToMain=False`) |
-| **PPSSPP** | Supported (`--windowed` + `--appendconfig=<path>` `1280×720`) | Approximate (live-verified sized desktop window below menu bar via `--windowed` + `--appendconfig=<path>` `WindowX`/`Y`/`Width`/`Height`; note PPSSPP 2.x may persist window bounds in its `ppsspp.ini`) | Supported (`--fullscreen` + `--appendconfig=<path>`) |
-| **Windows Proton/FEX** | Approximate (games control their own windowing inside the ARM64 Wine runtime) | Approximate (games manage their own borderless/windowed presentation inside the ARM64 Wine runtime; configure in-game) | Approximate (games manage their own fullscreen presentation inside the ARM64 Wine runtime; configure in-game) |
-| **Native macOS** | Approximate (native macOS apps control their own windowing) | Approximate (native macOS apps control their own windowing; configure in-game) | Approximate (native macOS apps control their own fullscreen mode; toggle in-game) |
-| **Switch (MacGlantine / detected)** | Approximate (launches without `--fullscreen`) | Approximate (launches windowed so the menu bar stays reachable) | Supported (`--fullscreen`) |
+| Runner | Desktop Window | Fullscreen + Menu Bar | Couch Fullscreen | Entire Screen |
+| --- | --- | --- | --- | --- |
+| **RetroArch** | Supported (`video_fullscreen="false"`, `video_window_show_decorations="true"`) | Supported (live-verified borderless below menu bar via `video_fullscreen="false"`, `video_window_show_decorations="false"`, `video_window_custom_size_enable="true"`, and explicit `video_windowed_position_*`) | Supported (`video_fullscreen="true"`, `video_windowed_fullscreen="true"`) | Approximate (falls back to fullscreen below the camera) |
+| **Dolphin** | Supported (`Fullscreen=False`, `RenderToMain=False`, `RenderWindowAutoSize=False`, `1280×720`) | Approximate (sized windowed frame below menu bar via `RenderToMain=False`, `RenderWindowAutoSize=False`, and `RenderWindowXPos`/`YPos`/`Width`/`Height`) | Supported (`Fullscreen=True`, `RenderToMain=False`) | Approximate (falls back to fullscreen below the camera) |
+| **PPSSPP** | Supported (`--windowed` + `--appendconfig=<path>` `1280×720`) | Approximate (live-verified sized desktop window below menu bar via `--windowed` + `--appendconfig=<path>` `WindowX`/`Y`/`Width`/`Height`; note PPSSPP 2.x may persist window bounds in its `ppsspp.ini`) | Supported (`--fullscreen` + `--appendconfig=<path>`) | Supported (live-verified `--fullscreen` with `SDL_VIDEO_MAC_FULLSCREEN_SPACES=0`) |
+| **Windows Proton/FEX** | Approximate (games control their own windowing inside the ARM64 Wine runtime) | Approximate (games manage their own borderless/windowed presentation inside the ARM64 Wine runtime; configure in-game) | Approximate (games manage their own fullscreen presentation inside the ARM64 Wine runtime; configure in-game) | Approximate (live-verified for borderless windows; others fall back to fullscreen below the camera) |
+| **Native macOS** | Approximate (native macOS apps control their own windowing) | Approximate (native macOS apps control their own windowing; configure in-game) | Approximate (native macOS apps control their own fullscreen mode; toggle in-game) | Approximate (SDL games started directly receive `SDL_VIDEO_MAC_FULLSCREEN_SPACES=0`; others fall back) |
+| **Switch (MacGlantine / detected)** | Approximate (launches without `--fullscreen`) | Approximate (launches windowed so the menu bar stays reachable) | Supported (`--fullscreen`) | Approximate (falls back to fullscreen below the camera) |
+| **Standalone emulators** | Approximate (launches with the emulator's windowed flag, if it has one) | Approximate (launches windowed so the menu bar stays reachable) | Supported with a fullscreen flag in `EmulatorSuggestionCatalog`, otherwise Approximate | Approximate (falls back to fullscreen below the camera) |
 
-`LaunchPlan` returns `requestedDisplayPolicy`, `effectiveDisplayPolicy`, `displayPolicySupport`, and a concise `displayPolicyNote`. Settings displays **interactive visual previews** of all three modes on a Mac display, and the Game Detail view transparently surfaces any runner approximation/fallback before launch.
+This table describes launch settings alone. With window control on, RetroArch, Dolphin, Switch, and standalone emulators start in a window for Couch Fullscreen and Entire Screen, and Lar Games takes them fullscreen as described below.
+
+`LaunchPlan` returns `requestedDisplayPolicy`, `effectiveDisplayPolicy`, `displayPolicySupport`, and a concise `displayPolicyNote`. Settings displays **interactive visual previews** of all four modes on a Mac display, and the Game Detail view transparently surfaces any runner approximation/fallback before launch.
+
+#### Window Control & the Launch Screen
+
+`LarGames/Presentation/` owns the on-screen side of a session; its decisions live in `LarGamesCore/Presentation/` as pure, tested code. Only public APIs are used.
+
+- **`GameWindowPlanner`** maps (mode, window, display) to one action. All fullscreen modes use macOS's own fullscreen, the only public way to remove another app's title bar: AppKit will not let a titled window sit under the menu bar. Windows without fullscreen are resized, or centered when their size is fixed. Desktop Window leaves a game alone unless its window hangs off the display. A window is never resized *before* fullscreen, because Wine keeps the earlier client size and leaves a black band.
+- **`FullscreenMenuBarPreference`** sets `AppleMenuBarVisibleInFullscreen` in the game's own preference domain (`org.winehq.wine` for Windows games, and the executable's name for apps without a bundle identifier, such as Hades), the per-app form of the System Settings menu bar option. It writes only when the value would differ, journals the earlier value first, restores it when the session ends, and undoes crashes at the next start. It is used only with window control: an emulator that enters fullscreen by itself before it is active can leave its menu and title bars stuck open.
+- **`GameProcessIdentity`** recognises a session's processes by PID, bundle ID, the inherited `LAR_SESSION_ID`, or the Steam install folder.
+- **`GameStage`** shows the launch screen in the main window (`MainWindowView` overlays `GameLaunchScreen`). That window floats while it hides at least 85% of the game's, so a small window is arranged out of sight; a larger one takes over at once. A fullscreen library is on a Space of its own, so there the same view covers the display in a borderless window, which also serves as the black backdrop. Windows under 320×200 points never count as the game; one that is alone for 2.5 seconds is treated as a message box and brought to the front. A first window under 640×480 may be a placeholder and gets 1.5 seconds to grow.
+- **Returning to a fullscreen library** waits under black until the game's Space has closed. macOS can otherwise leave the library's window on the desktop while still calling it fullscreen; that state is detected and repaired by leaving and entering fullscreen again.
+- **`GamePresentationController`** samples the window list every 200 ms only in bounded bursts: while a game starts (up to 3 minutes), for 6 seconds after its window is arranged, and for 5 seconds after an Accessibility or `NSWorkspace` event reports a change. Nothing runs during play or while idle.
+- **`WinePrefixPreparer`** (`Runners/`) finishes a game's Windows setup before the game starts. Wine marks a new prefix as done before it copies the 32-bit system files, so closing a game in those first seconds used to leave it unable to start again. Half-finished setups are detected and repaired in place; saves are kept.
+- **RetroArch per-core settings:** core overrides (`.cfg`), options (`.opt`), and shader presets are copied into the session config, without the keys Lar Games manages or any save locations.
+- **Limits:** `explorer /desktop=` is ignored by the current Windows runtime's Mac driver, so games cannot be contained in a fixed virtual desktop. Render resolution stays under each game's control.
 
 ---
 

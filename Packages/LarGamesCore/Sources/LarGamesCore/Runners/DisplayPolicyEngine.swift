@@ -51,6 +51,13 @@ public struct ResolvedDisplayPolicy: Sendable, Equatable {
 public enum DisplayPolicyEngine: Sendable {
     public static func support(for policy: DisplayPolicy, runnerID: RunnerID) -> DisplayPolicySupport {
         switch (runnerID, policy) {
+        // macOS keeps its own fullscreen below the camera, so covering it is up to each game.
+        // PPSSPP does it through SDL; the other runners fall back to fullscreen below the camera.
+        case (.ppsspp, .entireScreen):
+            return .supported
+        case (_, .entireScreen):
+            return .approximate
+
         case (.retroArch, .desktopWindow), (.retroArch, .fullscreenWithMenuBar), (.retroArch, .couchFullscreen):
             return .supported
 
@@ -82,27 +89,52 @@ public enum DisplayPolicyEngine: Sendable {
         }
     }
 
-    public static func resolve(requested: DisplayPolicy, runnerID: RunnerID) -> ResolvedDisplayPolicy {
+    /// - Parameter windowControl: `true` when Lar Games may arrange game windows through Accessibility.
+    public static func resolve(
+        requested: DisplayPolicy,
+        runnerID: RunnerID,
+        windowControl: Bool = false
+    ) -> ResolvedDisplayPolicy {
         let supportLevel = support(for: requested, runnerID: runnerID)
         let note: String?
         let effective: DisplayPolicy
 
         switch (runnerID, requested) {
+        case (.ppsspp, .entireScreen):
+            effective = .entireScreen
+            note = nil
+        case (.windowsProton, .entireScreen):
+            effective = .entireScreen
+            note = "Choose Borderless or Fullscreen in the game's own settings to cover the area beside the camera. Otherwise the picture sits below it."
+        case (.nativeMacOS, .entireScreen):
+            effective = .entireScreen
+            note = "Some Mac games can't draw beside the camera. Those open in fullscreen just below it."
+        case (_, .entireScreen):
+            effective = .couchFullscreen
+            note = "This emulator can't draw beside the camera, so the picture sits below it."
         case (.retroArch, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
             note = nil
-        case (.dolphin, .fullscreenWithMenuBar):
+        case (.dolphin, .fullscreenWithMenuBar), (.ppsspp, .fullscreenWithMenuBar):
             effective = .fullscreenWithMenuBar
-            note = "Opens a desktop window sized to fill the screen below the macOS menu bar."
-        case (.ppsspp, .fullscreenWithMenuBar):
-            effective = .fullscreenWithMenuBar
-            note = "Opens a desktop window sized to fill the screen below the macOS menu bar."
+            note = windowControl
+                ? "Opens in fullscreen with the macOS menu bar kept visible."
+                : "Opens a desktop window sized to fill the screen below the macOS menu bar."
+        case (.windowsProton, .fullscreenWithMenuBar):
+            effective = requested
+            note = windowControl
+                ? "Choose Windowed in the game's own settings. Lar Games then fills the screen below the menu bar."
+                : "Windows games manage their own display mode. Adjust windowed or fullscreen settings in-game if needed."
         case (.windowsProton, _):
             effective = requested
-            note = "Windows games manage their own display mode. Adjust windowed or fullscreen settings in-game if needed."
+            note = windowControl
+                ? "Lar Games arranges the game's window. A few games still choose their own size."
+                : "Windows games manage their own display mode. Adjust windowed or fullscreen settings in-game if needed."
         case (.nativeMacOS, _):
             effective = requested
-            note = "Native macOS games manage their own display mode. Adjust window or fullscreen settings in-game if needed."
+            note = windowControl
+                ? "Lar Games arranges the game's window. A few games still choose their own size."
+                : "Native macOS games manage their own display mode. Adjust window or fullscreen settings in-game if needed."
         case (.retroArch, _), (.dolphin, _), (.ppsspp, _):
             effective = requested
             note = nil
@@ -112,11 +144,13 @@ public enum DisplayPolicyEngine: Sendable {
                 effective = .desktopWindow
                 note = "Opens in \(runnerID.displayName)'s windowed mode."
             case .fullscreenWithMenuBar:
-                effective = .desktopWindow
-                note = "\(runnerID.displayName) manages its own window bounds; launching windowed so the macOS menu bar stays reachable."
-            case .couchFullscreen:
+                effective = windowControl ? .fullscreenWithMenuBar : .desktopWindow
+                note = windowControl
+                    ? "Opens in fullscreen with the macOS menu bar kept visible."
+                    : "\(runnerID.displayName) manages its own window bounds; launching windowed so the macOS menu bar stays reachable."
+            case .couchFullscreen, .entireScreen:
                 effective = .couchFullscreen
-                note = supportLevel == .supported
+                note = supportLevel == .supported || windowControl
                     ? nil
                     : "\(runnerID.displayName) manages fullscreen inside its own settings."
             }
@@ -128,5 +162,25 @@ public enum DisplayPolicyEngine: Sendable {
             support: supportLevel,
             note: note
         )
+    }
+}
+
+extension DisplayPolicy {
+    /// `true` for modes that ask an emulator to start in its own fullscreen.
+    var startsFullscreen: Bool {
+        self == .couchFullscreen || self == .entireScreen
+    }
+
+    /// How an emulator should start. With window control it opens in a window and Lar Games takes it
+    /// fullscreen: entering fullscreen during startup, before the app is active, can leave the menu bar and
+    /// title bar stuck open.
+    func startPolicy(windowControl: Bool) -> DisplayPolicy {
+        windowControl && startsFullscreen ? .desktopWindow : self
+    }
+
+    /// SDL's documented switch from a fullscreen Space, which stays below the camera, to a window that
+    /// covers the whole display.
+    var sdlEnvironment: [String: String] {
+        self == .entireScreen ? ["SDL_VIDEO_MAC_FULLSCREEN_SPACES": "0"] : [:]
     }
 }
