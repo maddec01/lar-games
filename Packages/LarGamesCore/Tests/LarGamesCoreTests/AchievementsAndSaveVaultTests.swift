@@ -740,7 +740,7 @@ struct AchievementsAndSaveVaultTests {
 
         let promotedGames = try await repo.fetchLibraryGames()
         let snesGame = try #require(promotedGames.first { $0.game.title == "Super Metroid" })
-        let rtManager = RuntimeManager(paths: paths, applicationsDirectory: fakeApps)
+        let rtManager = RuntimeManager(paths: paths, applicationsDirectory: fakeApps, retroArchCoresDirectory: raCoresDir)
         let raRunner = RetroArchRunner(runtimeManager: rtManager, paths: paths, userConfigDirectory: userRARoot)
         let handoff = await service.buildRetroArchCredentialHandoff(hardcoreEnabled: true)
         let hostileOverride = GameOverride(

@@ -6,9 +6,13 @@ import SwiftUI
 /// native emulator suggestions per console.
 struct RuntimesView: View {
     @Bindable var appState: AppState
+    @Environment(\.openWindow) private var openWindow
     @State private var feedbackMessage: String?
-    @State private var pendingUninstallTarget: (id: String, name: String)?
+    @State private var pendingUninstallTarget: (id: String, name: String, hasManagedData: Bool)?
+    @State private var pendingRemoveDataTarget: (id: String, name: String)?
     @State private var pendingReinstallTarget: (id: String, name: String)?
+    @State private var pendingApplyConfigTarget: (id: String, name: String, dataPath: String)?
+    @State private var expandedConfigRuntimeIDs: Set<String> = []
     @State private var isUpdatingAll = false
     @State private var selectedConsoleFilter: PlatformSystem? = nil
 
@@ -271,10 +275,25 @@ struct RuntimesView: View {
             titleVisibility: .visible
         ) {
             if let target = pendingUninstallTarget {
-                Button("Uninstall", role: .destructive) {
-                    pendingUninstallTarget = nil
-                    Task {
-                        feedbackMessage = await appState.uninstallRuntime(id: target.id)
+                if target.hasManagedData {
+                    Button("Uninstall Runtime Only", role: .destructive) {
+                        pendingUninstallTarget = nil
+                        Task {
+                            feedbackMessage = await appState.uninstallRuntime(id: target.id, removeManagedData: false)
+                        }
+                    }
+                    Button("Uninstall & Remove All Data", role: .destructive) {
+                        pendingUninstallTarget = nil
+                        Task {
+                            feedbackMessage = await appState.uninstallRuntime(id: target.id, removeManagedData: true)
+                        }
+                    }
+                } else {
+                    Button("Uninstall", role: .destructive) {
+                        pendingUninstallTarget = nil
+                        Task {
+                            feedbackMessage = await appState.uninstallRuntime(id: target.id, removeManagedData: false)
+                        }
                     }
                 }
             }
@@ -282,9 +301,57 @@ struct RuntimesView: View {
                 pendingUninstallTarget = nil
             }
         } message: {
-            Text(appState.paths.isUsingCustomRuntimesRoot
-                 ? "Removes only the copy managed by Lar Games in your chosen runtime location. Apps in /Applications, ROMs, and saves aren't affected."
-                 : "Removes only the copy managed by Lar Games. Apps in /Applications, ROMs, and saves aren't affected.")
+            if pendingUninstallTarget?.hasManagedData == true {
+                Text("Uninstall Runtime Only keeps your managed configs and in-game saves. Uninstall & Remove All Data permanently deletes this emulator’s managed config and in-game saves inside EmulatorData (RetroArch’s shared Cores folder, /Applications apps, and Save Vault snapshots aren’t deleted).")
+            } else {
+                Text("Removes only the copy managed by Lar Games in your App Storage Location. Apps in /Applications, ROMs, and saves aren’t affected.")
+            }
+        }
+        .confirmationDialog(
+            "Remove Managed Data for \(pendingRemoveDataTarget?.name ?? "Runtime")?",
+            isPresented: Binding(
+                get: { pendingRemoveDataTarget != nil },
+                set: { if !$0 { pendingRemoveDataTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingRemoveDataTarget {
+                Button("Remove Managed Data", role: .destructive) {
+                    pendingRemoveDataTarget = nil
+                    Task {
+                        feedbackMessage = await appState.removeOrphanedManagedRuntimeData(id: target.id)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemoveDataTarget = nil
+            }
+        } message: {
+            Text("Permanently deletes this emulator’s managed configs and in-game saves inside EmulatorData. Save Vault snapshots aren’t affected.")
+        }
+        .confirmationDialog(
+            "Apply Lar Games Configuration to \(pendingApplyConfigTarget?.name ?? "Emulator")?",
+            isPresented: Binding(
+                get: { pendingApplyConfigTarget != nil },
+                set: { if !$0 { pendingApplyConfigTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingApplyConfigTarget {
+                Button("Apply Isolated Config") {
+                    pendingApplyConfigTarget = nil
+                    Task {
+                        feedbackMessage = await appState.reapplyRuntimeConfiguration(id: target.id)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingApplyConfigTarget = nil
+            }
+        } message: {
+            if let target = pendingApplyConfigTarget {
+                Text("Creates an isolated profile at \(target.dataPath) so future configs and saves stay inside your App Storage Location. Your existing macOS saves won’t be deleted, though \(target.name) will start using the new isolated folder.")
+            }
         }
         .confirmationDialog(
             "Reinstall \(pendingReinstallTarget?.name ?? "Runtime")?",
@@ -385,58 +452,218 @@ struct RuntimesView: View {
     private func row(_ item: Item, consoleContext: PlatformSystem? = nil) -> some View {
         let update = appState.runtimeUpdatesByID[item.id]
         let progress = appState.activeRuntimeInstalls[item.id]
-        return HStack(spacing: LarSpacing.standard) {
-            LarIconTile(systemImage: item.symbol, tint: item.status.isReady ? LarColor.accent : .secondary)
-            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
-                HStack(spacing: LarSpacing.related) {
-                    Text(item.name).font(.callout.weight(.semibold)).larSingleLine()
-                    if item.isRecommended {
-                        LarTag("Recommended", tint: LarColor.accent)
+        let configReport = appState.runtimeConfigurationsByID[item.id]
+        let isExpanded = expandedConfigRuntimeIDs.contains(item.id)
+
+        return VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            HStack(spacing: LarSpacing.standard) {
+                LarIconTile(systemImage: item.symbol, tint: item.status.isReady ? LarColor.accent : .secondary)
+                VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                    HStack(spacing: LarSpacing.related) {
+                        Text(item.name).font(.callout.weight(.semibold)).larSingleLine()
+                        if item.isRecommended {
+                            LarTag("Recommended", tint: LarColor.accent)
+                        }
+                        if item.isSystemDefault, consoleContext != nil {
+                            LarTag("Default", tint: LarColor.success)
+                        }
+                        if let scope = item.scopeTag {
+                            LarTag(scope)
+                        }
+                        primaryRowTag(item: item, update: update, progress: progress)
+                        if let configReport, item.status.isReady {
+                            configStatusTag(configReport)
+                        }
                     }
-                    if item.isSystemDefault, consoleContext != nil {
-                        LarTag("Default", tint: LarColor.success)
+                    if let progress {
+                        RuntimeProgressView(progress: progress) {
+                            appState.cancelRuntimeInstall(id: item.id)
+                            feedbackMessage = "Cancelled \(progress.displayName)."
+                        }
+                        .padding(.top, LarSpacing.compact)
+                    } else {
+                        Text(metadataLine(item, update: update))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !item.isBuiltIn, let path = item.status.resolvedPath {
+                            Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(path)
+                        }
                     }
-                    if let scope = item.scopeTag {
-                        LarTag(scope)
-                    }
-                    primaryRowTag(item: item, update: update, progress: progress)
                 }
-                if let progress {
-                    RuntimeProgressView(progress: progress) {
-                        appState.cancelRuntimeInstall(id: item.id)
-                        feedbackMessage = "Cancelled \(progress.displayName)."
-                    }
-                    .padding(.top, LarSpacing.compact)
-                } else {
-                    Text(metadataLine(item, update: update))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if !item.isBuiltIn, let path = item.status.resolvedPath {
-                        Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(path)
+                Spacer(minLength: LarSpacing.standard)
+                if progress == nil {
+                    HStack(spacing: LarSpacing.related) {
+                        if configReport != nil {
+                            Button {
+                                withAnimation(LarMotion.quick) {
+                                    if isExpanded {
+                                        expandedConfigRuntimeIDs.remove(item.id)
+                                    } else {
+                                        expandedConfigRuntimeIDs.insert(item.id)
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    isExpanded ? "Hide Config" : "Config",
+                                    systemImage: isExpanded ? "chevron.up" : "slider.horizontal.3"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("Show configuration applied by Lar Games for \(item.name)")
+                        }
+                        if let consoleContext, let rid = item.runnerID, !item.isSystemDefault {
+                            Button("Set Default") {
+                                appState.setPreferredEmulator(rid, for: consoleContext)
+                                feedbackMessage = "\(item.name) is now the default for \(consoleContext.displayName)."
+                            }
+                            .controlSize(.small)
+                        }
+                        mainAction(item, update: update)
+                        if !item.isBuiltIn { moreMenu(item, configReport: configReport) }
                     }
                 }
             }
-            Spacer(minLength: LarSpacing.standard)
-            if progress == nil {
-                HStack(spacing: LarSpacing.related) {
-                    if let consoleContext, let rid = item.runnerID, !item.isSystemDefault {
-                        Button("Set Default") {
-                            appState.setPreferredEmulator(rid, for: consoleContext)
-                            feedbackMessage = "\(item.name) is now the default for \(consoleContext.displayName)."
+
+            if isExpanded, let configReport {
+                configurationDetailsPanel(item: item, report: configReport)
+                    .padding(.leading, 48)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func configStatusTag(_ report: RuntimeConfigurationReport) -> some View {
+        if report.needsReconfiguration {
+            LarTag("Config Outdated", tint: LarColor.warning)
+        } else if report.isConfiguredOnDisk {
+            LarTag("Configured", tint: LarColor.success)
+        } else if report.storageIsolation != .appManaged {
+            LarTag("Using Emulator Defaults", tint: .secondary)
+        }
+    }
+
+    private func configurationDetailsPanel(item: Item, report: RuntimeConfigurationReport) -> some View {
+        VStack(alignment: .leading, spacing: LarSpacing.related) {
+            HStack(spacing: LarSpacing.related) {
+                LarTag(
+                    report.storageIsolation.badgeTitle,
+                    tint: report.storageIsolation == .appManaged ? .secondary : LarColor.accent
+                )
+                if let last = report.lastConfiguredAt {
+                    Text("Configured \(last.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else if !item.status.isReady {
+                    Text("Applied automatically on install")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: LarSpacing.related)
+                if item.status.isReady && report.storageIsolation != .appManaged {
+                    Button(report.isConfiguredOnDisk ? "Reapply Config" : "Apply Isolated Config…") {
+                        if report.isConfiguredOnDisk {
+                            Task { feedbackMessage = await appState.reapplyRuntimeConfiguration(id: item.id) }
+                        } else {
+                            let pathLabel = report.dataDirectory.map(ConfigFileWriter.displayPath) ?? "EmulatorData"
+                            pendingApplyConfigTarget = (id: item.id, name: item.name, dataPath: pathLabel)
                         }
-                        .controlSize(.small)
                     }
-                    mainAction(item, update: update)
-                    if !item.isBuiltIn { moreMenu(item) }
+                    .controlSize(.mini)
+                    .disabled(appState.isChangingRuntimeLocation)
+                }
+                if let dataDir = report.dataDirectory, report.dataDirectoryExists {
+                    Button("Show Data Folder") {
+                        NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: dataDir.path)
+                    }
+                    .controlSize(.mini)
+                    if !item.status.isReady
+                        && report.storageIsolation != .appManaged
+                        && item.reinstallableID != "proton-arm64"
+                        && item.reinstallableID != "depotdownloader-arm64" {
+                        Button("Remove Data…", role: .destructive) {
+                            pendingRemoveDataTarget = (id: item.id, name: item.name)
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+            }
+
+            if let configError = report.lastError {
+                Text("Configuration error: \(configError)")
+                    .font(.caption)
+                    .foregroundStyle(LarColor.critical)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(report.storageIsolationNote)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: LarSpacing.compact) {
+                ForEach(report.settings) { setting in
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(alignment: .firstTextBaseline, spacing: LarSpacing.related) {
+                            Text(setting.label)
+                                .font(.caption.weight(.semibold))
+                            Text(verbatim: setting.value)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(setting.value)
+                            Spacer(minLength: LarSpacing.compact)
+                            if let appSource = setting.influencedByAppSetting {
+                                LarTag("From \(appSource)", tint: LarColor.accent)
+                            }
+                        }
+                        Text(setting.detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+
+            if !report.configFilePaths.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Managed Config Files")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(report.configFilePaths, id: \.self) { filePath in
+                        HStack(spacing: LarSpacing.related) {
+                            Text(verbatim: (filePath as NSString).abbreviatingWithTildeInPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(filePath)
+                            if report.existingConfigFilePaths.contains(filePath) {
+                                Button("Reveal") {
+                                    NSWorkspace.shared.selectFile(filePath, inFileViewerRootedAtPath: "")
+                                }
+                                .buttonStyle(.link)
+                                .controlSize(.mini)
+                            }
+                        }
+                    }
                 }
             }
         }
+        .padding(LarSpacing.standard)
+        .background(
+            RoundedRectangle(cornerRadius: LarMetrics.cardCornerRadius, style: .continuous)
+                .fill(LarColor.surface)
+        )
     }
 
     @ViewBuilder
@@ -541,11 +768,32 @@ struct RuntimesView: View {
     }
 
     @ViewBuilder
-    private func moreMenu(_ item: Item) -> some View {
+    private func moreMenu(_ item: Item, configReport: RuntimeConfigurationReport?) -> some View {
         let path = item.status.resolvedPath
         let isManaged = item.status.isManaged && item.reinstallableID != nil
-        if path != nil || isManaged || item.rollbackID != nil || item.releasesPageURL != nil {
+        let canApplyConfig = item.status.isReady && configReport != nil && configReport?.storageIsolation != .appManaged
+        let hasManagedData: Bool = {
+            guard let report = configReport,
+                  report.dataDirectoryExists,
+                  report.storageIsolation != .appManaged,
+                  item.reinstallableID != "proton-arm64",
+                  item.reinstallableID != "depotdownloader-arm64"
+            else { return false }
+            return true
+        }()
+        if path != nil || isManaged || item.rollbackID != nil || item.releasesPageURL != nil || canApplyConfig || hasManagedData {
             Menu("More", systemImage: "ellipsis") {
+                if canApplyConfig, let report = configReport {
+                    Button(report.isConfiguredOnDisk ? "Reapply Configuration" : "Apply Isolated Config…") {
+                        if report.isConfiguredOnDisk {
+                            Task { feedbackMessage = await appState.reapplyRuntimeConfiguration(id: item.id) }
+                        } else {
+                            let pathLabel = report.dataDirectory.map(ConfigFileWriter.displayPath) ?? "EmulatorData"
+                            pendingApplyConfigTarget = (id: item.id, name: item.name, dataPath: pathLabel)
+                        }
+                    }
+                    .disabled(appState.isChangingRuntimeLocation)
+                }
                 if let url = item.releasesPageURL {
                     Button("Open Official Releases…") { NSWorkspace.shared.open(url) }
                 }
@@ -560,7 +808,14 @@ struct RuntimesView: View {
                 if isManaged {
                     Divider()
                     Button("Reinstall…") { pendingReinstallTarget = (id: item.id, name: item.name) }
-                    Button("Uninstall…", role: .destructive) { pendingUninstallTarget = (id: item.id, name: item.name) }
+                    Button("Uninstall…", role: .destructive) {
+                        pendingUninstallTarget = (id: item.id, name: item.name, hasManagedData: hasManagedData)
+                    }
+                } else if !item.status.isReady && hasManagedData {
+                    Divider()
+                    Button("Remove Managed Data…", role: .destructive) {
+                        pendingRemoveDataTarget = (id: item.id, name: item.name)
+                    }
                 }
             }
             .labelStyle(.iconOnly)
@@ -635,11 +890,11 @@ struct RuntimesView: View {
     // MARK: - Storage
 
     private var storage: some View {
-        let isCustom = appState.paths.isUsingCustomRuntimesRoot
-        let isAvailable = appState.paths.isCustomRuntimesRootAvailable
-        let path = appState.paths.customRuntimesRoot?.path ?? appState.paths.runtimesDirectory.path
+        let isCustom = appState.paths.isUsingCustomStorageRoot
+        let isAvailable = appState.paths.isStorageRootAvailable
+        let path = appState.paths.dataRoot.path
         return VStack(alignment: .leading, spacing: LarSpacing.standard) {
-            LarSectionHeader("Storage")
+            LarSectionHeader("App Storage Location")
             LarRowGroup {
                 HStack(spacing: LarSpacing.standard) {
                     LarIconTile(
@@ -648,59 +903,37 @@ struct RuntimesView: View {
                     )
                     VStack(alignment: .leading, spacing: LarSpacing.hairline) {
                         HStack(spacing: LarSpacing.related) {
-                            Text(isCustom ? "Your Folder" : "This Mac").font(.callout.weight(.semibold))
+                            Text(isCustom ? "Custom Storage Folder" : "This Mac").font(.callout.weight(.semibold))
                             if isCustom, !isAvailable { LarTag("Unavailable", tint: LarColor.warning) }
                         }
                         Text(
-                            !isCustom
-                                ? "Runtimes and cores you install are kept on this Mac."
-                                : isAvailable
-                                    ? "New runtimes and cores are installed here. Ones in the previous location aren’t moved or used."
-                                    : "Reconnect the drive, or switch back to this Mac."
+                            !isAvailable
+                                ? "Reconnect the drive, or change your App Storage Location in Settings → Storage."
+                                : "Runtimes, cores, emulator configs & saves, Save Vault, Windows prefixes, and artwork cache are kept here."
                         )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.tertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .help(path)
                     }
                     Spacer(minLength: LarSpacing.standard)
-                    Button("Choose Location…", action: chooseLocation)
-                        .controlSize(.small)
-                        .disabled(!appState.canChangeRuntimeLocation)
-                        .help(
-                            appState.canChangeRuntimeLocation
-                                ? "Choose where managed runtimes are stored"
-                                : "Finish or cancel active runtime downloads before changing location."
-                        )
-                    if isCustom {
-                        Button("Use This Mac") {
-                            Task {
-                                feedbackMessage = await appState.setCustomRuntimesRoot(nil)
-                                    ?? "Runtimes and cores are kept on this Mac again."
-                            }
+                    if isAvailable {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
                         }
                         .controlSize(.small)
-                        .disabled(!appState.canChangeRuntimeLocation)
                     }
+                    Button("Manage in Settings…") {
+                        appState.requestedSettingsTab = .storage
+                        openWindow(id: "settings")
+                    }
+                    .controlSize(.small)
                 }
             }
-        }
-    }
-
-    private func chooseLocation() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.prompt = "Choose Location"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            feedbackMessage = await appState.setCustomRuntimesRoot(url.path)
-                ?? appState.inspectPortableFolder(at: url).summaryText
         }
     }
 }

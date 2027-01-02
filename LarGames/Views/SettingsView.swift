@@ -7,6 +7,7 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
     case display
     case appearance
     case library
+    case storage
     case artwork
     case updates
     case about
@@ -19,6 +20,7 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
         case .display: return "Display"
         case .appearance: return "Appearance"
         case .library: return "Folders"
+        case .storage: return "Storage"
         case .artwork: return "Artwork"
         case .updates: return "Runtimes & Updates"
         case .about: return "About"
@@ -31,6 +33,7 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
         case .display: return "macwindow"
         case .appearance: return "square.grid.2x2"
         case .library: return "folder"
+        case .storage: return "externaldrive"
         case .artwork: return "photo.stack"
         case .updates: return "arrow.triangle.2.circlepath"
         case .about: return "info.circle"
@@ -47,10 +50,12 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
             return ["appearance", "shelf", "grid", "poster", "aspect", "layout", "cards"]
         case .library:
             return ["library", "folders", "roms", "steam", "scan", "rescan", "setup", "setup assistant", "standalone"]
+        case .storage:
+            return ["storage", "location", "data folder", "external drive", "ssd", "portable", "runtimes", "saves", "save vault", "prefixes", "artwork", "cache", "footprint", "disk"]
         case .artwork:
             return ["artwork", "covers", "providers", "priority", "cache", "console", "icons", "screenscraper", "libretro"]
         case .updates:
-            return ["updates", "runtimes", "location", "runtime location", "custom location", "auto install", "cores", "retroarch", "dolphin", "ppsspp", "macglantine", "windows steam downloader", "protium"]
+            return ["updates", "runtimes", "auto install", "cores", "retroarch", "dolphin", "ppsspp", "macglantine", "windows steam downloader", "protium"]
         case .about:
             return ["about", "version", "release", "license", "lar games"]
         }
@@ -85,6 +90,7 @@ struct SettingsView: View {
     @State private var confirmingClearCache = false
     @State private var cacheActionMessage: String?
     @State private var runtimeStorageFeedback: String?
+    @State private var confirmingSwitchWithoutCopying = false
 
     init(
         appState: AppState,
@@ -121,7 +127,7 @@ struct SettingsView: View {
                         Section { sidebarAccountRow.tag(SettingsTab.accounts) }
                     }
                     tabs([.display, .appearance], title: "Games")
-                    tabs([.library, .artwork, .updates], title: "Library")
+                    tabs([.library, .storage, .artwork, .updates], title: "Library")
                     tabs([.about])
                 }
                 .larSidebarList()
@@ -141,6 +147,16 @@ struct SettingsView: View {
             if let existing = appState.screenScraperUsername {
                 ssUsername = existing
             }
+            if let requested = appState.requestedSettingsTab {
+                selectedTab = requested
+                appState.requestedSettingsTab = nil
+            }
+        }
+        .onChange(of: appState.requestedSettingsTab) { _, requested in
+            if let requested {
+                selectedTab = requested
+                appState.requestedSettingsTab = nil
+            }
         }
         .onChange(of: searchQuery) { _, _ in
             let visible = SettingsTab.allCases.filter(matchesSearch)
@@ -150,6 +166,8 @@ struct SettingsView: View {
         .task(id: selectedTab) {
             if selectedTab == .artwork {
                 await appState.refreshArtworkCacheUsage()
+            } else if selectedTab == .storage {
+                await appState.refreshStorageLocationUsage()
             } else if selectedTab == .updates && appState.lastRuntimeUpdateCheckAt == nil && !appState.isCheckingRuntimeUpdates {
                 await appState.checkAllRuntimeAndAppUpdates()
             }
@@ -216,6 +234,9 @@ struct SettingsView: View {
         case .library:
             libraryPane
                 .navigationTitle(SettingsTab.library.title)
+        case .storage:
+            storagePane
+                .navigationTitle(SettingsTab.storage.title)
         case .artwork:
             artworkPane
                 .navigationTitle("Artwork")
@@ -369,7 +390,9 @@ struct SettingsView: View {
             } footer: {
                 Text("Change it for one game on its page. Some games manage their own window.")
             }
-            PresentationSettingsSections(settings: appState.presentationSettings)
+            PresentationSettingsSections(settings: appState.presentationSettings) {
+                appState.scheduleManagedRuntimeReconfiguration()
+            }
         }
     }
 
@@ -527,7 +550,8 @@ struct SettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) from this Mac. Artwork you chose yourself is kept.")
+            let whereText = appState.paths.isUsingCustomStorageRoot ? "from your App Storage Location" : "from this Mac"
+            Text("Removes \(AppState.formatByteCount(appState.artworkAutomatedCacheBytes)) \(whereText). Artwork you chose yourself is kept.")
         }
     }
 
@@ -627,48 +651,161 @@ struct SettingsView: View {
         credentialFeedback = nil
     }
 
+    // MARK: - Storage
+
+    private var storagePane: some View {
+        let isCustom = appState.paths.isUsingCustomStorageRoot
+        let isAvailable = appState.paths.isStorageRootAvailable
+        let rootPath = appState.paths.dataRoot.path
+        let usage = appState.storageLocationUsage
+        let hasSeparateSaveVault = appState.customSaveVaultPath != nil
+
+        return Form {
+            Section {
+                LarActionRow(
+                    isCustom ? "Custom Storage Folder" : "This Mac",
+                    detail: (rootPath as NSString).abbreviatingWithTildeInPath,
+                    systemImage: isCustom ? "externaldrive.fill" : "internaldrive.fill",
+                    tag: (isCustom && !isAvailable) ? LarTag("Unavailable", tint: LarColor.warning) : nil
+                ) {
+                    if isAvailable {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: rootPath)
+                        }
+                    }
+                    if isCustom {
+                        Button("Use This Mac") {
+                            if !isAvailable {
+                                confirmingSwitchWithoutCopying = true
+                            } else {
+                                Task {
+                                    runtimeStorageFeedback = await appState.setStorageRoot(nil)
+                                        ?? "App storage now uses This Mac. Managed runtime configurations were updated (any /Applications emulators opted into the previous folder now use their defaults unless reconfigured)."
+                                }
+                            }
+                        }
+                        .disabled(!appState.canChangeStorageLocation)
+                    }
+                    Button("Choose Location…", action: pickStorageFolder)
+                        .disabled(!appState.canChangeStorageLocation)
+                        .help(
+                            appState.canChangeStorageLocation
+                                ? "Choose a dedicated folder or external SSD for runtimes, emulator configs & saves, Save Vault, prefixes, and artwork."
+                                : "Quit running games and wait for active downloads before changing storage location."
+                        )
+                }
+                if isCustom && !isAvailable {
+                    Text("This drive is currently disconnected. Reconnect it to copy existing Save Vault snapshots and custom artwork, or click Use This Mac to switch back without copying.")
+                        .font(.caption)
+                        .foregroundStyle(LarColor.warning)
+                }
+                if let runtimeStorageFeedback {
+                    feedback(runtimeStorageFeedback)
+                }
+            } header: {
+                Text("App Storage Location")
+            } footer: {
+                Text("Lar Games stays in Applications on your Mac. Everything it downloads or manages goes into this folder so your Mac keeps a minimal footprint and switching runtimes leaves no clutter behind.")
+            }
+            .confirmationDialog(
+                "Switch to This Mac Without Copying?",
+                isPresented: $confirmingSwitchWithoutCopying,
+                titleVisibility: .visible
+            ) {
+                Button("Switch to This Mac Without Copying", role: .destructive) {
+                    Task {
+                        runtimeStorageFeedback = await appState.setStorageRoot(
+                            nil,
+                            allowSwitchWithoutCopyingWhenOldUnavailable: true
+                        ) ?? "Switched App Storage Location back to This Mac without copying from the disconnected drive."
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your previous storage drive isn’t connected. Switching now leaves any Save Vault blobs and custom artwork on that drive untouched and starts using This Mac immediately.")
+            }
+
+            Section {
+                ForEach(usage.categories) { category in
+                    HStack(spacing: LarSpacing.standard) {
+                        VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                            HStack(spacing: LarSpacing.related) {
+                                Text(category.title)
+                                if category.id == "save-vault", hasSeparateSaveVault {
+                                    LarTag("Custom Vault", tint: LarColor.accent)
+                                }
+                            }
+                            Text(verbatim: (category.path as NSString).abbreviatingWithTildeInPath)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .help(category.path)
+                        }
+                        Spacer(minLength: LarSpacing.related)
+                        Text(AppState.formatByteCount(category.bytes))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                HStack {
+                    Text("Total Managed Storage")
+                        .font(.callout.weight(.semibold))
+                    Spacer()
+                    Text(AppState.formatByteCount(usage.totalBytes))
+                        .font(.callout.weight(.semibold))
+                        .monospacedDigit()
+                    Button("Refresh") {
+                        Task { await appState.refreshStorageLocationUsage() }
+                    }
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("Kept in This Folder")
+            } footer: {
+                if hasSeparateSaveVault {
+                    Text("Save Vault is set to its own location and won’t move when changing App Storage Location. Custom artwork overrides are copied; previously installed runtimes, emulator data, prefixes, and games remain untouched in the previous folder.")
+                } else {
+                    Text("Changing App Storage Location copies Save Vault snapshots and your custom artwork overrides to the new folder, and reconfigures any managed runtimes already present there. Previously installed runtimes, emulator saves, prefixes, and games remain untouched in the previous folder.")
+                }
+            }
+
+            Section {
+                LabeledContent("Library Database") {
+                    Text("library.sqlite (Local WAL)").foregroundStyle(.secondary)
+                }
+                LabeledContent("Crash Recovery & Sessions") {
+                    Text("RestoreRecovery, SteamSession, RunTmp").foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Always Kept on This Mac")
+            } footer: {
+                Text("Small machine-local files that must stay on internal macOS storage for database integrity, safe save recovery, and credential isolation.")
+            }
+        }
+    }
+
     // MARK: - Runtimes and updates
 
     private var updatesPane: some View {
         Form {
             Section("Runtimes") {
                 LarActionRow(
-                    "Emulators",
-                    detail: "All emulators are optional Apple Silicon native suggestions chosen per console or game."
+                    "Emulators & Configurations",
+                    detail: "Browse Apple Silicon native emulators, view each runtime’s configuration, and check for updates."
                 ) {
-                    Button("Browse Suggestions…") {
+                    Button("Open Runtimes…") {
                         appState.open(.runtimes)
                         showMainWindow()
                     }
                 }
                 LarActionRow(
-                    "Keep Runtimes On",
-                    detail: appState.customRuntimesPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "This Mac"
+                    "App Storage Location",
+                    detail: appState.storageRootPath.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "This Mac"
                 ) {
-                    if appState.paths.isUsingCustomRuntimesRoot {
-                        Button("Use This Mac") {
-                            Task { runtimeStorageFeedback = await appState.setCustomRuntimesRoot(nil) }
-                        }
-                        .disabled(!appState.canChangeRuntimeLocation)
-                    }
-                    Button("Choose Location…", action: pickRuntimesFolder)
-                        .disabled(!appState.canChangeRuntimeLocation)
-                        .help(
-                            appState.canChangeRuntimeLocation
-                                ? "New runtimes and cores are installed there. Ones in the previous location aren’t moved or used."
-                                : "Finish or cancel active runtime downloads before changing location."
-                        )
-                }
-                if let runtimeStorageFeedback {
-                    Text(runtimeStorageFeedback)
-                        .font(.caption)
-                        .foregroundStyle(LarColor.warning)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                LarActionRow("Installed Runtimes", detail: "Versions, updates and reinstalling.") {
-                    Button("Show…") {
-                        appState.open(.runtimes)
-                        showMainWindow()
+                    Button("Manage in Storage…") {
+                        selectedTab = .storage
                     }
                 }
             }
@@ -696,14 +833,24 @@ struct SettingsView: View {
         }
     }
 
-    private func pickRuntimesFolder() {
+    private func pickStorageFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
-        panel.prompt = "Choose Location"
+        panel.prompt = "Choose Storage Location"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { runtimeStorageFeedback = await appState.setCustomRuntimesRoot(url.path) }
+        let supportsSymlinks = (try? url.resourceValues(forKeys: [.volumeSupportsSymbolicLinksKey]).volumeSupportsSymbolicLinks) ?? true
+        Task {
+            if let error = await appState.setStorageRoot(url.path) {
+                runtimeStorageFeedback = error
+            } else {
+                let summary = appState.inspectPortableFolder(at: url).summaryText
+                runtimeStorageFeedback = supportsSymlinks
+                    ? summary
+                    : "\(summary) Warning: this drive does not support symbolic links — some managed emulators may not work reliably. APFS is recommended."
+            }
+        }
     }
 
     // MARK: - About
@@ -762,6 +909,7 @@ struct SettingsView: View {
 /// Settings → Display: how games take over the screen, and how Couch Mode opens.
 private struct PresentationSettingsSections: View {
     @Bindable var settings: PresentationSettings
+    var onWindowControlChanged: () -> Void = {}
 
     var body: some View {
         Section {
@@ -769,6 +917,7 @@ private struct PresentationSettingsSections: View {
                 Text("Arrange game windows")
                 Text("Brings Mac games, Windows games, and emulators to your display mode when they open.")
             }
+            .onChange(of: settings.windowControl) { _, _ in onWindowControlChanged() }
             if settings.windowControl {
                 LabeledContent {
                     if settings.isWindowControlGranted {

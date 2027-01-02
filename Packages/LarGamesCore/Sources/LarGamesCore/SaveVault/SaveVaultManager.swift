@@ -243,7 +243,14 @@ public actor SaveVaultManager {
     /// (requiring source vault availability & readability, rejecting global recovery barrier, evicted
     /// `.icloud` stubs, symlinks, and enumeration errors, and verifying EVERY blob referenced by SQLite
     /// manifests exists in `newURL`) BEFORE switching `vaultRootURL`.
-    public func migrateVaultRoot(to newURL: URL) async throws -> Int {
+    ///
+    /// When `allowEmptyStartWhenSourceUnavailable` is `true` (explicitly confirmed by the user after
+    /// losing/disconnecting an external drive) and the previous volume is unmounted, validates `newURL`
+    /// and switches `vaultRootURL` without copying from the unavailable volume.
+    public func migrateVaultRoot(
+        to newURL: URL,
+        allowEmptyStartWhenSourceUnavailable: Bool = false
+    ) async throws -> Int {
         await ensureStartupRecoveryCompleted()
         if let barrier = await sessionMonitor.globalVaultRecoveryBarrier() {
             throw RunnerError.saveRecoveryPaused(barrier)
@@ -253,21 +260,88 @@ public actor SaveVaultManager {
         let newNorm = newURL.standardizedFileURL.path
         if oldNorm == newNorm { return 0 }
 
-        guard DurableFileIO.isTargetVolumeMounted(forPath: oldNorm) else {
-            throw SaveVaultError.vaultUnavailable(oldNorm)
-        }
         guard DurableFileIO.isTargetVolumeMounted(forPath: newNorm) else {
             throw SaveVaultError.vaultUnavailable(newNorm)
         }
 
         let fm = FileManager.default
+        let unavailableHistoryFilename = ".unavailable-historical-snapshots.json"
+        let sourceMounted = DurableFileIO.isTargetVolumeMounted(forPath: oldNorm)
+        let sourceDirMissing: Bool = {
+            guard sourceMounted else { return true }
+            var st = stat()
+            return Darwin.lstat(oldRoot.path, &st) != 0 && errno == ENOENT
+        }()
+        if !sourceMounted || (allowEmptyStartWhenSourceUnavailable && sourceDirMissing) {
+            guard allowEmptyStartWhenSourceUnavailable else {
+                throw SaveVaultError.vaultUnavailable(oldNorm)
+            }
+            let allSnapshots = try await repository.fetchSaveSnapshots(gameID: nil)
+            guard vaultRootURL == oldRoot else {
+                throw SaveVaultError.vaultMigrationFailed("Vault location changed concurrently; please retry.")
+            }
+            let abandonedSnapshotIDs: [String] = allSnapshots
+                .filter { $0.trigger != .undo }
+                .map(\.id)
+                .sorted()
+            var newRootStat = stat()
+            if Darwin.lstat(newURL.path, &newRootStat) == 0 {
+                let newRootType = newRootStat.st_mode & S_IFMT
+                if newRootType == S_IFLNK {
+                    throw DurableIOError.symlinkRejected(path: newURL.path)
+                }
+                guard newRootType == S_IFDIR else {
+                    throw DurableIOError.openFailed(path: newURL.path, errno: ENOTDIR)
+                }
+            } else if errno != ENOENT {
+                throw DurableIOError.openFailed(path: newURL.path, errno: errno)
+            }
+            for sub in ["blobs", "manifests"] {
+                let subPath = newURL.appendingPathComponent(sub).path
+                var subSt = stat()
+                if Darwin.lstat(subPath, &subSt) == 0 {
+                    let stype = subSt.st_mode & S_IFMT
+                    if stype == S_IFLNK {
+                        throw DurableIOError.symlinkRejected(path: subPath)
+                    }
+                    guard stype == S_IFDIR else {
+                        throw DurableIOError.openFailed(path: subPath, errno: ENOTDIR)
+                    }
+                } else if errno != ENOENT {
+                    throw DurableIOError.openFailed(path: subPath, errno: errno)
+                }
+            }
+            try fm.createDirectory(at: newURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: newURL.appendingPathComponent("blobs", isDirectory: true), withIntermediateDirectories: true)
+            try fm.createDirectory(at: newURL.appendingPathComponent("manifests", isDirectory: true), withIntermediateDirectories: true)
+            // Record abandoned historical SNAPSHOT IDs (not raw SHAs) so future migrations ALWAYS require
+            // every blob referenced by any snapshot taken AFTER this switch — even if its content hash matches
+            // an older abandoned snapshot!
+            if !abandonedSnapshotIDs.isEmpty {
+                let markerURL = newURL.appendingPathComponent(unavailableHistoryFilename, isDirectory: false)
+                let encoded = try JSONEncoder().encode(abandonedSnapshotIDs)
+                try DurableFileIO.atomicWriteDurable(encoded, to: markerURL, mode: 0o644)
+            }
+            vaultRootURL = newURL
+            return 0
+        }
+
         let allSnapshots = try await repository.fetchSaveSnapshots(gameID: nil)
         guard vaultRootURL == oldRoot else {
             throw SaveVaultError.vaultMigrationFailed("Vault location changed concurrently; please retry.")
         }
+        // Only snapshots explicitly recorded as abandoned during a prior confirmed no-copy switch may have
+        // missing blobs; every snapshot created after that switch MUST have 100% of its blobs copied & verified.
+        let abandonedSnapshotIDs: Set<String> = {
+            let markerURL = oldRoot.appendingPathComponent(unavailableHistoryFilename, isDirectory: false)
+            guard let data = try? Data(contentsOf: markerURL),
+                  let ids = try? JSONDecoder().decode([String].self, from: data)
+            else { return [] }
+            return Set(ids)
+        }()
         let requiredBlobs: Set<String> = Set(
             allSnapshots
-                .filter { $0.trigger != .undo }
+                .filter { $0.trigger != .undo && !abandonedSnapshotIDs.contains($0.id) }
                 .compactMap(\.decodedManifest)
                 .flatMap { $0.files.map(\.blobSHA256) }
         )
@@ -416,10 +490,33 @@ public actor SaveVaultManager {
             migratedCount += 1
         }
 
-        // 3. Verify EVERY blob referenced by EVERY restorable SQLite snapshot exists & verifies in `canonicalNewURL`
+        // 3. Verify EVERY blob referenced by EVERY restorable SQLite snapshot (excluding any historical
+        //    SHAs previously abandoned on a lost drive) exists & verifies in `canonicalNewURL`
         //    BEFORE switching `vaultRootURL`!
         for sha in requiredBlobs {
             _ = try loadAndVerifyBlob(sha256: sha, fromRoot: canonicalNewURL)
+        }
+
+        // Propagate abandoned historical snapshot IDs whose blobs aren't yet present in `canonicalNewURL`
+        // so subsequent migrations stay unblocked while all newer snapshots remain 100% strictly verified.
+        let remainingAbandonedIDs: [String] = allSnapshots
+            .filter { snap in
+                guard abandonedSnapshotIDs.contains(snap.id),
+                      let manifest = snap.decodedManifest
+                else { return false }
+                return manifest.files.contains { file in
+                    (try? loadAndVerifyBlob(sha256: file.blobSHA256, fromRoot: canonicalNewURL)) == nil
+                }
+            }
+            .map(\.id)
+            .sorted()
+        if !remainingAbandonedIDs.isEmpty {
+            let destMarker = try DurableFileIO.validatedFileURL(
+                relativePath: unavailableHistoryFilename,
+                insideCanonicalRoot: canonicalNewRoot
+            )
+            let encoded = try JSONEncoder().encode(remainingAbandonedIDs)
+            try DurableFileIO.atomicWriteDurable(encoded, to: destMarker, mode: 0o644)
         }
 
         vaultRootURL = canonicalNewURL

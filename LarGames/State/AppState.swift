@@ -169,7 +169,8 @@ final class AppState {
     private static let steamID64Key = "works.lar.games.steamID64"
     private static let raHardcoreKey = "works.lar.games.raHardcore"
     private static let saveVaultPathKey = "works.lar.games.saveVaultPath"
-    private static let customRuntimesPathKey = "works.lar.games.customRuntimesPath"
+    private static let storageRootPathKey = "works.lar.games.storageRootPath"
+    private static let legacyCustomRuntimesPathKey = "works.lar.games.customRuntimesPath"
     private static let artworkCheckedSignaturesKey = "works.lar.games.artworkCheckedSignatures"
     private static let autoInstallRuntimesKey = "works.lar.games.autoInstallMissingRuntimes"
     private static let onboardingCompletedKey = "works.lar.games.onboardingCompleted"
@@ -187,6 +188,7 @@ final class AppState {
     private var artworkManager: ArtworkManager?
     private var runtimeManager: RuntimeManager?
     private var runtimeUpdateService: RuntimeUpdateService?
+    private let runtimeConfigService = RuntimeConfigurationService()
     private var runnerRegistry: RunnerRegistry?
     private var sessionMonitor: ProcessSessionMonitor?
     private var achievementsService: AchievementsService?
@@ -239,8 +241,14 @@ final class AppState {
     var artworkCustomOverrideBytes: Int64 = 0
     var unhydratedRemoteArtworkCount: Int = 0
 
-    /// Live runtime verification summaries for `RuntimesView`.
+    /// Live runtime verification summaries & modular configuration reports for `RuntimesView`.
     var runtimeSummaries: [DetectedRuntimeSummary] = []
+    var runtimeConfigurationsByID: [String: RuntimeConfigurationReport] = [:]
+    var storageLocationUsage: StorageLocationUsage = StorageLocationUsage(
+        rootPath: LarGamesPaths.defaultLocal().dataRoot.path,
+        isAvailable: true,
+        categories: []
+    )
     var installedRetroArchCores: Set<String> = []
     var depotDownloaderStatus: RuntimeStatus = .missing(guidance: "Installs automatically when you download a Windows Steam game.")
     var isProbingSteamPlatforms: Bool = false
@@ -319,6 +327,28 @@ final class AppState {
     private var activeRuntimeInstallGenerations: [String: Int] = [:]
     private var inFlightRuntimeInstallTasks: [String: (generation: Int, task: Task<String, Never>)] = [:]
     private var runtimeProgressSubscribers: [String: [UUID: @MainActor (RuntimeInstallProgress) -> Void]] = [:]
+    private static let pendingLegacyCustomArtworkMigrationKey = "lar.pendingLegacyCustomArtworkMigration"
+
+    private struct PendingRuntimeConfigRetry {
+        let storageRootPath: String
+        let installedPath: String?
+        let source: RuntimeSource?
+        let message: String
+    }
+
+    private var runtimeReconfigTask: Task<Void, Never>?
+    private var runtimeReconfigPending = false
+    private var lastInstallConfigurationErrorByID: [String: PendingRuntimeConfigRetry] = [:]
+    private var pendingLegacyCustomArtworkMigration: Bool = false {
+        didSet {
+            if pendingLegacyCustomArtworkMigration {
+                UserDefaults.standard.set(true, forKey: Self.pendingLegacyCustomArtworkMigrationKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.pendingLegacyCustomArtworkMigrationKey)
+            }
+        }
+    }
+    private var storageUsageGeneration: Int = 0
     private var userUninstalledRuntimeIDs: Set<String> = []
     /// Live "Preparing to Play" sheet state when launching a game whose runtime or core needs to be installed first.
     var activeLaunchPreparation: GameLaunchPreparation? = nil
@@ -338,6 +368,7 @@ final class AppState {
     private var steamPlatformProbeGeneration: Int = 0
     var showingSetupAssistant: Bool = false
     var showingSteamSignInSheet: Bool = false
+    var requestedSettingsTab: SettingsTab? = nil
 
     var autoInstallMissingRuntimes: Bool {
         didSet {
@@ -392,6 +423,11 @@ final class AppState {
     var retroAchievementsHardcore: Bool {
         didSet {
             UserDefaults.standard.set(retroAchievementsHardcore, forKey: Self.raHardcoreKey)
+            if retroAchievementsHardcore != oldValue {
+                Task { @MainActor [weak self] in
+                    await self?.refreshRuntimeConfigurationReports()
+                }
+            }
         }
     }
 
@@ -420,6 +456,9 @@ final class AppState {
     var globalDisplayPolicy: DisplayPolicy {
         didSet {
             UserDefaults.standard.set(globalDisplayPolicy.rawValue, forKey: Self.displayPolicyKey)
+            if globalDisplayPolicy != oldValue {
+                scheduleManagedRuntimeReconfiguration()
+            }
         }
     }
 
@@ -437,14 +476,21 @@ final class AppState {
         }
     }
 
-    var customRuntimesPath: String? {
+    var storageRootPath: String? {
         didSet {
-            if let path = customRuntimesPath, !path.isEmpty {
-                UserDefaults.standard.set(path, forKey: Self.customRuntimesPathKey)
+            if let path = storageRootPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Self.storageRootPathKey)
+                UserDefaults.standard.removeObject(forKey: Self.legacyCustomRuntimesPathKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: Self.customRuntimesPathKey)
+                UserDefaults.standard.removeObject(forKey: Self.storageRootPathKey)
+                UserDefaults.standard.removeObject(forKey: Self.legacyCustomRuntimesPathKey)
             }
         }
+    }
+
+    var customRuntimesPath: String? {
+        get { storageRootPath }
+        set { storageRootPath = newValue }
     }
 
     var customConsoleArtFolderPath: String? {
@@ -461,9 +507,21 @@ final class AppState {
         let presentationSettings = PresentationSettings(store: .standard)
         self.presentationSettings = presentationSettings
         self.presentation = GamePresentationController(settings: presentationSettings)
-        let savedCustomRuntimesPath = UserDefaults.standard.string(forKey: Self.customRuntimesPathKey)
-        let customRuntimesURL: URL? = savedCustomRuntimesPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
-        let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(customRuntimesRoot: customRuntimesURL)
+        var migratedFromLegacyCustomRuntimes = false
+        let savedStorageRootPath: String? = {
+            if let modern = UserDefaults.standard.string(forKey: Self.storageRootPathKey), !modern.isEmpty {
+                return modern
+            }
+            if let legacy = UserDefaults.standard.string(forKey: Self.legacyCustomRuntimesPathKey), !legacy.isEmpty {
+                UserDefaults.standard.set(legacy, forKey: Self.storageRootPathKey)
+                UserDefaults.standard.removeObject(forKey: Self.legacyCustomRuntimesPathKey)
+                migratedFromLegacyCustomRuntimes = true
+                return legacy
+            }
+            return nil
+        }()
+        let storageRootURL: URL? = savedStorageRootPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+        let resolvedPaths = paths ?? LarGamesPaths.defaultLocal(storageRoot: storageRootURL)
         let resolvedSecretStore: any SecretStore = secretStore ?? {
             // Official signed releases embed a Developer ID provisioning profile with
             // `keychain-access-groups`, enabling macOS Data Protection Keychain with ZERO password prompts.
@@ -480,7 +538,7 @@ final class AppState {
             )
         }()
         self.paths = resolvedPaths
-        self.customRuntimesPath = savedCustomRuntimesPath
+        self.storageRootPath = savedStorageRootPath
         self.artworkCheckedSignatureByGameID = (UserDefaults.standard.dictionary(forKey: Self.artworkCheckedSignaturesKey) as? [String: String]) ?? [:]
         self.hostCapabilities = .current
         self.secretStore = resolvedSecretStore
@@ -503,7 +561,36 @@ final class AppState {
             ?? (try? resolvedSecretStore.secret(forAccount: KeychainAccount.steamID64))
             ?? ""
         let savedRAHardcore = UserDefaults.standard.bool(forKey: Self.raHardcoreKey)
-        let savedVaultPath = UserDefaults.standard.string(forKey: Self.saveVaultPathKey)
+        // Upgrade safety for legacy `customRuntimesPath` users: previously, `customRuntimesPath` stored only
+        // `Runtimes/` and `Cores/`, while Save Vault, Prefixes, and ArtworkCache remained in local Application Support.
+        // Preserve the existing local Save Vault binding whenever local vault data exists and the external vault
+        // does not already hold real vault data, and schedule a one-time copy of custom artwork overrides!
+        var savedVaultPath = UserDefaults.standard.string(forKey: Self.saveVaultPathKey)
+        var needsLegacyArtworkMigration = UserDefaults.standard.bool(forKey: Self.pendingLegacyCustomArtworkMigrationKey)
+        if migratedFromLegacyCustomRuntimes, resolvedPaths.isUsingCustomStorageRoot {
+            if savedVaultPath == nil || savedVaultPath?.isEmpty == true {
+                let legacyLocalVault = resolvedPaths.applicationSupportRoot.appendingPathComponent("SaveVault", isDirectory: true)
+                let newStorageVault = resolvedPaths.defaultSaveVaultDirectory
+                let legacyHasData = ConfigFileWriter.directoryHasEntries(at: legacyLocalVault.appendingPathComponent("blobs", isDirectory: true))
+                    || ConfigFileWriter.directoryHasEntries(at: legacyLocalVault.appendingPathComponent("manifests", isDirectory: true))
+                    || ConfigFileWriter.directoryHasEntries(at: legacyLocalVault)
+                let externalHasData = ConfigFileWriter.directoryHasEntries(at: newStorageVault.appendingPathComponent("blobs", isDirectory: true))
+                    || ConfigFileWriter.directoryHasEntries(at: newStorageVault.appendingPathComponent("manifests", isDirectory: true))
+                if legacyHasData && !externalHasData {
+                    savedVaultPath = legacyLocalVault.path
+                    UserDefaults.standard.set(legacyLocalVault.path, forKey: Self.saveVaultPathKey)
+                }
+            }
+            let legacyCustomArt = resolvedPaths.applicationSupportRoot
+                .appendingPathComponent("ArtworkCache/custom", isDirectory: true)
+            if ConfigFileWriter.directoryHasEntries(at: legacyCustomArt) {
+                needsLegacyArtworkMigration = true
+            }
+        }
+        self.pendingLegacyCustomArtworkMigration = needsLegacyArtworkMigration
+        if needsLegacyArtworkMigration {
+            UserDefaults.standard.set(true, forKey: Self.pendingLegacyCustomArtworkMigrationKey)
+        }
         let savedAutoInstall: Bool = UserDefaults.standard.object(forKey: Self.autoInstallRuntimesKey) == nil
             ? true
             : UserDefaults.standard.bool(forKey: Self.autoInstallRuntimesKey)
@@ -560,7 +647,10 @@ final class AppState {
             let repo = LibraryRepository(database: db)
             self.repository = repo
             self.scanner = LibraryScannerCoordinator(repository: repo)
-            let cache = ArtworkDiskCache(rootDirectory: resolvedPaths.artworkCacheDirectory)
+            let cache = ArtworkDiskCache(
+                rootDirectory: resolvedPaths.artworkCacheDirectory,
+                storageAnchorRoot: resolvedPaths.dataRoot
+            )
             self.artworkManager = ArtworkManager(repository: repo, cache: cache, secrets: resolvedSecretStore)
             let monitor = ProcessSessionMonitor(
                 repository: repo,
@@ -716,6 +806,7 @@ final class AppState {
                 await self?.handleVolumeMounted()
             }
         }
+        await migrateLegacyCustomArtworkOverridesIfNeeded()
         await refreshActiveSessions()
         presentation.recover(liveSessionIDs: Set(activeSessionsByGameID.values.map(\.sessionID)))
         await reloadFromDatabase()
@@ -723,6 +814,7 @@ final class AppState {
         await refreshSaveVaultSummary()
         await refreshArtworkCacheUsage()
         await refreshRuntimes()
+        await syncOutdatedManagedRuntimeConfigurations()
         await scanLibrary()
         if !hasCompletedOnboarding {
             showingSetupAssistant = true
@@ -738,11 +830,41 @@ final class AppState {
         }
     }
 
+    private func migrateLegacyCustomArtworkOverridesIfNeeded() async {
+        guard pendingLegacyCustomArtworkMigration,
+              paths.isUsingCustomStorageRoot,
+              paths.isStorageRootAvailable
+        else { return }
+        let localCacheRoot = paths.applicationSupportRoot.appendingPathComponent("ArtworkCache", isDirectory: true)
+        let newCacheRoot = paths.artworkCacheDirectory
+        let oldAnchor = paths.applicationSupportRoot
+        let newAnchor = paths.dataRoot
+        let migrated = await Task.detached(priority: .utility) {
+            (try? ArtworkDiskCache.migrateCustomOverrides(
+                from: localCacheRoot,
+                to: newCacheRoot,
+                oldAnchor: oldAnchor,
+                newAnchor: newAnchor
+            )) != nil
+        }.value
+        if migrated {
+            pendingLegacyCustomArtworkMigration = false
+        }
+    }
+
     private func handleVolumeMounted() async {
         guard let saveVaultManager else { return }
         _ = await saveVaultManager.reconcilePendingRecoveriesOnStartup()
+        await migrateLegacyCustomArtworkOverridesIfNeeded()
         await refreshActiveSessions()
         await refreshSaveVaultSummary()
+        if paths.isUsingCustomStorageRoot {
+            await refreshRuntimes()
+            await syncOutdatedManagedRuntimeConfigurations()
+            if !storageLocationUsage.categories.isEmpty {
+                await refreshStorageLocationUsage()
+            }
+        }
         saveVaultRefreshToken += 1
     }
 
@@ -1530,11 +1652,185 @@ final class AppState {
         await sessionMonitor?.flushActiveSessionTimestamps()
     }
 
+    var currentAppRuntimeSettings: AppRuntimeSettings {
+        AppRuntimeSettings(
+            paths: paths,
+            globalDisplayPolicy: globalDisplayPolicy,
+            screenMetrics: WorkspaceSessionBridgeImpl.currentMainScreenMetrics(),
+            windowControlEnabled: presentationSettings.canControlWindows,
+            retroAchievementsHardcore: retroAchievementsHardcore
+        )
+    }
+
     func refreshRuntimes() async {
         guard let runtimeManager else { return }
         runtimeSummaries = await runtimeManager.inspectAllRuntimes()
         installedRetroArchCores = Set(await runtimeManager.installedRetroArchCoreNames())
         depotDownloaderStatus = await runtimeManager.resolveDepotDownloaderBinary()
+        await refreshRuntimeConfigurationReports()
+    }
+
+    func refreshRuntimeConfigurationReports() async {
+        let summaries = runtimeSummaries
+        let depotStatus = depotDownloaderStatus
+        let settings = currentAppRuntimeSettings
+        let configService = runtimeConfigService
+        let reports = await Task.detached(priority: .utility) {
+            configService.describeAll(
+                summaries: summaries,
+                depotDownloaderStatus: depotStatus,
+                settings: settings
+            )
+        }.value
+        runtimeConfigurationsByID = reports
+    }
+
+    /// Coalesces rapid setting changes into a single serialized background pass so concurrent
+    /// INI/CFG/JSON merges never race each other or recreate deleted data during uninstall/storage switches.
+    func scheduleManagedRuntimeReconfiguration() {
+        guard runtimeManager != nil else { return }
+        runtimeReconfigPending = true
+        guard runtimeReconfigTask == nil else { return }
+        runtimeReconfigTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.runtimeReconfigTask = nil }
+            while self.runtimeReconfigPending {
+                self.runtimeReconfigPending = false
+                if self.isChangingRuntimeLocation {
+                    break
+                }
+                await self.applyManagedRuntimeConfigurations()
+            }
+        }
+    }
+
+    func applyManagedRuntimeConfigurations(bypassLocationChangeGuard: Bool = false) async {
+        guard runtimeManager != nil, (bypassLocationChangeGuard || !isChangingRuntimeLocation) else { return }
+        let settings = currentAppRuntimeSettings
+        let summaries = runtimeSummaries
+        let depotStatus = depotDownloaderStatus
+        let configService = runtimeConfigService
+        let updated = await Task.detached(priority: .utility) {
+            configService.applyToConfiguredRuntimes(
+                summaries: summaries,
+                depotDownloaderStatus: depotStatus,
+                settings: settings
+            )
+        }.value
+        runtimeConfigurationsByID = updated
+    }
+
+    func syncOutdatedManagedRuntimeConfigurations() async {
+        let hasOutdated = runtimeConfigurationsByID.values.contains { $0.needsReconfiguration }
+        if hasOutdated {
+            await applyManagedRuntimeConfigurations()
+        }
+    }
+
+    @discardableResult
+    func reapplyRuntimeConfiguration(id: String) async -> String {
+        guard !isChangingRuntimeLocation else {
+            return "Wait for the storage location change to finish before configuring runtimes."
+        }
+        guard paths.isStorageRootAvailable else {
+            return "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage."
+        }
+        let label = Self.friendlyRuntimeName(for: id)
+        let managedID = RuntimeRegistry.canonicalManagedID(for: id)
+        let status: RuntimeStatus?
+        if id == "depotdownloader-arm64" {
+            status = depotDownloaderStatus
+        } else {
+            status = runtimeSummaries.first { $0.runnerID.rawValue == id }?.status
+        }
+        let installedPath: String?
+        let installedVersion: String?
+        let installedSource: RuntimeSource?
+        if case let .ready(ver, path, src, _) = status {
+            installedPath = path
+            installedVersion = ver
+            installedSource = src
+        } else {
+            installedPath = nil
+            installedVersion = nil
+            installedSource = nil
+        }
+        let settings = currentAppRuntimeSettings
+        let configService = runtimeConfigService
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try configService.apply(
+                    runtimeID: managedID,
+                    settings: settings,
+                    installedRuntimePath: installedPath,
+                    installedVersion: installedVersion,
+                    installedSource: installedSource
+                )
+            }.value
+            lastInstallConfigurationErrorByID.removeValue(forKey: id)
+            lastInstallConfigurationErrorByID.removeValue(forKey: managedID)
+            await refreshRuntimeConfigurationReports()
+            return "Applied configuration for \(label)."
+        } catch {
+            let msg = "Couldn't configure \(label): \(error.localizedDescription)"
+            lastInstallConfigurationErrorByID[id] = PendingRuntimeConfigRetry(
+                storageRootPath: paths.dataRoot.standardizedFileURL.path,
+                installedPath: installedPath,
+                source: installedSource,
+                message: error.localizedDescription
+            )
+            errorMessage = msg
+            return msg
+        }
+    }
+
+    @discardableResult
+    func removeOrphanedManagedRuntimeData(id: String) async -> String {
+        guard !isChangingRuntimeLocation else {
+            return "Wait for the storage location change to finish."
+        }
+        guard activeSessionsByGameID.isEmpty else {
+            return "Quit running games before removing emulator data."
+        }
+        let label = Self.friendlyRuntimeName(for: id)
+        let managedID = RuntimeRegistry.canonicalManagedID(for: id)
+        let protectedPaths = await protectedManagedDataPaths()
+        do {
+            try runtimeConfigService.removeManagedData(
+                runtimeID: managedID,
+                paths: paths,
+                protectedPaths: protectedPaths
+            )
+            await refreshRuntimeConfigurationReports()
+            return "Removed managed data for \(label)."
+        } catch {
+            let msg = "Couldn't remove managed data for \(label): \(error.localizedDescription)"
+            errorMessage = msg
+            return msg
+        }
+    }
+
+    private func protectedManagedDataPaths() async -> [URL] {
+        var protected: [URL] = []
+        if let vaultRoot = await saveVaultManager?.currentVaultRoot() {
+            protected.append(vaultRoot)
+        }
+        if let customVault = customSaveVaultPath, !customVault.isEmpty {
+            protected.append(URL(fileURLWithPath: customVault, isDirectory: true))
+        }
+        return protected
+    }
+
+    func refreshStorageLocationUsage() async {
+        storageUsageGeneration += 1
+        let gen = storageUsageGeneration
+        let currentPaths = paths
+        let vaultRoot = await saveVaultManager?.currentVaultRoot() ?? currentPaths.defaultSaveVaultDirectory
+        let usage = await Task.detached(priority: .utility) {
+            StorageLocationUsage.measure(paths: currentPaths, saveVaultRoot: vaultRoot)
+        }.value
+        guard gen == storageUsageGeneration else { return }
+        storageLocationUsage = usage
     }
 
     func rollbackRuntime(runtimeID: String) async -> String {
@@ -1569,6 +1865,9 @@ final class AppState {
     /// preparation UI to download, verify, install everything, and then launch automatically.
     /// Returns a human-readable error/status note if launch could not proceed, or `nil` on success.
     func launchGame(_ libraryGame: LibraryGame, autoConfirmPreparation: Bool = false) async -> String? {
+        guard !isChangingRuntimeLocation else {
+            return "Wait for the storage location change to finish before launching games."
+        }
         guard !launchingGameIDs.contains(libraryGame.id) else { return nil }
         guard installingGameID != libraryGame.id else { return nil }
         guard activeLaunchPreparation == nil else { return nil }
@@ -1606,6 +1905,9 @@ final class AppState {
         }
 
         let portableDriveDisconnected = paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable
+        if portableDriveDisconnected && runner.id != .nativeMacOS {
+            return "Your App Storage Location isn't available. Reconnect the drive or choose another location in Settings → Storage."
+        }
         if !portableDriveDisconnected && runner.id != .nativeMacOS {
             let status = await runner.runtimeStatus()
             let steps = await buildLaunchPreparationSteps(
@@ -1850,6 +2152,12 @@ final class AppState {
                     }
 
                     guard !Task.isCancelled, self.activeLaunchPreparation?.id == prepID else { return }
+                    if let cfgRetry = self.lastInstallConfigurationErrorByID[runtimeID] {
+                        let failMsg = "Installed \(Self.friendlyRuntimeName(for: runtimeID)), but configuration failed: \(cfgRetry.message)"
+                        self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(failMsg))
+                        self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: step.kind, message: failMsg))
+                        return
+                    }
                     let postStatus = await runner.runtimeStatus()
                     if postStatus.isReady {
                         self.updatePreparationStep(prepID: prepID, index: idx, status: .completed)
@@ -2005,6 +2313,44 @@ final class AppState {
         sessionMonitor: ProcessSessionMonitor
     ) async -> LaunchExecutionResult {
         if Task.isCancelled { return .cancelled }
+
+        // If a prior Install/Reinstall promoted THIS exact runtime (matching storage root, path, and source)
+        // but failed post-install configuration, retry configuration BEFORE launching so neither Play nor
+        // Preparing-to-Play Retry (including RetroArch core-only retry) can launch unconfigured, while
+        // never silently opting an unrelated `/Applications` installation into isolation!
+        let runnerKey = runner.id.rawValue
+        let managedKey = runner.id.managedRuntimeID ?? runnerKey
+        if let pending = lastInstallConfigurationErrorByID[runnerKey] ?? lastInstallConfigurationErrorByID[managedKey] {
+            let currentRoot = paths.dataRoot.standardizedFileURL.path
+            let currentStatus = await runner.runtimeStatus()
+            let matchesPending: Bool
+            if case let .ready(_, livePath, liveSource, _) = currentStatus {
+                let pathMatches: Bool = {
+                    guard let p = pending.installedPath else { return true }
+                    if livePath == p { return true }
+                    if liveSource == .managed {
+                        let prefix = p.hasSuffix("/") ? p : p + "/"
+                        return livePath.hasPrefix(prefix)
+                    }
+                    return false
+                }()
+                matchesPending = pending.storageRootPath == currentRoot
+                    && (pending.source == nil || pending.source == liveSource)
+                    && pathMatches
+            } else {
+                matchesPending = false
+            }
+            if matchesPending {
+                let retryMsg = await reapplyRuntimeConfiguration(id: runnerKey)
+                if lastInstallConfigurationErrorByID[runnerKey] != nil || lastInstallConfigurationErrorByID[managedKey] != nil {
+                    return .failed(retryMsg)
+                }
+            } else {
+                lastInstallConfigurationErrorByID.removeValue(forKey: runnerKey)
+                lastInstallConfigurationErrorByID.removeValue(forKey: managedKey)
+            }
+        }
+
         presentation.prepare(game: libraryGame, cacheRoot: paths.artworkCacheDirectory)
         defer { presentation.endPreparing() }
         let requestedPolicy = effectiveDisplayPolicy(for: libraryGame)
@@ -2234,6 +2580,12 @@ final class AppState {
     }
 
     func startInstall(for libraryGame: LibraryGame, buildVariant: BuildVariant) {
+        guard !isChangingRuntimeLocation else {
+            let msg = "Wait for the storage location change to finish before installing games."
+            installStatusBannerByGameID[libraryGame.id] = msg
+            errorMessage = msg
+            return
+        }
         activeInstallTask?.cancel()
         runningInstall = activeInstallSheet
         let attemptID = UUID()
@@ -2627,10 +2979,7 @@ final class AppState {
     }
 
     private static func runnerKey(forCatalogID catalogID: String) -> String {
-        switch catalogID {
-        case "proton-arm64": return RunnerID.windowsProton.rawValue
-        default: return catalogID
-        }
+        RuntimeRegistry.uiKey(forManagedID: catalogID)
     }
 
     func checkAllRuntimeAndAppUpdates() async {
@@ -2713,7 +3062,7 @@ final class AppState {
             return msg
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
+            let msg = "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage."
             if !suppressGlobalError { self.errorMessage = msg }
             return msg
         }
@@ -2790,21 +3139,42 @@ final class AppState {
             let catalogID = self.catalogRuntimeID(for: id)
 
             do {
-                _ = try await runtimeUpdateService.installManagedRuntime(
+                let outcome = try await runtimeUpdateService.installManagedRuntime(
                     id: catalogID,
                     version: targetVersion,
                     downloadURL: targetURL,
                     expectedSHA256: expectedSHA256,
-                    operation: operation
+                    operation: operation,
+                    appSettingsProvider: { [weak self] in
+                        await MainActor.run {
+                            self?.currentAppRuntimeSettings ?? AppRuntimeSettings()
+                        }
+                    }
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.publishInstallProgress(key: id, generation: gen, progress: progress)
                     }
                 }
+                if let cfgErr = outcome.configurationError {
+                    let livePath = await runtimeManager.resolvedAppBundlePath(inside: outcome.installedDirectory)
+                        ?? outcome.installedDirectory.path
+                    self.lastInstallConfigurationErrorByID[id] = PendingRuntimeConfigRetry(
+                        storageRootPath: self.paths.dataRoot.standardizedFileURL.path,
+                        installedPath: livePath,
+                        source: .managed,
+                        message: cfgErr
+                    )
+                } else {
+                    self.lastInstallConfigurationErrorByID.removeValue(forKey: id)
+                    self.lastInstallConfigurationErrorByID.removeValue(forKey: catalogID)
+                }
                 if Task.isCancelled {
                     // Promotion already completed before cancellation arrived — still refresh UI state!
                     await self.refreshRuntimes()
                     await self.refreshSingleRuntimeUpdateInfo(id: id)
+                    if let cfgErr = outcome.configurationError {
+                        return "\(operation.completedVerb) \(info.displayName) \(targetVersion), but configuration failed: \(cfgErr)"
+                    }
                     return "\(operation.completedVerb) \(info.displayName) \(targetVersion)."
                 }
                 // Keep `current` and `previous` for 1-click rollback, pruning older versions to reclaim disk space.
@@ -2812,7 +3182,12 @@ final class AppState {
                 await self.refreshRuntimes()
                 await self.refreshSingleRuntimeUpdateInfo(id: id)
                 self.finishInFlightRuntimeTask(key: id, generation: gen)
-                return "\(operation.completedVerb) \(info.displayName) \(targetVersion)."
+                if let cfgErr = outcome.configurationError {
+                    let msg = "\(operation.completedVerb) \(info.displayName) \(targetVersion), but configuration failed: \(cfgErr)"
+                    if !suppressGlobalError { self.errorMessage = msg }
+                    return msg
+                }
+                return "\(operation.completedVerb) and configured \(info.displayName) \(targetVersion)."
             } catch is CancellationError {
                 return "Cancelled \(operation.activeVerb.lowercased()) \(info.displayName)."
             } catch {
@@ -2825,12 +3200,13 @@ final class AppState {
         return await task.value
     }
 
-    /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `proton-arm64`, `retroarch`, `ppsspp`, `dolphin`, `switch-metal`).
+    /// Uninstalls a Lar-managed runtime (`depotdownloader-arm64`, `proton-arm64`, `retroarch`, `ppsspp`, `dolphin`, `switch-metal`, etc.).
     /// Never touches system `/Applications/*.app` installs and refuses while pinned by a running game session.
-    func uninstallRuntime(id: String) async -> String {
+    /// Pass `removeManagedData: true` to also delete `<StorageRoot>/EmulatorData/<id>/`, leaving zero files behind.
+    func uninstallRuntime(id: String, removeManagedData: Bool = false) async -> String {
         let label = Self.friendlyRuntimeName(for: id)
         guard !isChangingRuntimeLocation else {
-            return "Wait for runtime location change to finish before uninstalling."
+            return "Wait for storage location change to finish before uninstalling."
         }
         guard inFlightRuntimeInstallTasks[id] == nil else {
             return "Wait for \(label) to finish installing before uninstalling."
@@ -2839,13 +3215,26 @@ final class AppState {
             return "Runtime manager is unavailable."
         }
         let catalogID = catalogRuntimeID(for: id)
+        // Wait for any serialized background reconfiguration to finish before deleting managed data.
+        if let pendingReconfig = runtimeReconfigTask {
+            await pendingReconfig.value
+        }
+        let protectedPaths = await protectedManagedDataPaths()
         do {
-            try await runtimeManager.uninstallManagedRuntime(runtimeID: catalogID)
+            try await runtimeManager.uninstallManagedRuntime(
+                runtimeID: catalogID,
+                removeManagedData: removeManagedData,
+                protectedPaths: protectedPaths
+            )
             userUninstalledRuntimeIDs.insert(id)
             persistUserUninstalledRuntimes()
+            lastInstallConfigurationErrorByID.removeValue(forKey: id)
+            lastInstallConfigurationErrorByID.removeValue(forKey: catalogID)
             await refreshRuntimes()
             await refreshSingleRuntimeUpdateInfo(id: id)
-            return "Uninstalled \(label)."
+            return removeManagedData
+                ? "Uninstalled \(label) and removed its managed data."
+                : "Uninstalled \(label)."
         } catch {
             let msg = "Could not uninstall \(label): \(error.localizedDescription)"
             errorMessage = msg
@@ -2867,7 +3256,7 @@ final class AppState {
             return msg
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
+            let msg = "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage."
             self.errorMessage = msg
             return msg
         }
@@ -2932,21 +3321,42 @@ final class AppState {
             }
 
             do {
-                _ = try await runtimeUpdateService.installManagedRuntime(
+                let outcome = try await runtimeUpdateService.installManagedRuntime(
                     id: catalogID,
                     version: targetVersion,
                     downloadURL: targetURL,
                     expectedSHA256: expectedSHA256,
-                    operation: .reinstall
+                    operation: .reinstall,
+                    appSettingsProvider: { [weak self] in
+                        await MainActor.run {
+                            self?.currentAppRuntimeSettings ?? AppRuntimeSettings()
+                        }
+                    }
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         self?.publishInstallProgress(key: id, generation: gen, progress: progress)
                     }
                 }
+                if let cfgErr = outcome.configurationError {
+                    let livePath = await runtimeManager.resolvedAppBundlePath(inside: outcome.installedDirectory)
+                        ?? outcome.installedDirectory.path
+                    self.lastInstallConfigurationErrorByID[id] = PendingRuntimeConfigRetry(
+                        storageRootPath: self.paths.dataRoot.standardizedFileURL.path,
+                        installedPath: livePath,
+                        source: .managed,
+                        message: cfgErr
+                    )
+                } else {
+                    self.lastInstallConfigurationErrorByID.removeValue(forKey: id)
+                    self.lastInstallConfigurationErrorByID.removeValue(forKey: catalogID)
+                }
                 if Task.isCancelled {
                     // Promotion already succeeded before late cancellation — refresh UI state without pruning.
                     await self.refreshRuntimes()
                     await self.refreshSingleRuntimeUpdateInfo(id: id)
+                    if let cfgErr = outcome.configurationError {
+                        return "Reinstalled \(freshInfo.displayName) \(targetVersion), but configuration failed: \(cfgErr)"
+                    }
                     return "Reinstalled \(freshInfo.displayName) \(targetVersion)."
                 }
                 // Only prune stale managed versions AFTER the fresh verified copy is live and not cancelled!
@@ -2954,7 +3364,12 @@ final class AppState {
                 await self.refreshRuntimes()
                 await self.refreshSingleRuntimeUpdateInfo(id: id)
                 self.finishInFlightRuntimeTask(key: id, generation: gen)
-                return "Reinstalled \(freshInfo.displayName) \(targetVersion)."
+                if let cfgErr = outcome.configurationError {
+                    let msg = "Reinstalled \(freshInfo.displayName) \(targetVersion), but configuration failed: \(cfgErr)"
+                    self.errorMessage = msg
+                    return msg
+                }
+                return "Reinstalled and configured \(freshInfo.displayName) \(targetVersion)."
             } catch is CancellationError {
                 return "Cancelled reinstalling \(freshInfo.displayName)."
             } catch {
@@ -2967,64 +3382,178 @@ final class AppState {
         return await task.value
     }
 
-    /// Updates the managed runtimes & RetroArch cores root (e.g. a portable SSD `/Volumes/PORTABLE/LarGames`
-    /// or `nil` for standard local storage) live without needing an app restart!
-    /// Refuses while managed runtime downloads or launch preparations are active so in-flight staging
-    /// and promotion always target a single immutable storage root.
+    /// Updates the unified App Storage Location (e.g. an external SSD `/Volumes/MySSD/LarGames`
+    /// or `nil` for "This Mac") live without needing an app restart.
+    ///
+    /// Validates the target folder, copies Save Vault (when following App Storage Location; explicit
+    /// custom vaults stay put) and user custom artwork overrides atomically (rolling back Save Vault
+    /// to its captured previous root if any subsequent guard fails), updates Artwork Cache,
+    /// RuntimeManager, RunnerRegistry, and SavePathResolver, and re-applies modular configurations
+    /// for any already-configured runtimes found in the new storage location.
     @discardableResult
-    func setCustomRuntimesRoot(_ path: String?, alsoMoveSaveVault: Bool = false) async -> String? {
+    func setStorageRoot(
+        _ path: String?,
+        allowSwitchWithoutCopyingWhenOldUnavailable: Bool = false
+    ) async -> String? {
         guard !isChangingRuntimeLocation else {
-            return "A runtime location change is already in progress."
+            return "A storage location change is already in progress."
         }
-        guard inFlightRuntimeInstallTasks.isEmpty && activeLaunchPreparation == nil else {
-            let msg = "Wait for active runtime downloads to finish before changing the runtime location."
+        guard activeSessionsByGameID.isEmpty && launchingGameIDs.isEmpty else {
+            let msg = "Quit any running or launching game before changing the storage location."
             self.errorMessage = msg
             return msg
         }
+        guard inFlightRuntimeInstallTasks.isEmpty && activeLaunchPreparation == nil && installingGameID == nil else {
+            let msg = "Wait for active downloads to finish before changing the storage location."
+            self.errorMessage = msg
+            return msg
+        }
+        guard !isPerformingSaveVaultOp else {
+            let msg = "Wait for Save Vault operations to finish before changing the storage location."
+            self.errorMessage = msg
+            return msg
+        }
+
         isChangingRuntimeLocation = true
         defer { isChangingRuntimeLocation = false }
-        let previousCustomRoot = paths.customRuntimesRoot?.standardizedFileURL.path
+
+        // Wait for any in-flight background reconfiguration pass to finish before switching storage roots.
+        if let pendingReconfig = runtimeReconfigTask {
+            await pendingReconfig.value
+        }
+
+        let oldPaths = paths
         let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let newURL = (trimmed?.isEmpty == false) ? URL(fileURLWithPath: trimmed!, isDirectory: true) : nil
+        let newPaths = oldPaths.withStorageRoot(newURL)
 
-        // Determine whether Save Vault must migrate alongside this storage change BEFORE mutating runtime paths.
-        if alsoMoveSaveVault, let newURL {
-            let vaultURL = newURL.appendingPathComponent("SaveVault", isDirectory: true)
-            let ok = await setCustomSaveVaultPath(vaultURL.path)
-            if !ok {
-                let reason = (saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress.")
-                    .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-                let msg = "Couldn't copy Save Vault to the selected folder: \(reason). Runtime location wasn't changed."
+        if oldPaths.dataRoot.standardizedFileURL == newPaths.dataRoot.standardizedFileURL,
+           oldPaths.isUsingCustomStorageRoot == newPaths.isUsingCustomStorageRoot {
+            return nil
+        }
+
+        // Validate destination root upfront (mounted, writable, real directory, non-symlink).
+        do {
+            try ConfigFileWriter.ensureStorageAvailable(newPaths)
+            try ConfigFileWriter.validateStorageRootCandidate(newPaths.dataRoot)
+        } catch {
+            let msg = error.localizedDescription
+            self.errorMessage = msg
+            return msg
+        }
+
+        let oldStorageAvailable = oldPaths.isStorageRootAvailable
+        if !oldStorageAvailable && !allowSwitchWithoutCopyingWhenOldUnavailable {
+            let msg = "Your previous storage drive isn't connected, so existing Save Vault snapshots and custom artwork can't be copied. Reconnect the drive, or use Switch Without Copying in Settings → Storage."
+            self.errorMessage = msg
+            return msg
+        }
+
+        // Cancel background artwork hydration before migrating custom overrides & switching cache root.
+        backgroundArtworkTask?.cancel()
+        backgroundArtworkProgressText = nil
+
+        // Migrate user-chosen custom artwork overrides when the old storage volume is available.
+        if oldStorageAvailable {
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try ArtworkDiskCache.migrateCustomOverrides(
+                        from: oldPaths.artworkCacheDirectory,
+                        to: newPaths.artworkCacheDirectory,
+                        oldAnchor: oldPaths.dataRoot,
+                        newAnchor: newPaths.dataRoot
+                    )
+                }.value
+            } catch {
+                let msg = "Couldn't copy custom artwork overrides to the new storage location: \(error.localizedDescription). Storage location wasn't changed."
                 self.errorMessage = msg
                 return msg
             }
-        } else if let previousCustomRoot,
-                  let currentVault = customSaveVaultPath,
-                  !currentVault.isEmpty {
-            let normalizedVault = URL(fileURLWithPath: currentVault, isDirectory: true).standardizedFileURL.path
-            let prefix = previousCustomRoot.hasSuffix("/") ? previousCustomRoot : previousCustomRoot + "/"
-            if normalizedVault == previousCustomRoot || normalizedVault.hasPrefix(prefix) {
-                let ok = await useDefaultLocalSaveVault()
-                if !ok {
-                    let reason = (saveVaultStatusMessage ?? "Another Save Vault operation is currently in progress.")
-                        .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-                    let msg = "Couldn't copy Save Vault back to This Mac: \(reason). Reconnect the drive and try again — runtime location wasn't changed."
-                    self.errorMessage = msg
-                    return msg
-                }
+        }
+
+        // Move Save Vault when it follows App Storage Location (customSaveVaultPath == nil), OR when the
+        // user explicitly confirmed "Switch Without Copying" after losing a drive AND their explicit vault
+        // also points at an unmounted volume (e.g. legacy Setup Assistant "Keep Save Vault there too").
+        let explicitVaultOnUnmountedVolume: Bool = {
+            guard allowSwitchWithoutCopyingWhenOldUnavailable,
+                  let customVault = customSaveVaultPath, !customVault.isEmpty
+            else { return false }
+            return !DurableFileIO.isTargetVolumeMounted(forPath: customVault)
+        }()
+        let shouldMigrateSaveVault = (customSaveVaultPath == nil || customSaveVaultPath?.isEmpty == true)
+            || explicitVaultOnUnmountedVolume
+
+        var migratedSaveVault = false
+        var previousVaultRoot: URL?
+        if shouldMigrateSaveVault, let saveVaultManager {
+            isPerformingSaveVaultOp = true
+            previousVaultRoot = await saveVaultManager.currentVaultRoot()
+            let migrationError: String?
+            do {
+                _ = try await saveVaultManager.migrateVaultRoot(
+                    to: newPaths.defaultSaveVaultDirectory,
+                    allowEmptyStartWhenSourceUnavailable: allowSwitchWithoutCopyingWhenOldUnavailable
+                )
+                migratedSaveVault = true
+                migrationError = nil
+            } catch {
+                migrationError = error.localizedDescription
+            }
+
+            if let migrationError {
+                isPerformingSaveVaultOp = false
+                let msg = "Couldn't copy Save Vault to the new storage location: \(migrationError). Storage location wasn't changed."
+                self.errorMessage = msg
+                return msg
             }
         }
 
-        // Re-verify no runtime downloads or launch preparations started during async Save Vault migration.
-        guard inFlightRuntimeInstallTasks.isEmpty && activeLaunchPreparation == nil else {
-            let msg = "Wait for active runtime downloads to finish before changing the runtime location."
+        // Re-verify invariants before committing; if anything unexpectedly became active, roll Save Vault back
+        // to its exact captured previous root while still holding `isPerformingSaveVaultOp`!
+        guard activeSessionsByGameID.isEmpty
+                && launchingGameIDs.isEmpty
+                && inFlightRuntimeInstallTasks.isEmpty
+                && activeLaunchPreparation == nil
+                && installingGameID == nil
+        else {
+            if migratedSaveVault, let saveVaultManager, let previousVaultRoot {
+                _ = try? await saveVaultManager.migrateVaultRoot(
+                    to: previousVaultRoot,
+                    allowEmptyStartWhenSourceUnavailable: allowSwitchWithoutCopyingWhenOldUnavailable
+                )
+            }
+            if shouldMigrateSaveVault {
+                isPerformingSaveVaultOp = false
+            }
+            let msg = "Wait for active games and downloads to finish before changing the storage location."
             self.errorMessage = msg
             return msg
         }
 
-        let newPaths = paths.withCustomRuntimesRoot(newURL)
+        if shouldMigrateSaveVault {
+            isPerformingSaveVaultOp = false
+        }
+
+        // Commit storage root atomically (and rescue an explicit vault whose lost volume was switched off).
+        if explicitVaultOnUnmountedVolume && migratedSaveVault {
+            customSaveVaultPath = nil
+        }
         self.paths = newPaths
-        self.customRuntimesPath = newURL?.path
+        self.storageRootPath = newURL?.path
+        self.lastInstallConfigurationErrorByID.removeAll()
+
+        // Reset automated artwork hydration tracking so covers cleanly re-hydrate in the new cache root.
+        artworkCheckedSignatureByGameID.removeAll()
+        detailArtworkHydratedGameIDs.removeAll()
+        persistArtworkCheckedSignatures()
+
+        if let repository {
+            let cache = ArtworkDiskCache(
+                rootDirectory: newPaths.artworkCacheDirectory,
+                storageAnchorRoot: newPaths.dataRoot
+            )
+            self.artworkManager = ArtworkManager(repository: repository, cache: cache, secrets: secretStore)
+        }
 
         if let runtimeManager {
             await runtimeManager.updatePaths(newPaths)
@@ -3042,9 +3571,30 @@ final class AppState {
                 paths: newPaths
             )
         }
+
         await refreshRuntimes()
+        await applyManagedRuntimeConfigurations(bypassLocationChangeGuard: true)
+        await retryPendingVaultPromotions()
+        await refreshSaveVaultSummary()
+        await refreshArtworkCacheUsage()
+        await refreshStorageLocationUsage()
+        startBackgroundArtworkHydrationIfNeeded()
         await checkAllRuntimeAndAppUpdates()
         return nil
+    }
+
+    @discardableResult
+    func setCustomRuntimesRoot(_ path: String?, alsoMoveSaveVault: Bool = true) async -> String? {
+        let previousCustomVault = customSaveVaultPath
+        if !alsoMoveSaveVault, customSaveVaultPath == nil, let path, !path.isEmpty {
+            // Preserve local Mac Save Vault explicitly if caller opted out of moving it.
+            customSaveVaultPath = paths.defaultSaveVaultDirectory.path
+        }
+        let error = await setStorageRoot(path)
+        if error != nil {
+            customSaveVaultPath = previousCustomVault
+        }
+        return error
     }
 
     func inspectPortableFolder(at url: URL) -> PortableDriveInspection {
@@ -3229,7 +3779,7 @@ final class AppState {
             return msg
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            let msg = "Your runtime location isn't available. Reconnect the drive or switch back to This Mac in Runtimes & Updates."
+            let msg = "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage."
             if !suppressGlobalError { self.errorMessage = msg }
             return msg
         }
@@ -3597,11 +4147,14 @@ final class AppState {
         }
         let inst = preferredInstallation(for: libraryGame)
         let profile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferredSystemRunner = preferredEmulatorBySystem[libraryGame.game.platformSystem]
+            ?? (libraryGame.game.platformSystem.isEmulated ? resolvedRunnerID(for: libraryGame.game.platformSystem) : nil)
         return await savePathResolver.resolve(
             for: libraryGame.game,
             installation: inst,
             override: libraryGame.override,
-            profile: profile
+            profile: profile,
+            preferredSystemRunnerID: preferredSystemRunner
         )
     }
 
@@ -3711,14 +4264,29 @@ final class AppState {
             saveVaultStatusMessage = "Save Vault is unavailable."
             return false
         }
+        guard !isChangingRuntimeLocation else {
+            saveVaultStatusMessage = "Wait for the storage location change to finish before moving Save Vault."
+            return false
+        }
         guard !isPerformingSaveVaultOp else {
             saveVaultStatusMessage = "Another Save Vault operation is currently in progress."
             return false
         }
+        let targetURL = URL(fileURLWithPath: path, isDirectory: true)
+        let targetCanon = targetURL.resolvingSymlinksInPath().standardizedFileURL.path
+        let forbiddenContainers = [paths.emulatorDataRootDirectory, paths.runtimesDirectory]
+        for forbidden in forbiddenContainers {
+            let forbCanon = forbidden.resolvingSymlinksInPath().standardizedFileURL.path
+            let forbPrefix = forbCanon.hasSuffix("/") ? forbCanon : forbCanon + "/"
+            if targetCanon == forbCanon || targetCanon.hasPrefix(forbPrefix) {
+                saveVaultStatusMessage = "Save Vault cannot be placed inside \(forbidden.lastPathComponent). Choose a separate folder."
+                return false
+            }
+        }
         isPerformingSaveVaultOp = true
         defer { isPerformingSaveVaultOp = false }
         do {
-            let migrated = try await saveVaultManager.migrateVaultRoot(to: URL(fileURLWithPath: path, isDirectory: true))
+            let migrated = try await saveVaultManager.migrateVaultRoot(to: targetURL)
             customSaveVaultPath = path
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
@@ -3744,6 +4312,10 @@ final class AppState {
             saveVaultStatusMessage = "Save Vault is unavailable."
             return false
         }
+        guard !isChangingRuntimeLocation else {
+            saveVaultStatusMessage = "Wait for the storage location change to finish before moving Save Vault."
+            return false
+        }
         guard !isPerformingSaveVaultOp else {
             saveVaultStatusMessage = "Another Save Vault operation is currently in progress."
             return false
@@ -3755,9 +4327,10 @@ final class AppState {
             customSaveVaultPath = nil
             await retryPendingVaultPromotions()
             await refreshSaveVaultSummary()
+            let locationLabel = paths.isUsingCustomStorageRoot ? "your App Storage Location" : "This Mac"
             saveVaultStatusMessage = migrated > 0
-                ? "Save Vault now uses This Mac. Your snapshots were copied there."
-                : "Save Vault now uses This Mac."
+                ? "Save Vault now uses \(locationLabel). Your snapshots were copied there."
+                : "Save Vault now uses \(locationLabel)."
             return true
         } catch {
             saveVaultStatusMessage = error.localizedDescription

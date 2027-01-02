@@ -465,13 +465,13 @@ public actor RuntimeManager {
     }
 
     /// Returns the anchored RetroArch cores directory, rejecting symlinked `Cores/` parent directories
-    /// or roots escaping `storageAnchorRoot` when a custom/portable runtime location is configured.
+    /// or roots escaping `storageAnchorRoot`.
     public func anchoredRetroArchCoresDirectory() throws -> URL {
         let fm = FileManager.default
         let dir = effectiveRetroArchCoresDirectory()
-        if paths.isUsingCustomRuntimesRoot {
-            guard paths.isCustomRuntimesRootAvailable else {
-                throw RuntimeManagerError.downloadFailed("Your runtime location isn't available. Reconnect the drive or choose another location before installing emulator cores.")
+        if explicitRetroArchCoresDirectory == nil {
+            guard paths.isStorageRootAvailable else {
+                throw RuntimeManagerError.downloadFailed("Your storage location isn't available. Reconnect the drive or choose another location before installing emulator cores.")
             }
             if fm.fileExists(atPath: dir.path) || !Self.isRealNonSymlinkEntry(at: dir, fileManager: fm) {
                 guard isDirectoryAnchored(dir, fileManager: fm) else {
@@ -563,8 +563,10 @@ public actor RuntimeManager {
         guard (try? Self.validateSafePathSegment(coreName)) != nil else { return nil }
         let fm = FileManager.default
         let primaryDir = effectiveRetroArchCoresDirectory()
-        if paths.isUsingCustomRuntimesRoot {
-            guard paths.isCustomRuntimesRootAvailable else { return nil }
+        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
+            return nil
+        }
+        if explicitRetroArchCoresDirectory == nil {
             if fm.fileExists(atPath: primaryDir.path) || !Self.isRealNonSymlinkEntry(at: primaryDir, fileManager: fm) {
                 guard isDirectoryAnchored(primaryDir, fileManager: fm) else { return nil }
             }
@@ -576,13 +578,10 @@ public actor RuntimeManager {
             guard let safe = Self.containedRegularFile(named: coreName, inside: primaryDir, fileManager: fm) else {
                 return nil
             }
-            if paths.isUsingCustomRuntimesRoot && !PathConfinement.isContained(safe, inside: storageAnchorRoot) {
+            if explicitRetroArchCoresDirectory == nil && !PathConfinement.isContained(safe, inside: storageAnchorRoot) {
                 return nil
             }
             return safe
-        }
-        if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return nil
         }
         let standardDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/RetroArch/cores", isDirectory: true)
@@ -639,6 +638,8 @@ public actor RuntimeManager {
         let runtimesDir = root.appendingPathComponent("Runtimes", isDirectory: true)
         let coresDir = root.appendingPathComponent("Cores", isDirectory: true)
         let saveVaultDir = root.appendingPathComponent("SaveVault", isDirectory: true)
+        let emuDataDir = root.appendingPathComponent("EmulatorData", isDirectory: true)
+        let prefixesDir = root.appendingPathComponent("Prefixes", isDirectory: true)
 
         var foundRuntimes: [String] = []
         var catalogEntries: [(String, String)] = [
@@ -658,12 +659,18 @@ public actor RuntimeManager {
         }
         let coreCount = ((try? fm.contentsOfDirectory(atPath: coresDir.path)) ?? [])
             .filter { $0.hasSuffix("_libretro.dylib") }.count
+        let emuDataCount = ((try? fm.contentsOfDirectory(atPath: emuDataDir.path)) ?? [])
+            .filter { !$0.hasPrefix(".") }.count
+        let prefixCount = ((try? fm.contentsOfDirectory(atPath: prefixesDir.path)) ?? [])
+            .filter { !$0.hasPrefix(".") }.count
         let hasSaveVault = fm.fileExists(atPath: saveVaultDir.path)
         return PortableDriveInspection(
             rootPath: root.path,
             foundRuntimes: foundRuntimes,
             coreCount: coreCount,
-            hasSaveVault: hasSaveVault
+            hasSaveVault: hasSaveVault,
+            emulatorDataCount: emuDataCount,
+            prefixCount: prefixCount
         )
     }
 
@@ -799,7 +806,7 @@ public actor RuntimeManager {
             return .invalidSignature(detail: failure)
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
+            return .missing(guidance: "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage.")
         }
         return .missing(
             guidance: "Install Protium from Runtimes & Updates, or let Lar Games install it when you launch a Windows game."
@@ -844,7 +851,7 @@ public actor RuntimeManager {
         }
 
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
+            return .missing(guidance: "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage.")
         }
         return .missing(guidance: "Choose and install \(names.first ?? managedID) in Lar Games or place it in /Applications.")
     }
@@ -916,7 +923,7 @@ public actor RuntimeManager {
             }
         }
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
-            return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
+            return .missing(guidance: "Your storage location isn't available. Reconnect the drive or choose another location in Settings → Storage.")
         }
         return .missing(guidance: "Installs automatically when you download a Windows Steam game.")
     }
@@ -1512,34 +1519,77 @@ public actor RuntimeManager {
         return prevTarget
     }
 
+    /// Resolves the `.app` bundle path inside a newly promoted version directory when present.
+    public func resolvedAppBundlePath(inside versionDirectory: URL) -> String? {
+        findContainedAppBundle(inside: versionDirectory, fileManager: .default)?.path
+    }
+
     /// Uninstalls a Lar-managed runtime under `Runtimes/<runtimeID>/` (NEVER touches `/Applications` or system tools).
     /// Anchors containment to `storageAnchorRoot` (rejecting symlinked `Runtimes/` or `Runtimes/<runtimeID>` parents
     /// so external files can never be deleted), and refuses with `.runtimeInUse` while pinned by an active session.
-    public func uninstallManagedRuntime(runtimeID: String) throws {
+    /// When `removeManagedData` is `true`, also removes `<StorageRoot>/EmulatorData/<runtimeID>/` after verifying
+    /// no protected path (such as a custom Save Vault) overlaps it.
+    public func uninstallManagedRuntime(
+        runtimeID: String,
+        removeManagedData: Bool = false,
+        protectedPaths: [URL] = []
+    ) throws {
         try Self.validateSafePathSegment(runtimeID)
+        guard paths.isStorageRootAvailable else {
+            throw RuntimeManagerError.downloadFailed("Your storage location isn't available. Reconnect the drive before uninstalling.")
+        }
         let fm = FileManager.default
         guard isDirectoryAnchored(paths.runtimesDirectory, fileManager: fm) else {
             throw RuntimeManagerError.unsafeArchiveEntry("Refused to uninstall: Runtimes directory escapes the configured storage root.")
         }
         let runtimeRoot = paths.runtimesDirectory.appendingPathComponent(runtimeID, isDirectory: true)
-        guard (try? fm.attributesOfItem(atPath: runtimeRoot.path)) != nil else { return }
-        guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else {
-            throw RuntimeManagerError.unsafeArchiveEntry("Refused to uninstall: managed runtime path '\(runtimeID)' escapes the configured storage root.")
-        }
+        let runtimeExists = (try? fm.attributesOfItem(atPath: runtimeRoot.path)) != nil
+        if runtimeExists {
+            guard isDirectoryAnchored(runtimeRoot, fileManager: fm) else {
+                throw RuntimeManagerError.unsafeArchiveEntry("Refused to uninstall: managed runtime path '\(runtimeID)' escapes the configured storage root.")
+            }
 
-        let canonicalRoot = runtimeRoot.resolvingSymlinksInPath().standardizedFileURL.path
-        let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
-        for (pinned, sessions) in pinnedSessionsByPath where !sessions.isEmpty {
-            let canonicalPinned = URL(fileURLWithPath: pinned).resolvingSymlinksInPath().standardizedFileURL.path
-            if canonicalPinned == canonicalRoot || canonicalPinned.hasPrefix(prefix) {
+            let canonicalRoot = runtimeRoot.resolvingSymlinksInPath().standardizedFileURL.path
+            let prefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+            for (pinned, sessions) in pinnedSessionsByPath where !sessions.isEmpty {
+                let canonicalPinned = URL(fileURLWithPath: pinned).resolvingSymlinksInPath().standardizedFileURL.path
+                if canonicalPinned == canonicalRoot || canonicalPinned.hasPrefix(prefix) {
+                    throw RuntimeManagerError.runtimeInUse(runtimeID)
+                }
+            }
+            if isRuntimePathPinned(runtimeRoot.path) {
                 throw RuntimeManagerError.runtimeInUse(runtimeID)
             }
-        }
-        if isRuntimePathPinned(runtimeRoot.path) {
-            throw RuntimeManagerError.runtimeInUse(runtimeID)
+
+            // Preflight protected-path overlap on `Runtimes/<runtimeID>` BEFORE deleting anything!
+            try ConfigFileWriter.validateNoProtectedPathOverlap(for: runtimeRoot, protectedPaths: protectedPaths)
         }
 
-        try fm.removeItem(at: runtimeRoot)
+        // For non-emulator PC tools (`proton-arm64`, `depotdownloader-arm64`), `EmulatorData/<id>`
+        // only holds `.lar-configured.json` (prefixes and libraries stay safe under `Prefixes/` and `Library/`).
+        let shouldCleanMarkerOnly = (runtimeID == "proton-arm64" || runtimeID == "depotdownloader-arm64")
+        let willRemoveManagedData = removeManagedData || shouldCleanMarkerOnly
+
+        // Preflight `EmulatorData/<runtimeID>` confinement and protected-path overlap BEFORE deleting the runtime!
+        if willRemoveManagedData {
+            try ConfigFileWriter.preflightRemoveManagedDataDirectory(
+                runtimeID: runtimeID,
+                paths: paths,
+                protectedPaths: protectedPaths
+            )
+        }
+
+        if runtimeExists {
+            try fm.removeItem(at: runtimeRoot)
+        }
+
+        if willRemoveManagedData {
+            try RuntimeConfigurationService().removeManagedData(
+                runtimeID: runtimeID,
+                paths: paths,
+                protectedPaths: protectedPaths
+            )
+        }
     }
 
     private static func validateSafePathSegment(_ segment: String) throws {
