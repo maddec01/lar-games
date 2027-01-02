@@ -181,4 +181,4 @@ Lar Games orchestrates and interoperates with open-source projects distributed s
 - SteamRE / DepotDownloader (GPL-2.0, invoked as a separate standalone CLI tool)
 - Ludusavi Manifest (MIT)
 - Valve Proton / Wine / FEX / DXMT / mtld3d / Mesa KosmicKrisp / vkd3d-proton / Protium
-- RetroArch / libretro cores, PPSSPP, Dolphin, and RetroAchievements
+- RetroArch / libretro cores, PPSSPP, Dolphin, RetroAchievements, and other curated Apple Silicon emulators
