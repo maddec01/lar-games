@@ -210,14 +210,17 @@ jobs:
                     echo "::warning::SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are not configured in release secrets; ScreenScraper sign-in will be unavailable in this build (Libretro Thumbnails and local artwork remain active)."
                   fi
 
-            - name: Set git's default branch
-              run: git config --global init.defaultBranch main
-
             - name: Check out the Release commit
               uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
               with:
                   ref: ${{ needs.plan.outputs.sha }}
                   persist-credentials: false
+
+            - name: Cache Sparkle package
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/SourcePackages
+                  key: sparkle-source-packages-${{ runner.os }}-${{ hashFiles('LarGames.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
             - name: Build, sign, notarize, staple and package Lar Games
               env:
@@ -239,7 +242,8 @@ jobs:
                     --version "$VERSION" \
                     --build-number "$BUILD_NUMBER" \
                     --tag "$TAG" \
-                    --output-dir "$GITHUB_WORKSPACE/release-assets"
+                    --output-dir "$GITHUB_WORKSPACE/release-assets" \
+                    --cloned-source-packages-dir "$RUNNER_TEMP/SourcePackages"
 
             - name: Report the dry run
               if: ${{ inputs.dry_run }}

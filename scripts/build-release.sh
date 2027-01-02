@@ -8,6 +8,7 @@
 # Usage:
 #   bash scripts/build-release.sh [--unsigned] [--version <v>] [--build-number <n>]
 #                                 [--tag <tag>] [--output-dir <dir>]
+#                                 [--cloned-source-packages-dir <dir>]
 
 set -euo pipefail
 
@@ -21,6 +22,7 @@ VERSION=""
 BUILD_NUMBER=""
 TAG=""
 OUTPUT_DIR="$REPO_ROOT/release-assets"
+CLONED_SOURCE_PACKAGES_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +31,7 @@ while [[ $# -gt 0 ]]; do
     --build-number) BUILD_NUMBER="$2"; shift 2 ;;
     --tag) TAG="$2"; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    --cloned-source-packages-dir) CLONED_SOURCE_PACKAGES_DIR="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,6 +63,20 @@ cleanup() {
 trap cleanup EXIT
 
 derive_sparkle_public_key() {
+  local raw_b64 decoded_file byte_len
+  raw_b64=$(tr -d '[:space:]')
+  decoded_file="$WORK_DIR/sparkle-eddsa-key.bin"
+  if printf '%s' "$raw_b64" | base64 --decode > "$decoded_file" 2>/dev/null; then
+    byte_len=$(wc -c < "$decoded_file" | tr -d '[:space:]')
+    if [[ "$byte_len" -eq 64 || "$byte_len" -eq 96 ]]; then
+      tail -c 32 "$decoded_file" | base64 | tr -d '[:space:]'
+      printf '\n'
+      rm -f "$decoded_file"
+      return 0
+    fi
+  fi
+  rm -f "$decoded_file"
+
   local script_file="$WORK_DIR/derive-sparkle-key.swift"
   cat > "$script_file" <<'SWIFT'
 import CryptoKit
@@ -83,7 +100,7 @@ if decoded.count == 32 {
     exit(1)
 }
 SWIFT
-  swift "$script_file"
+  printf '%s' "$raw_b64" | swift "$script_file"
 }
 
 if [[ "$UNSIGNED" -eq 0 ]]; then
@@ -103,11 +120,21 @@ fi
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 DERIVED_DATA="$WORK_DIR/DerivedData"
+SOURCE_PACKAGES_DIR="$DERIVED_DATA/SourcePackages"
+XCODEBUILD_EXTRA_ARGS=()
+
+if [[ -n "$CLONED_SOURCE_PACKAGES_DIR" ]]; then
+  mkdir -p "$CLONED_SOURCE_PACKAGES_DIR"
+  SOURCE_PACKAGES_DIR="$(cd "$CLONED_SOURCE_PACKAGES_DIR" && pwd)"
+  XCODEBUILD_EXTRA_ARGS+=(-clonedSourcePackagesDirPath "$SOURCE_PACKAGES_DIR")
+fi
 
 echo "==> Building Apple silicon (arm64) Release ($VERSION, build $BUILD_NUMBER)..."
 HARDENED_FLAG="YES"
+DEBUG_INFO_FORMAT="dwarf-with-dsym"
 if [[ "$UNSIGNED" -eq 1 ]]; then
   HARDENED_FLAG="NO"
+  DEBUG_INFO_FORMAT="dwarf"
 fi
 
 xcodebuild \
@@ -116,11 +143,15 @@ xcodebuild \
   -configuration Release \
   -destination 'generic/platform=macOS' \
   -derivedDataPath "$DERIVED_DATA" \
+  -onlyUsePackageVersionsFromResolvedFile \
+  ${XCODEBUILD_EXTRA_ARGS[@]+"${XCODEBUILD_EXTRA_ARGS[@]}"} \
   ARCHS="arm64" \
   ONLY_ACTIVE_ARCH=NO \
   CODE_SIGN_IDENTITY="-" \
   CODE_SIGN_STYLE=Manual \
   ENABLE_HARDENED_RUNTIME="$HARDENED_FLAG" \
+  DEBUG_INFORMATION_FORMAT="$DEBUG_INFO_FORMAT" \
+  COMPILER_INDEX_STORE_ENABLE=NO \
   build
 
 BUILT_APP="$DERIVED_DATA/Build/Products/Release/${APP_NAME}.app"
@@ -130,7 +161,7 @@ cp -R "$BUILT_APP" "$STAGE_APP"
 echo "==> Embedding third-party notices (including verbatim Sparkle LICENSE)..."
 mkdir -p "$STAGE_APP/Contents/Resources"
 cp "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE_APP/Contents/Resources/THIRD_PARTY_NOTICES.md"
-SPARKLE_LICENSE="$DERIVED_DATA/SourcePackages/artifacts/sparkle/Sparkle/LICENSE"
+SPARKLE_LICENSE="$SOURCE_PACKAGES_DIR/artifacts/sparkle/Sparkle/LICENSE"
 if [[ ! -f "$SPARKLE_LICENSE" ]]; then
   echo "build-release: expected Sparkle LICENSE at $SPARKLE_LICENSE" >&2
   exit 1
@@ -303,7 +334,7 @@ hdiutil create \
   -volname "$APP_NAME" \
   -srcfolder "$DMG_STAGE" \
   -ov \
-  -format UDZO \
+  -format ULFO \
   "$DMG_PATH"
 
 if [[ "$UNSIGNED" -eq 0 ]]; then
@@ -317,7 +348,7 @@ if [[ "$UNSIGNED" -eq 0 ]]; then
   xcrun stapler staple "$DMG_PATH"
 
   echo "==> Generating EdDSA-signed Sparkle appcast.xml using SwiftPM-verified generate_appcast..."
-  GENERATE_APPCAST="$DERIVED_DATA/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_appcast"
+  GENERATE_APPCAST="$SOURCE_PACKAGES_DIR/artifacts/sparkle/Sparkle/bin/generate_appcast"
   if [[ ! -x "$GENERATE_APPCAST" ]]; then
     echo "build-release: expected SwiftPM Sparkle tool at $GENERATE_APPCAST" >&2
     exit 1
