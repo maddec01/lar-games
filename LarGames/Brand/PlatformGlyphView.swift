@@ -432,6 +432,130 @@ private struct PlatformGlyphShape: Shape {
         case (.arcade, .softFill):
             path.addRoundedRect(in: r(0.32, 0.30, 0.36, 0.20), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
 
+        // MARK: - Nintendo Switch 2 (wider rounded Joy-Con 2 silhouette + larger tablet screen)
+        case (.nintendoSwitch2, .stroke):
+            path.addRoundedRect(in: r(0.24, 0.17, 0.52, 0.66), cornerSize: CGSize(width: s * 0.05, height: s * 0.05))
+            path.addRoundedRect(in: r(0.05, 0.17, 0.16, 0.66), cornerSize: CGSize(width: s * 0.08, height: s * 0.08))
+            path.addRoundedRect(in: r(0.79, 0.17, 0.16, 0.66), cornerSize: CGSize(width: s * 0.08, height: s * 0.08))
+        case (.nintendoSwitch2, .softFill):
+            path.addRoundedRect(in: r(0.29, 0.23, 0.42, 0.54), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.nintendoSwitch2, .solidFill):
+            path.addEllipse(in: r(0.095, 0.30, 0.075, 0.075))
+            path.addEllipse(in: r(0.83, 0.58, 0.075, 0.075))
+            path.addRoundedRect(in: r(0.42, 0.46, 0.16, 0.08), cornerSize: CGSize(width: s * 0.02, height: s * 0.02))
+
+        // MARK: - Wii U (wide rounded GamePad with large central screen & twin sticks)
+        case (.wiiU, .stroke):
+            path.addRoundedRect(in: r(0.05, 0.24, 0.90, 0.52), cornerSize: CGSize(width: s * 0.14, height: s * 0.14))
+            path.addRoundedRect(in: r(0.27, 0.32, 0.46, 0.36), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.wiiU, .softFill):
+            path.addRoundedRect(in: r(0.27, 0.32, 0.46, 0.36), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.wiiU, .solidFill):
+            path.addEllipse(in: r(0.12, 0.34, 0.085, 0.085))
+            path.addEllipse(in: r(0.795, 0.34, 0.085, 0.085))
+
+        // MARK: - PlayStation 2 (iconic tall monolithic console with vertical ribs)
+        case (.ps2, .stroke):
+            path.addRoundedRect(in: r(0.24, 0.10, 0.52, 0.80), cornerSize: CGSize(width: s * 0.04, height: s * 0.04))
+            path.move(to: p(0.46, 0.10)); path.addLine(to: p(0.46, 0.90))
+        case (.ps2, .softStroke):
+            path.move(to: p(0.58, 0.22)); path.addLine(to: p(0.58, 0.78))
+            path.move(to: p(0.66, 0.22)); path.addLine(to: p(0.66, 0.78))
+        case (.ps2, .solidFill):
+            path.addRoundedRect(in: r(0.31, 0.24, 0.08, 0.36), cornerSize: CGSize(width: s * 0.02, height: s * 0.02))
+
+        // MARK: - PlayStation 3 (curved sleek monolith with optical disc slot)
+        case (.ps3, .stroke):
+            path.move(to: p(0.24, 0.14))
+            path.addQuadCurve(to: p(0.76, 0.14), control: p(0.50, 0.07))
+            path.addLine(to: p(0.76, 0.86))
+            path.addQuadCurve(to: p(0.24, 0.86), control: p(0.50, 0.92))
+            path.closeSubpath()
+            path.move(to: p(0.60, 0.24)); path.addLine(to: p(0.60, 0.74))
+        case (.ps3, .softFill):
+            path.addRoundedRect(in: r(0.31, 0.22, 0.22, 0.56), cornerSize: CGSize(width: s * 0.04, height: s * 0.04))
+
+        // MARK: - PlayStation Vita (smooth oval handheld with wide screen & dual sticks)
+        case (.psVita, .stroke):
+            path.addRoundedRect(in: r(0.05, 0.28, 0.90, 0.44), cornerSize: CGSize(width: s * 0.22, height: s * 0.22))
+            path.addRoundedRect(in: r(0.26, 0.35, 0.48, 0.30), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.psVita, .softFill):
+            path.addRoundedRect(in: r(0.26, 0.35, 0.48, 0.30), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.psVita, .solidFill):
+            path.addEllipse(in: r(0.13, 0.53, 0.075, 0.075))
+            path.addEllipse(in: r(0.795, 0.53, 0.075, 0.075))
+            path.addEllipse(in: r(0.13, 0.39, 0.065, 0.065))
+            path.addEllipse(in: r(0.805, 0.39, 0.065, 0.065))
+
+        // MARK: - Original Xbox (bold angular X-chassis console)
+        case (.xbox, .stroke):
+            path.addRoundedRect(in: r(0.10, 0.20, 0.80, 0.60), cornerSize: CGSize(width: s * 0.08, height: s * 0.08))
+            path.move(to: p(0.14, 0.24)); path.addLine(to: p(0.86, 0.76))
+            path.move(to: p(0.86, 0.24)); path.addLine(to: p(0.14, 0.76))
+        case (.xbox, .solidFill):
+            path.addEllipse(in: r(0.39, 0.39, 0.22, 0.22))
+
+        // MARK: - Sega CD (console + side disc drive)
+        case (.segaCD, .stroke):
+            path.addRoundedRect(in: r(0.08, 0.24, 0.84, 0.52), cornerSize: CGSize(width: s * 0.07, height: s * 0.07))
+            path.addEllipse(in: r(0.49, 0.31, 0.36, 0.36))
+        case (.segaCD, .softFill):
+            path.addEllipse(in: r(0.49, 0.31, 0.36, 0.36))
+        case (.segaCD, .solidFill):
+            path.addEllipse(in: r(0.63, 0.45, 0.08, 0.08))
+            path.addRoundedRect(in: r(0.16, 0.38, 0.24, 0.10), cornerSize: CGSize(width: s * 0.02, height: s * 0.02))
+
+        // MARK: - Sega 32X (curved add-on cartridge dome)
+        case (.sega32X, .stroke):
+            path.move(to: p(0.16, 0.48))
+            path.addQuadCurve(to: p(0.84, 0.48), control: p(0.50, 0.10))
+            path.addLine(to: p(0.76, 0.78))
+            path.addLine(to: p(0.24, 0.78))
+            path.closeSubpath()
+        case (.sega32X, .mediumFill):
+            path.addRoundedRect(in: r(0.32, 0.40, 0.36, 0.12), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+
+        // MARK: - Atari 7800 (sleek angular console deck with metallic band)
+        case (.atari7800, .stroke):
+            path.addRoundedRect(in: r(0.10, 0.24, 0.80, 0.52), cornerSize: CGSize(width: s * 0.06, height: s * 0.06))
+        case (.atari7800, .mediumFill):
+            path.addRoundedRect(in: r(0.10, 0.42, 0.80, 0.14), cornerSize: CGSize(width: s * 0.02, height: s * 0.02))
+        case (.atari7800, .solidFill):
+            path.addEllipse(in: r(0.22, 0.62, 0.07, 0.07))
+            path.addEllipse(in: r(0.34, 0.62, 0.07, 0.07))
+
+        // MARK: - Atari Lynx (wide angled handheld)
+        case (.atariLynx, .stroke):
+            path.addRoundedRect(in: r(0.05, 0.26, 0.90, 0.48), cornerSize: CGSize(width: s * 0.12, height: s * 0.12))
+            path.addRoundedRect(in: r(0.31, 0.34, 0.38, 0.32), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.atariLynx, .softFill):
+            path.addRoundedRect(in: r(0.31, 0.34, 0.38, 0.32), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.atariLynx, .solidFill):
+            path.addEllipse(in: r(0.13, 0.44, 0.10, 0.10))
+            path.addEllipse(in: r(0.75, 0.40, 0.075, 0.075))
+            path.addEllipse(in: r(0.81, 0.51, 0.075, 0.075))
+
+        // MARK: - WonderSwan (slim dual-D-pad handheld)
+        case (.wonderSwan, .stroke):
+            path.addRoundedRect(in: r(0.08, 0.26, 0.84, 0.48), cornerSize: CGSize(width: s * 0.10, height: s * 0.10))
+            path.addRoundedRect(in: r(0.35, 0.33, 0.36, 0.34), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.wonderSwan, .softFill):
+            path.addRoundedRect(in: r(0.35, 0.33, 0.36, 0.34), cornerSize: CGSize(width: s * 0.03, height: s * 0.03))
+        case (.wonderSwan, .solidFill):
+            path.addEllipse(in: r(0.15, 0.37, 0.07, 0.07))
+            path.addEllipse(in: r(0.15, 0.55, 0.07, 0.07))
+            path.addEllipse(in: r(0.77, 0.46, 0.08, 0.08))
+
+        // MARK: - Virtual Boy (dual-eyepiece visor on stand)
+        case (.virtualBoy, .stroke):
+            path.addRoundedRect(in: r(0.14, 0.18, 0.72, 0.38), cornerSize: CGSize(width: s * 0.12, height: s * 0.12))
+            path.move(to: p(0.38, 0.56)); path.addLine(to: p(0.28, 0.86))
+            path.move(to: p(0.62, 0.56)); path.addLine(to: p(0.72, 0.86))
+            path.move(to: p(0.32, 0.74)); path.addLine(to: p(0.68, 0.74))
+        case (.virtualBoy, .softFill):
+            path.addEllipse(in: r(0.24, 0.27, 0.18, 0.18))
+            path.addEllipse(in: r(0.58, 0.27, 0.18, 0.18))
+
         // MARK: - Other (minimal cartridge)
         case (.other, .stroke):
             path.addRoundedRect(in: r(0.20, 0.12, 0.60, 0.76), cornerSize: CGSize(width: s * 0.08, height: s * 0.08))

@@ -641,14 +641,14 @@ public actor RuntimeManager {
         let saveVaultDir = root.appendingPathComponent("SaveVault", isDirectory: true)
 
         var foundRuntimes: [String] = []
-        for (id, label) in [
+        var catalogEntries: [(String, String)] = [
             ("proton-arm64", "Windows Runtime (Protium)"),
-            ("retroarch", "RetroArch"),
-            ("ppsspp", "PPSSPP"),
-            ("dolphin", "Dolphin"),
-            ("switch-metal", "MacGlantine (Switch)"),
             ("depotdownloader-arm64", "Windows Steam Downloader"),
-        ] {
+        ]
+        for suggestion in EmulatorSuggestionCatalog.allSuggestions {
+            catalogEntries.append((suggestion.managedRuntimeID, suggestion.displayName))
+        }
+        for (id, label) in catalogEntries {
             let current = runtimesDir.appendingPathComponent("\(id)/current", isDirectory: true)
             if fm.fileExists(atPath: current.path) {
                 let resolved = current.resolvingSymlinksInPath()
@@ -820,31 +820,73 @@ public actor RuntimeManager {
                 let resolvedCurrent = managedCurrent.resolvingSymlinksInPath()
                 if Self.isManagedPathContained(resolvedCurrent, inside: managedRuntimeRoot),
                    PathConfinement.isContained(resolvedCurrent, inside: storageAnchorRoot),
-                   let apps = try? fm.contentsOfDirectory(at: resolvedCurrent, includingPropertiesForKeys: nil),
-                   let app = apps.first(where: {
-                       $0.pathExtension.lowercased() == "app"
-                           && Self.isManagedPathContained($0, inside: resolvedCurrent)
-                           && PathConfinement.isContained($0, inside: storageAnchorRoot)
-                           && Self.hasBundleExecutable(at: $0)
-                   }) {
+                   let app = findContainedAppBundle(inside: resolvedCurrent, fileManager: fm) {
                     let ver = Self.bundleVersionString(at: app) ?? resolvedCurrent.lastPathComponent
                     return .ready(version: ver, path: app.path, source: .managed, isCodeSignVerified: false)
                 }
             }
         }
 
-        for name in names {
-            let appURL = applicationsDirectory.appendingPathComponent("\(name).app", isDirectory: true)
-            if fm.fileExists(atPath: appURL.path), Self.hasBundleExecutable(at: appURL) {
-                let ver = Self.bundleVersionString(at: appURL) ?? "Installed"
-                return .ready(version: ver, path: appURL.path, source: .systemApplication, isCodeSignVerified: false)
+        var searchDirectories: [URL] = [applicationsDirectory]
+        if applicationsDirectory.standardizedFileURL.path == "/Applications" {
+            let userApps = fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications", isDirectory: true)
+            searchDirectories.append(userApps)
+        }
+
+        for dir in searchDirectories {
+            for name in names {
+                let appURL = dir.appendingPathComponent("\(name).app", isDirectory: true)
+                if fm.fileExists(atPath: appURL.path), Self.hasBundleExecutable(at: appURL) {
+                    let ver = Self.bundleVersionString(at: appURL) ?? "Installed"
+                    return .ready(version: ver, path: appURL.path, source: .systemApplication, isCodeSignVerified: false)
+                }
             }
         }
 
         if paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable {
             return .missing(guidance: "Your runtime location isn't available. Reconnect the drive or choose another location in Runtimes & Updates.")
         }
-        return .missing(guidance: "Install \(names.first ?? managedID) in /Applications, or let Lar Games install it automatically.")
+        return .missing(guidance: "Choose and install \(names.first ?? managedID) in Lar Games or place it in /Applications.")
+    }
+
+    /// Locates a contained `.app` bundle either directly inside `root` or one level down
+    /// (for archives that extract into a versioned top-level folder), rejecting any symlink escape.
+    private func findContainedAppBundle(inside root: URL, fileManager fm: FileManager) -> URL? {
+        guard let entries = try? fm.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return nil }
+
+        let sorted = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if let direct = sorted.first(where: {
+            $0.pathExtension.lowercased() == "app"
+                && Self.isManagedPathContained($0, inside: root)
+                && PathConfinement.isContained($0, inside: storageAnchorRoot)
+                && Self.hasBundleExecutable(at: $0)
+        }) {
+            return direct
+        }
+
+        for dir in sorted {
+            guard dir.pathExtension.lowercased() != "app",
+                  Self.isRealNonSymlinkEntry(at: dir, fileManager: fm),
+                  Self.isManagedPathContained(dir, inside: root),
+                  PathConfinement.isContained(dir, inside: storageAnchorRoot),
+                  (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  let nested = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            else { continue }
+
+            if let match = nested.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }).first(where: {
+                $0.pathExtension.lowercased() == "app"
+                    && Self.isManagedPathContained($0, inside: root)
+                    && PathConfinement.isContained($0, inside: storageAnchorRoot)
+                    && Self.hasBundleExecutable(at: $0)
+            }) {
+                return match
+            }
+        }
+        return nil
     }
 
     public func resolveDepotDownloaderBinary() -> RuntimeStatus {
@@ -906,10 +948,6 @@ public actor RuntimeManager {
             : .unsupportedHost(reason: "Requires Apple silicon and macOS 26+.")
 
         let protonStatus = await resolveWindowsProtonRuntime()
-        let retroArchStatus = resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")
-        let ppssppStatus = resolveEmulatorApp(names: ["PPSSPPSDL", "PPSSPP"], managedID: "ppsspp")
-        let dolphinStatus = resolveEmulatorApp(names: ["Dolphin"], managedID: "dolphin")
-        let switchStatus = resolveEmulatorApp(names: SwitchRunner.detectedSwitchAppNames, managedID: "switch-metal")
         let coreCount = installedRetroArchCoreNames().count
 
         func canRollbackManaged(_ status: RuntimeStatus, runtimeID: String) -> Bool {
@@ -919,7 +957,7 @@ public actor RuntimeManager {
             return false
         }
 
-        return [
+        var summaries: [DetectedRuntimeSummary] = [
             DetectedRuntimeSummary(
                 runnerID: .nativeMacOS,
                 displayName: "Native macOS",
@@ -933,60 +971,26 @@ public actor RuntimeManager {
                 detail: protonDetail(for: protonStatus),
                 canRollback: canRollbackManaged(protonStatus, runtimeID: "proton-arm64")
             ),
-            DetectedRuntimeSummary(
-                runnerID: .retroArch,
-                displayName: "RetroArch",
-                status: retroArchStatus,
-                detail: retroArchStatus.isReady
-                    ? "\(coreCount) emulator \(coreCount == 1 ? "core" : "cores") installed."
-                    : "Plays Nintendo, Sega, PlayStation, Arcade, and handheld ROMs.",
-                canRollback: canRollbackManaged(retroArchStatus, runtimeID: "retroarch")
-            ),
-            DetectedRuntimeSummary(
-                runnerID: .ppsspp,
-                displayName: "PPSSPP",
-                status: ppssppStatus,
-                detail: "PlayStation Portable emulator for Apple silicon.",
-                canRollback: canRollbackManaged(ppssppStatus, runtimeID: "ppsspp")
-            ),
-            DetectedRuntimeSummary(
-                runnerID: .dolphin,
-                displayName: "Dolphin",
-                status: dolphinStatus,
-                detail: "GameCube and Wii emulator for Apple silicon.",
-                canRollback: canRollbackManaged(dolphinStatus, runtimeID: "dolphin")
-            ),
-            DetectedRuntimeSummary(
-                runnerID: .switchMetal,
-                displayName: switchDisplayName(for: switchStatus),
-                status: switchStatus,
-                detail: switchDetail(for: switchStatus),
-                canRollback: canRollbackManaged(switchStatus, runtimeID: "switch-metal")
-            ),
         ]
-    }
 
-    private func switchDisplayName(for status: RuntimeStatus) -> String {
-        if let path = status.resolvedPath {
-            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-            if !name.isEmpty {
-                return "\(name) (Switch)"
+        for suggestion in EmulatorSuggestionCatalog.allSuggestions {
+            let status = resolveEmulatorApp(names: suggestion.appBundleNames, managedID: suggestion.managedRuntimeID)
+            let detail: String
+            if suggestion.runnerID == .retroArch && status.isReady {
+                detail = "\(coreCount) emulator \(coreCount == 1 ? "core" : "cores") installed · \(suggestion.tagline)"
+            } else {
+                detail = suggestion.tagline
             }
+            summaries.append(DetectedRuntimeSummary(
+                runnerID: suggestion.runnerID,
+                displayName: suggestion.displayName,
+                status: status,
+                detail: detail,
+                canRollback: canRollbackManaged(status, runtimeID: suggestion.managedRuntimeID)
+            ))
         }
-        return "Switch Emulator (MacGlantine)"
-    }
 
-    private func switchDetail(for status: RuntimeStatus) -> String {
-        if case let .ready(_, path, source, _) = status {
-            let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-            if name.lowercased().contains("glantine") {
-                return source == .managed
-                    ? "MacGlantine managed by Lar Games (Switch 1 & 2)."
-                    : "MacGlantine detected in /Applications (Switch 1 & 2)."
-            }
-            return "\(name) detected in /Applications."
-        }
-        return "Installs MacGlantine directly inside Lar Games for Switch 1 & 2, or detects Ryujinx, Eden, or Sudachi in /Applications."
+        return summaries
     }
 
     private func protonDetail(for status: RuntimeStatus) -> String {

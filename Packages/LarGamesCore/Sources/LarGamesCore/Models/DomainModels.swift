@@ -27,20 +27,69 @@ public enum RunnerID: String, Codable, CaseIterable, Sendable, Identifiable {
     case nativeMacOS = "native-macos"
     case windowsProton = "windows-proton"
     case retroArch = "retroarch"
-    case ppsspp = "ppsspp"
+    case ares = "ares"
+    case mesen = "mesen"
+    case sameBoy = "sameboy"
+    case mgba = "mgba"
+    case melonDS = "melonds"
+    case azahar = "azahar"
+    case panda3ds = "panda3ds"
     case dolphin = "dolphin"
+    case cemu = "cemu"
     case switchMetal = "switch-metal"
+    case ryubing = "ryubing"
+    case lichii = "lichii"
+    case eglantine = "eglantine"
+    case duckStation = "duckstation"
+    case ppsspp = "ppsspp"
+    case armsx2 = "armsx2"
+    case playPS2 = "play-ps2"
+    case rpcs3 = "rpcs3"
+    case vita3k = "vita3k"
+    case flycast = "flycast"
+    case xemu = "xemu"
 
     public var id: String { rawValue }
+
+    public var isEmulator: Bool {
+        self != .nativeMacOS && self != .windowsProton
+    }
+
+    /// Managed directory identifier inside `Runtimes/<id>/`.
+    public var managedRuntimeID: String? {
+        switch self {
+        case .nativeMacOS: return nil
+        case .windowsProton: return "proton-arm64"
+        default: return rawValue
+        }
+    }
 
     public var displayName: String {
         switch self {
         case .nativeMacOS: return "Native macOS"
         case .windowsProton: return "Windows Runtime"
         case .retroArch: return "RetroArch"
-        case .ppsspp: return "PPSSPP"
+        case .ares: return "ares"
+        case .mesen: return "Mesen"
+        case .sameBoy: return "SameBoy"
+        case .mgba: return "mGBA"
+        case .melonDS: return "melonDS"
+        case .azahar: return "Azahar"
+        case .panda3ds: return "Panda3DS"
         case .dolphin: return "Dolphin"
-        case .switchMetal: return "Switch Emulator"
+        case .cemu: return "Cemu"
+        case .switchMetal: return "MacGlantine"
+        case .ryubing: return "Ryubing"
+        case .lichii: return "Lichii"
+        case .eglantine: return "Eglantine"
+        case .duckStation: return "DuckStation"
+        case .ppsspp: return "PPSSPP"
+        case .armsx2: return "ARMSX2"
+        case .playPS2: return "Play!"
+        case .rpcs3: return "RPCS3"
+        case .vita3k: return "Vita3K"
+        case .flycast: return "Flycast"
+        case .xemu: return "xemu"
         }
     }
 }
@@ -90,13 +139,17 @@ public extension PlatformSystem {
     /// Width / height ratio when `GridAspectMode.nativeBoxShape` is enabled.
     var nativeBoxAspectRatio: Double {
         switch self {
-        case .nintendoSwitch: return 0.62
+        case .nintendoSwitch, .nintendoSwitch2: return 0.62
         case .psp: return 0.59
-        case .gameCube, .wii: return 0.71
+        case .segaCD: return 0.64
+        case .gameCube, .wii, .wiiU, .ps2, .xbox: return 0.71
+        case .psVita, .wonderSwan: return 0.78
+        case .atariLynx: return 0.82
+        case .ps3: return 0.87
         case .gameBoy, .gameBoyColor, .gameBoyAdvance, .nds, .n3ds, .psx, .saturn, .dreamcast, .pcEngine, .neoGeoPocket:
             return 1.0
         case .snes, .n64: return 1.38
-        case .nes, .genesis, .masterSystem, .gameGear, .atari2600, .neoGeo, .arcade:
+        case .nes, .genesis, .sega32X, .masterSystem, .gameGear, .atari2600, .atari7800, .virtualBoy, .neoGeo, .arcade:
             return 0.72
         case .macOS, .windows, .other:
             return 2.0 / 3.0
@@ -115,27 +168,39 @@ public extension PlatformSystem {
         case .macOS: return "MAC"
         case .windows: return "WIN"
         case .nintendoSwitch: return "NSW"
-        case .psp: return "PSP"
-        case .gameBoy: return "GB"
-        case .gameBoyColor: return "GBC"
-        case .gameBoyAdvance: return "GBA"
-        case .gameCube: return "GC"
+        case .nintendoSwitch2: return "SW2"
+        case .wiiU: return "WIIU"
         case .wii: return "WII"
+        case .gameCube: return "GC"
+        case .n3ds: return "3DS"
+        case .nds: return "NDS"
+        case .n64: return "N64"
         case .snes: return "SNES"
         case .nes: return "NES"
-        case .n64: return "N64"
-        case .nds: return "NDS"
-        case .n3ds: return "3DS"
+        case .gameBoyAdvance: return "GBA"
+        case .gameBoyColor: return "GBC"
+        case .gameBoy: return "GB"
+        case .virtualBoy: return "VB"
+        case .ps3: return "PS3"
+        case .ps2: return "PS2"
         case .psx: return "PS1"
-        case .saturn: return "SAT"
+        case .psVita: return "VITA"
+        case .psp: return "PSP"
+        case .xbox: return "XBOX"
         case .dreamcast: return "DC"
+        case .saturn: return "SAT"
         case .genesis: return "GEN"
+        case .segaCD: return "SCD"
+        case .sega32X: return "32X"
         case .masterSystem: return "SMS"
         case .gameGear: return "GG"
         case .pcEngine: return "PCE"
         case .atari2600: return "2600"
+        case .atari7800: return "7800"
+        case .atariLynx: return "LYNX"
         case .neoGeo: return "NG"
         case .neoGeoPocket: return "NGP"
+        case .wonderSwan: return "WS"
         case .arcade: return "ARC"
         case .other: return "SYS"
         }

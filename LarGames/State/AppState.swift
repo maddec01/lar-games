@@ -89,8 +89,8 @@ extension PlatformSystem {
         switch self {
         case .macOS: return "desktopcomputer"
         case .windows: return "pc"
-        case .nintendoSwitch: return "gamecontroller"
-        case .psp, .gameBoy, .gameBoyColor, .gameBoyAdvance, .nds, .n3ds, .gameGear, .neoGeoPocket:
+        case .nintendoSwitch, .nintendoSwitch2: return "gamecontroller"
+        case .psp, .psVita, .gameBoy, .gameBoyColor, .gameBoyAdvance, .nds, .n3ds, .gameGear, .neoGeoPocket, .atariLynx, .wonderSwan, .virtualBoy:
             return "dpad"
         default:
             return "opticaldisc"
@@ -141,6 +141,9 @@ struct GameLaunchPreparation: Identifiable, Equatable {
     let game: LibraryGame
     var steps: [LaunchPreparationStep]
     var phase: LaunchPreparationPhase
+    var availableEmulators: [ConsoleEmulatorOption] = []
+    var selectedRunnerID: RunnerID? = nil
+    var manualDownloadURL: URL? = nil
 }
 
 struct GameRuntimeDetails: Sendable, Equatable {
@@ -171,6 +174,7 @@ final class AppState {
     private static let autoInstallRuntimesKey = "works.lar.games.autoInstallMissingRuntimes"
     private static let onboardingCompletedKey = "works.lar.games.onboardingCompleted"
     private static let userUninstalledRuntimesKey = "works.lar.games.userUninstalledRuntimes"
+    private static let preferredEmulatorsKey = "works.lar.games.preferredEmulatorBySystem"
 
     private(set) var paths: LarGamesPaths
     let hostCapabilities: HostCapabilities
@@ -334,6 +338,8 @@ final class AppState {
             UserDefaults.standard.set(autoInstallMissingRuntimes, forKey: Self.autoInstallRuntimesKey)
         }
     }
+
+    var preferredEmulatorBySystem: [PlatformSystem: RunnerID] = [:]
 
     var hasCompletedOnboarding: Bool {
         didSet {
@@ -504,6 +510,17 @@ final class AppState {
         self.autoInstallMissingRuntimes = savedAutoInstall
         self.hasCompletedOnboarding = savedOnboarding
         self.userUninstalledRuntimeIDs = Set(UserDefaults.standard.stringArray(forKey: Self.userUninstalledRuntimesKey) ?? [])
+        if let rawMap = UserDefaults.standard.dictionary(forKey: Self.preferredEmulatorsKey) as? [String: String] {
+            var loaded: [PlatformSystem: RunnerID] = [:]
+            for (sysKey, runnerKey) in rawMap {
+                if let sys = PlatformSystem(rawValue: sysKey),
+                   let rid = RunnerID(rawValue: runnerKey),
+                   EmulatorSuggestionCatalog.isSupported(rid, for: sys) {
+                    loaded[sys] = rid
+                }
+            }
+            self.preferredEmulatorBySystem = loaded
+        }
         self.providerCredentialStatus = Self.computeCredentialStatus(using: resolvedSecretStore)
         self.hasSteamWebAPIKey = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamWebAPIKey)
         self.hasSteamQRSession = resolvedSecretStore.hasSecret(forAccount: KeychainAccount.steamAccessToken)
@@ -1378,6 +1395,23 @@ final class AppState {
         activeSessionsByGameID[gameID]
     }
 
+    func resolvedRunnerID(for system: PlatformSystem) -> RunnerID {
+        switch system {
+        case .macOS: return .nativeMacOS
+        case .windows: return .windowsProton
+        default:
+            if let preferred = preferredEmulatorBySystem[system],
+               EmulatorSuggestionCatalog.isSupported(preferred, for: system) {
+                return preferred
+            }
+            let options = EmulatorSuggestionCatalog.options(for: system)
+            if let installedOption = options.first(where: { isEmulatorInstalled($0.suggestion.runnerID) }) {
+                return installedOption.suggestion.runnerID
+            }
+            return EmulatorSuggestionCatalog.recommendedRunnerID(for: system)
+        }
+    }
+
     func resolvedRunnerID(for game: LibraryGame) -> RunnerID {
         if let explicit = game.override?.runnerID {
             return explicit
@@ -1392,14 +1426,49 @@ final class AppState {
         if let profileRunner = profileStore.mergedProfile(for: game.game)?.runnerID {
             return profileRunner
         }
-        switch game.game.platformSystem {
-        case .macOS: return .nativeMacOS
-        case .windows: return .windowsProton
-        case .psp: return .ppsspp
-        case .gameCube, .wii: return .dolphin
-        case .nintendoSwitch: return .switchMetal
-        default: return .retroArch
+        return resolvedRunnerID(for: game.game.platformSystem)
+    }
+
+    func preferredEmulator(for system: PlatformSystem) -> RunnerID? {
+        preferredEmulatorBySystem[system]
+    }
+
+    func setPreferredEmulator(_ runnerID: RunnerID?, for system: PlatformSystem) {
+        if let runnerID, EmulatorSuggestionCatalog.isSupported(runnerID, for: system) {
+            preferredEmulatorBySystem[system] = runnerID
+        } else {
+            preferredEmulatorBySystem.removeValue(forKey: system)
         }
+        let encoded = Dictionary(
+            uniqueKeysWithValues: preferredEmulatorBySystem.map { ($0.key.rawValue, $0.value.rawValue) }
+        )
+        UserDefaults.standard.set(encoded, forKey: Self.preferredEmulatorsKey)
+    }
+
+    func setRunnerOverride(_ runnerID: RunnerID?, for game: LibraryGame) async -> String? {
+        let existing = game.override
+        return await saveOverride(
+            GameOverride(
+                id: existing?.id ?? UUID().uuidString.lowercased(),
+                syncID: existing?.syncID ?? UUID().uuidString.lowercased(),
+                gameID: game.id,
+                preferredBuild: existing?.preferredBuild,
+                runnerID: runnerID,
+                displayPolicy: existing?.displayPolicy,
+                launchArgs: existing?.launchArgs ?? [],
+                envVars: existing?.envVars ?? [:],
+                customSavePaths: existing?.customSavePaths ?? []
+            ),
+            installationID: nil, customExecutablePath: nil, winePrefixPath: nil
+        )
+    }
+
+    func emulatorOptions(for system: PlatformSystem) -> [ConsoleEmulatorOption] {
+        EmulatorSuggestionCatalog.options(for: system)
+    }
+
+    func isEmulatorInstalled(_ runnerID: RunnerID) -> Bool {
+        runtimeSummaries.first(where: { $0.runnerID == runnerID })?.status.isReady ?? false
     }
 
     func effectiveDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
@@ -1509,11 +1578,14 @@ final class AppState {
         }
 
         let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
+        let preferredSystemRunner = preferredEmulatorBySystem[libraryGame.game.platformSystem]
+            ?? (libraryGame.game.platformSystem.isEmulated ? resolvedRunnerID(for: libraryGame.game.platformSystem) : nil)
         guard let runner = runnerRegistry.resolveRunner(
             for: libraryGame.game,
             installation: installation,
             override: libraryGame.override,
-            profile: mergedProfile
+            profile: mergedProfile,
+            preferredSystemRunnerID: preferredSystemRunner
         ) else {
             return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
         }
@@ -1521,59 +1593,19 @@ final class AppState {
         let portableDriveDisconnected = paths.isUsingCustomRuntimesRoot && !paths.isCustomRuntimesRootAvailable
         if !portableDriveDisconnected && runner.id != .nativeMacOS {
             let status = await runner.runtimeStatus()
-            var steps: [LaunchPreparationStep] = []
-
-            let canAutoInstallThisRuntime: Bool = {
-                switch runner.id {
-                case .retroArch, .ppsspp, .dolphin, .switchMetal:
-                    return true
-                case .windowsProton:
-                    return hostCapabilities.supportsWindowsARM64Runtime
-                case .nativeMacOS:
-                    return false
-                }
-            }()
-
-            if !status.isReady, canAutoInstallThisRuntime {
-                if case .unsupportedHost = status {
-                    // Unsupported macOS version — let direct launch surface the clear host error.
-                } else {
-                    let rtID = runner.id.rawValue
-                    let friendlyName = Self.friendlyRuntimeName(for: rtID)
-                    steps.append(LaunchPreparationStep(
-                        id: "runtime:\(rtID)",
-                        title: "Install \(friendlyName)",
-                        subtitle: "Downloads, verifies, and installs \(friendlyName) inside Lar Games.",
-                        kind: .runtime(id: rtID),
-                        status: .pending
-                    ))
-                }
-            }
-
-            if runner.id == .retroArch,
-               let coreFilename = RetroArchRunner.coreFilename(for: libraryGame.game.platformSystem) {
-                let resolvedCore = await runtimeManager?.resolveRetroArchCorePath(coreName: coreFilename)
-                if resolvedCore == nil {
-                    let coreTitle = Self.friendlyCoreName(for: coreFilename)
-                    steps.append(LaunchPreparationStep(
-                        id: "core:\(coreFilename)",
-                        title: "Install \(coreTitle)",
-                        subtitle: "Emulator core for \(libraryGame.game.platformSystem.displayName).",
-                        kind: .retroArchCore(system: libraryGame.game.platformSystem, coreFilename: coreFilename),
-                        status: .pending
-                    ))
-                }
-            }
+            let steps = await buildLaunchPreparationSteps(
+                for: libraryGame,
+                runner: runner,
+                status: status
+            )
 
             if !steps.isEmpty {
-                let displayName = effectiveDisplayPolicy(for: libraryGame).title
-                steps.append(LaunchPreparationStep(
-                    id: "launch:\(libraryGame.id)",
-                    title: "Launch \(libraryGame.game.title)",
-                    subtitle: "Opens in \(displayName) mode.",
-                    kind: .launch,
-                    status: .pending
-                ))
+                let emulatorOptions = libraryGame.game.platformSystem.isEmulated
+                    ? EmulatorSuggestionCatalog.options(for: libraryGame.game.platformSystem)
+                    : []
+                // All emulator runtimes are user-chosen suggestions: ALWAYS present the choice/confirmation
+                // sheet before downloading an emulator so the user picks which option they want.
+                let startImmediately = !runner.id.isEmulator && (autoConfirmPreparation || autoInstallMissingRuntimes)
                 handoffToPreparation = true
                 launchingGameIDs.remove(libraryGame.id)
                 presentLaunchPreparation(
@@ -1582,7 +1614,8 @@ final class AppState {
                     runner: runner,
                     mergedProfile: mergedProfile,
                     steps: steps,
-                    startImmediately: autoConfirmPreparation || autoInstallMissingRuntimes
+                    availableEmulators: emulatorOptions,
+                    startImmediately: startImmediately
                 )
                 return nil
             }
@@ -1606,12 +1639,75 @@ final class AppState {
         }
     }
 
+    private func buildLaunchPreparationSteps(
+        for libraryGame: LibraryGame,
+        runner: any GameRunner,
+        status: RuntimeStatus
+    ) async -> [LaunchPreparationStep] {
+        var steps: [LaunchPreparationStep] = []
+        let canInstallInApp: Bool = {
+            if runner.id.isEmulator { return true }
+            if runner.id == .windowsProton { return hostCapabilities.supportsWindowsARM64Runtime }
+            return false
+        }()
+
+        if !status.isReady, canInstallInApp {
+            if case .unsupportedHost = status {
+                // Unsupported macOS version — let direct launch surface the clear host error.
+            } else {
+                let rtID = runner.id.rawValue
+                let friendlyName = Self.friendlyRuntimeName(for: rtID)
+                let subtitle: String
+                if let suggestion = EmulatorSuggestionCatalog.suggestion(for: runner.id),
+                   case .externalReleasesPage = suggestion.upstreamSource {
+                    subtitle = "Opens \(friendlyName)'s official releases page so you can place it in /Applications."
+                } else {
+                    subtitle = "Downloads, verifies, and installs \(friendlyName) inside Lar Games."
+                }
+                steps.append(LaunchPreparationStep(
+                    id: "runtime:\(rtID)",
+                    title: "Install \(friendlyName)",
+                    subtitle: subtitle,
+                    kind: .runtime(id: rtID),
+                    status: .pending
+                ))
+            }
+        }
+
+        if runner.id == .retroArch,
+           let coreFilename = RetroArchRunner.coreFilename(for: libraryGame.game.platformSystem) {
+            let resolvedCore = await runtimeManager?.resolveRetroArchCorePath(coreName: coreFilename)
+            if resolvedCore == nil {
+                let coreTitle = Self.friendlyCoreName(for: coreFilename)
+                steps.append(LaunchPreparationStep(
+                    id: "core:\(coreFilename)",
+                    title: "Install \(coreTitle)",
+                    subtitle: "Emulator core for \(libraryGame.game.platformSystem.displayName).",
+                    kind: .retroArchCore(system: libraryGame.game.platformSystem, coreFilename: coreFilename),
+                    status: .pending
+                ))
+            }
+        }
+
+        guard !steps.isEmpty else { return [] }
+        let displayName = effectiveDisplayPolicy(for: libraryGame).title
+        steps.append(LaunchPreparationStep(
+            id: "launch:\(libraryGame.id)",
+            title: "Launch \(libraryGame.game.title)",
+            subtitle: "Opens in \(displayName) mode.",
+            kind: .launch,
+            status: .pending
+        ))
+        return steps
+    }
+
     private func presentLaunchPreparation(
         game: LibraryGame,
         installation: GameInstallation,
         runner: any GameRunner,
         mergedProfile: CompatibilityProfile?,
         steps: [LaunchPreparationStep],
+        availableEmulators: [ConsoleEmulatorOption] = [],
         startImmediately: Bool
     ) {
         activeLaunchPreparationTask?.cancel()
@@ -1622,10 +1718,63 @@ final class AppState {
             id: prepID,
             game: game,
             steps: steps,
-            phase: startImmediately ? .preparing : .awaitingConfirmation
+            phase: startImmediately ? .preparing : .awaitingConfirmation,
+            availableEmulators: availableEmulators,
+            selectedRunnerID: runner.id,
+            manualDownloadURL: nil
         )
         if startImmediately {
             runLaunchPreparation(prepID: prepID)
+        }
+    }
+
+    /// Switches the chosen suggested emulator inside the Preparing to Play sheet before downloading/launching.
+    func selectLaunchPreparationEmulator(_ runnerID: RunnerID) {
+        guard var current = activeLaunchPreparation,
+              let pending = pendingLaunchPrepExecution,
+              current.id == pending.prepID,
+              current.phase == .awaitingConfirmation || current.phase == .cancelled || current.phase.isFailed,
+              let newRunner = runnerRegistry?.runner(for: runnerID)
+        else { return }
+
+        current.selectedRunnerID = runnerID
+        current.manualDownloadURL = nil
+        current.phase = .awaitingConfirmation
+        let prepID = current.id
+        activeLaunchPreparation = current
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = await newRunner.runtimeStatus()
+            var steps = await self.buildLaunchPreparationSteps(
+                for: pending.game,
+                runner: newRunner,
+                status: status
+            )
+            if steps.isEmpty {
+                let displayName = self.effectiveDisplayPolicy(for: pending.game).title
+                steps = [
+                    LaunchPreparationStep(
+                        id: "launch:\(pending.game.id)",
+                        title: "Launch \(pending.game.game.title)",
+                        subtitle: "Opens with \(newRunner.displayName) in \(displayName) mode.",
+                        kind: .launch,
+                        status: .pending
+                    ),
+                ]
+            }
+            guard var latest = self.activeLaunchPreparation, latest.id == prepID else { return }
+            latest.steps = steps
+            latest.selectedRunnerID = runnerID
+            self.activeLaunchPreparation = latest
+            self.pendingLaunchPrepExecution = (
+                prepID,
+                pending.game,
+                pending.installation,
+                newRunner,
+                pending.mergedProfile,
+                steps
+            )
         }
     }
 
@@ -1633,6 +1782,12 @@ final class AppState {
         guard let pending = pendingLaunchPrepExecution,
               activeLaunchPreparation?.id == pending.prepID,
               activeLaunchPreparation?.phase == .awaitingConfirmation else { return }
+        if pending.runner.id.isEmulator {
+            setPreferredEmulator(pending.runner.id, for: pending.game.game.platformSystem)
+            if pending.game.override?.runnerID != nil && pending.game.override?.runnerID != pending.runner.id {
+                Task { _ = await setRunnerOverride(pending.runner.id, for: pending.game) }
+            }
+        }
         setPreparationPhase(prepID: pending.prepID, phase: .preparing)
         runLaunchPreparation(prepID: pending.prepID)
     }
@@ -1684,6 +1839,17 @@ final class AppState {
                     if postStatus.isReady {
                         self.updatePreparationStep(prepID: prepID, index: idx, status: .completed)
                     } else {
+                        if case let .manualRecommendation(_, pageURL, _) = self.runtimeUpdatesByID[runtimeID]?.state {
+                            if var current = self.activeLaunchPreparation, current.id == prepID {
+                                current.manualDownloadURL = pageURL
+                                self.activeLaunchPreparation = current
+                            }
+                        } else if let fallbackURL = EmulatorSuggestionCatalog.suggestion(for: runner.id)?.releasesPageURL {
+                            if var current = self.activeLaunchPreparation, current.id == prepID {
+                                current.manualDownloadURL = fallbackURL
+                                self.activeLaunchPreparation = current
+                            }
+                        }
                         self.updatePreparationStep(prepID: prepID, index: idx, status: .failed(msg))
                         self.setPreparationPhase(prepID: prepID, phase: .failed(stepKind: step.kind, message: msg))
                         return
@@ -2377,23 +2543,15 @@ final class AppState {
     }
 
     private func catalogRuntimeID(for id: String) -> String {
-        switch id {
-        case RunnerID.retroArch.rawValue: return "retroarch"
-        case RunnerID.ppsspp.rawValue: return "ppsspp"
-        case RunnerID.dolphin.rawValue: return "dolphin"
-        case RunnerID.windowsProton.rawValue: return "proton-arm64"
-        case RunnerID.switchMetal.rawValue: return "switch-metal"
-        default: return id
+        if let runner = RunnerID(rawValue: id), let managed = runner.managedRuntimeID {
+            return managed
         }
+        return id
     }
 
     private static func runnerKey(forCatalogID catalogID: String) -> String {
         switch catalogID {
         case "proton-arm64": return RunnerID.windowsProton.rawValue
-        case "retroarch": return RunnerID.retroArch.rawValue
-        case "ppsspp": return RunnerID.ppsspp.rawValue
-        case "dolphin": return RunnerID.dolphin.rawValue
-        case "switch-metal": return RunnerID.switchMetal.rawValue
         default: return catalogID
         }
     }
@@ -2414,14 +2572,11 @@ final class AppState {
 
     /// Returns all managed runtime IDs that currently have an in-app update available.
     var updatableRuntimeIDs: [String] {
-        let ordered = [
+        var ordered: [String] = [
             RunnerID.windowsProton.rawValue,
-            RunnerID.retroArch.rawValue,
-            RunnerID.ppsspp.rawValue,
-            RunnerID.dolphin.rawValue,
-            RunnerID.switchMetal.rawValue,
             "depotdownloader-arm64",
         ]
+        ordered.append(contentsOf: EmulatorSuggestionCatalog.allSuggestions.map(\.runnerID.rawValue))
         return ordered.filter { id in
             guard let info = runtimeUpdatesByID[id] else { return false }
             if case .updateAvailable(_, .some, _, _) = info.state {
@@ -2431,25 +2586,9 @@ final class AppState {
         }
     }
 
-    /// Returns all installable managed runtime IDs that are currently missing (and supported on this Mac).
+    /// Emulators are strictly opt-in suggestions (never bulk auto-installed).
     var missingInstallableRuntimeIDs: [String] {
-        let ordered = [
-            RunnerID.retroArch.rawValue,
-            RunnerID.ppsspp.rawValue,
-            RunnerID.dolphin.rawValue,
-            RunnerID.switchMetal.rawValue,
-            RunnerID.windowsProton.rawValue,
-        ]
-        return ordered.filter { id in
-            if id == RunnerID.windowsProton.rawValue && !hostCapabilities.supportsWindowsARM64Runtime {
-                return false
-            }
-            guard let info = runtimeUpdatesByID[id] else { return false }
-            if case .installAvailable(_, .some, _, _) = info.state {
-                return activeRuntimeInstalls[id] == nil
-            }
-            return false
-        }
+        []
     }
 
     func installAllMissingRuntimes() async -> String {
@@ -2692,16 +2831,12 @@ final class AppState {
                 freshInfo = await runtimeUpdateService.checkDepotDownloaderUpdate(status: .missing(guidance: ""))
             case RunnerID.windowsProton.rawValue:
                 freshInfo = await runtimeUpdateService.checkProtiumUpdate(status: nil)
-            case RunnerID.retroArch.rawValue:
-                freshInfo = await runtimeUpdateService.checkRetroArchUpdate(status: nil)
-            case RunnerID.ppsspp.rawValue:
-                freshInfo = await runtimeUpdateService.checkPPSSPPUpdate(status: nil)
-            case RunnerID.dolphin.rawValue:
-                freshInfo = await runtimeUpdateService.checkDolphinUpdate(status: nil)
-            case RunnerID.switchMetal.rawValue:
-                freshInfo = await runtimeUpdateService.checkSwitchRecommendation(status: nil)
             default:
-                freshInfo = nil
+                if let runnerID = RunnerID(rawValue: id), runnerID.isEmulator {
+                    freshInfo = await runtimeUpdateService.checkEmulatorUpdate(for: runnerID, status: nil)
+                } else {
+                    freshInfo = nil
+                }
             }
             if Task.isCancelled { return "Cancelled." }
 
@@ -2850,19 +2985,11 @@ final class AppState {
         let status = summary?.status ?? .missing(guidance: "")
 
         let runtimeName: String = {
-            switch runnerID {
-            case .nativeMacOS: return "Native macOS"
-            case .windowsProton: return "Windows Runtime"
-            case .retroArch: return "RetroArch"
-            case .ppsspp: return "PPSSPP"
-            case .dolphin: return "Dolphin"
-            case .switchMetal:
-                if let path = status.resolvedPath {
-                    let appName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
-                    if !appName.isEmpty { return "\(appName) (Switch)" }
-                }
-                return "Switch Emulator"
+            if let path = status.resolvedPath, runnerID == .switchMetal {
+                let appName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                if !appName.isEmpty { return appName }
             }
+            return runnerID.displayName
         }()
 
         let coreFilename: String? = (runnerID == .retroArch) ? RetroArchRunner.coreFilename(for: game.game.platformSystem) : nil
@@ -2906,14 +3033,11 @@ final class AppState {
         }
 
         let autoInstallID: String? = {
-            switch runnerID {
-            case .retroArch, .ppsspp, .dolphin, .switchMetal:
-                return runnerID.rawValue
-            case .windowsProton:
+            if runnerID.isEmulator { return runnerID.rawValue }
+            if runnerID == .windowsProton {
                 return hostCapabilities.supportsWindowsARM64Runtime ? runnerID.rawValue : nil
-            case .nativeMacOS:
-                return nil
             }
+            return nil
         }()
 
         return GameRuntimeDetails(
@@ -2933,13 +3057,13 @@ final class AppState {
     static func friendlyRuntimeName(for id: String) -> String {
         switch id {
         case "depotdownloader-arm64": return "Windows Steam Downloader"
-        case RunnerID.retroArch.rawValue, "retroarch": return "RetroArch"
-        case RunnerID.ppsspp.rawValue, "ppsspp": return "PPSSPP"
-        case RunnerID.dolphin.rawValue, "dolphin": return "Dolphin"
         case RunnerID.windowsProton.rawValue, "proton-arm64": return "Windows Runtime (Protium)"
-        case RunnerID.switchMetal.rawValue: return "MacGlantine (Switch)"
         case RunnerID.nativeMacOS.rawValue: return "Native macOS"
-        default: return id
+        default:
+            if let runner = RunnerID(rawValue: id) {
+                return runner.displayName
+            }
+            return id
         }
     }
 
@@ -2947,18 +3071,26 @@ final class AppState {
         switch coreFilename {
         case "gambatte_libretro.dylib": return "Gambatte (GB / GBC)"
         case "mgba_libretro.dylib": return "mGBA (Game Boy Advance)"
+        case "mednafen_vb_libretro.dylib": return "Beetle VB (Virtual Boy)"
         case "snes9x_libretro.dylib": return "Snes9x (SNES)"
         case "mesen_libretro.dylib": return "Mesen (NES)"
         case "mupen64plus_next_libretro.dylib": return "Mupen64Plus-Next (N64)"
+        case "dolphin_libretro.dylib": return "Dolphin Core (GameCube / Wii)"
         case "melondsds_libretro.dylib": return "melonDS DS (Nintendo DS)"
+        case "azahar_libretro.dylib": return "Azahar Core (Nintendo 3DS)"
         case "swanstation_libretro.dylib": return "SwanStation (PlayStation)"
+        case "ppsspp_libretro.dylib": return "PPSSPP Core (PSP)"
         case "mednafen_saturn_libretro.dylib": return "Beetle Saturn"
         case "flycast_libretro.dylib": return "Flycast (Dreamcast)"
         case "genesis_plus_gx_libretro.dylib": return "Genesis Plus GX"
+        case "picodrive_libretro.dylib": return "PicoDrive (Sega 32X)"
         case "mednafen_pce_fast_libretro.dylib": return "Beetle PCE Fast"
         case "stella_libretro.dylib": return "Stella (Atari 2600)"
+        case "prosystem_libretro.dylib": return "ProSystem (Atari 7800)"
+        case "mednafen_lynx_libretro.dylib": return "Beetle Lynx (Atari Lynx)"
         case "fbneo_libretro.dylib": return "FinalBurn Neo (Arcade / Neo Geo)"
         case "mednafen_ngp_libretro.dylib": return "Beetle NeoPop"
+        case "mednafen_wswan_libretro.dylib": return "Beetle Cygne (WonderSwan)"
         default:
             return coreFilename.replacingOccurrences(of: "_libretro.dylib", with: "")
         }
@@ -3003,16 +3135,13 @@ final class AppState {
             updated = await runtimeUpdateService.checkDepotDownloaderUpdate(status: depotDownloaderStatus)
         case RunnerID.windowsProton.rawValue:
             updated = await runtimeUpdateService.checkProtiumUpdate(status: runtimeSummaries.first { $0.runnerID == .windowsProton }?.status)
-        case RunnerID.retroArch.rawValue:
-            updated = await runtimeUpdateService.checkRetroArchUpdate(status: runtimeSummaries.first { $0.runnerID == .retroArch }?.status)
-        case RunnerID.ppsspp.rawValue:
-            updated = await runtimeUpdateService.checkPPSSPPUpdate(status: runtimeSummaries.first { $0.runnerID == .ppsspp }?.status)
-        case RunnerID.dolphin.rawValue:
-            updated = await runtimeUpdateService.checkDolphinUpdate(status: runtimeSummaries.first { $0.runnerID == .dolphin }?.status)
-        case RunnerID.switchMetal.rawValue:
-            updated = await runtimeUpdateService.checkSwitchRecommendation(status: runtimeSummaries.first { $0.runnerID == .switchMetal }?.status)
         default:
-            updated = nil
+            if let runnerID = RunnerID(rawValue: id), runnerID.isEmulator {
+                let status = runtimeSummaries.first { $0.runnerID == runnerID }?.status
+                updated = await runtimeUpdateService.checkEmulatorUpdate(for: runnerID, status: status)
+            } else {
+                updated = nil
+            }
         }
         if let updated {
             runtimeUpdatesByID[id] = updated
@@ -3075,10 +3204,9 @@ final class AppState {
         return await task.value
     }
 
-    /// Quietly ensures missing managed runtimes & libretro cores are installed in the background
-    /// for the systems the user plays (skipping any runtime the user explicitly uninstalled, and only
-    /// installing the ~1.3 GB Windows Runtime when Windows games are actually present).
-    /// All installs are deduplicated per runtime ID so concurrent triggers never race.
+    /// Prepares non-emulator PC tools (`depotdownloader-arm64` and `windows-proton`) when Windows Steam
+    /// games are present. Emulators are NEVER auto-installed in the background — they are strictly
+    /// user-chosen suggestions installed only after the user selects an option.
     func autoInstallMissingDependenciesInBackground(
         for systems: Set<PlatformSystem>,
         includeWindowsSteam: Bool
@@ -3089,7 +3217,6 @@ final class AppState {
         }
         await refreshRuntimes()
 
-        // 1. Ensure DepotDownloader if Steam is used, and Protium ONLY when Windows games are present!
         if includeWindowsSteam && !depotDownloaderStatus.isReady && !userUninstalledRuntimeIDs.contains("depotdownloader-arm64") {
             await refreshSingleRuntimeUpdateInfo(id: "depotdownloader-arm64")
             if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID["depotdownloader-arm64"]?.state {
@@ -3102,54 +3229,6 @@ final class AppState {
                 await refreshSingleRuntimeUpdateInfo(id: RunnerID.windowsProton.rawValue)
                 if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.windowsProton.rawValue]?.state {
                     _ = await installOrUpdateRuntime(id: RunnerID.windowsProton.rawValue)
-                }
-            }
-        }
-
-        // 2. Ensure RetroArch + missing libretro cores for any RetroArch systems the user has.
-        let retroSystems = systems.filter { RetroArchRunner.coreFilename(for: $0) != nil }
-        if !retroSystems.isEmpty && !userUninstalledRuntimeIDs.contains(RunnerID.retroArch.rawValue) {
-            let raReady = runtimeSummaries.first { $0.runnerID == .retroArch }?.status.isReady ?? false
-            if !raReady {
-                await refreshSingleRuntimeUpdateInfo(id: RunnerID.retroArch.rawValue)
-                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.retroArch.rawValue]?.state {
-                    _ = await installOrUpdateRuntime(id: RunnerID.retroArch.rawValue)
-                }
-            }
-            for sys in retroSystems {
-                await ensureRetroArchCoreInstalled(for: sys)
-            }
-        }
-
-        // 3. Ensure PPSSPP if PSP is present.
-        if systems.contains(.psp) && !userUninstalledRuntimeIDs.contains(RunnerID.ppsspp.rawValue) {
-            let pspReady = runtimeSummaries.first { $0.runnerID == .ppsspp }?.status.isReady ?? false
-            if !pspReady {
-                await refreshSingleRuntimeUpdateInfo(id: RunnerID.ppsspp.rawValue)
-                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.ppsspp.rawValue]?.state {
-                    _ = await installOrUpdateRuntime(id: RunnerID.ppsspp.rawValue)
-                }
-            }
-        }
-
-        // 4. Ensure Dolphin if GameCube or Wii is present.
-        if (systems.contains(.gameCube) || systems.contains(.wii)) && !userUninstalledRuntimeIDs.contains(RunnerID.dolphin.rawValue) {
-            let dolphinReady = runtimeSummaries.first { $0.runnerID == .dolphin }?.status.isReady ?? false
-            if !dolphinReady {
-                await refreshSingleRuntimeUpdateInfo(id: RunnerID.dolphin.rawValue)
-                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.dolphin.rawValue]?.state {
-                    _ = await installOrUpdateRuntime(id: RunnerID.dolphin.rawValue)
-                }
-            }
-        }
-
-        // 5. Ensure MacGlantine if Switch is present.
-        if systems.contains(.nintendoSwitch) && !userUninstalledRuntimeIDs.contains(RunnerID.switchMetal.rawValue) {
-            let switchReady = runtimeSummaries.first { $0.runnerID == .switchMetal }?.status.isReady ?? false
-            if !switchReady {
-                await refreshSingleRuntimeUpdateInfo(id: RunnerID.switchMetal.rawValue)
-                if case .installAvailable(_, .some, _, _) = runtimeUpdatesByID[RunnerID.switchMetal.rawValue]?.state {
-                    _ = await installOrUpdateRuntime(id: RunnerID.switchMetal.rawValue)
                 }
             }
         }

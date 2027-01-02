@@ -458,6 +458,10 @@ struct GameDetailView: View {
                         .foregroundStyle(LarColor.warning)
                 }
                 if let core = runtime.coreDisplayName { LarFactRow("Core", core) }
+                let emulatorOptions = appState.emulatorOptions(for: libraryGame.game.platformSystem)
+                if libraryGame.game.platformSystem.isEmulated && emulatorOptions.count > 1 {
+                    LarFactRow("Emulator") { emulatorChoiceMenu(options: emulatorOptions) }
+                }
                 VStack(alignment: .leading, spacing: LarSpacing.related) {
                     LarFactRow("Display") { displayModeMenu }
                     if let message = display.note {
@@ -469,6 +473,28 @@ struct GameDetailView: View {
                 }
             }
         }
+    }
+
+    private func emulatorChoiceMenu(options: [ConsoleEmulatorOption]) -> some View {
+        let systemDefault = appState.resolvedRunnerID(for: libraryGame.game.platformSystem)
+        return Picker("Emulator", selection: Binding {
+            libraryGame.override?.runnerID
+        } set: { chosen in
+            Task { _ = await appState.setRunnerOverride(chosen, for: libraryGame) }
+        }) {
+            Text("Default (\(systemDefault.displayName))").tag(RunnerID?.none)
+            Divider()
+            ForEach(options) { option in
+                let tags: [String] = [
+                    option.isRecommended ? "Recommended" : nil,
+                    appState.isEmulatorInstalled(option.suggestion.runnerID) ? "Installed" : nil,
+                ].compactMap(\.self)
+                let suffix = tags.isEmpty ? "" : " (\(tags.joined(separator: ", ")))"
+                Text("\(option.suggestion.displayName)\(suffix)").tag(RunnerID?.some(option.suggestion.runnerID))
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
     }
 
     private var displayModeMenu: some View {
@@ -574,7 +600,7 @@ extension RunnerID {
         switch self {
         case .nativeMacOS: "desktopcomputer"
         case .windowsProton: "pc"
-        case .retroArch, .ppsspp, .dolphin, .switchMetal: "gamecontroller.fill"
+        default: "gamecontroller.fill"
         }
     }
 }

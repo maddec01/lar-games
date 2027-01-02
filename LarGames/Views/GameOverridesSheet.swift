@@ -82,7 +82,20 @@ struct GameOverridesSheet: View {
                     Picker("Runs With", selection: runnerChoice) {
                         Text("Automatic").tag(RunnerID?.none)
                         Divider()
-                        ForEach(RunnerID.allCases) { Text($0.displayName).tag(RunnerID?.some($0)) }
+                        if libraryGame.game.platformSystem.isEmulated {
+                            let options = EmulatorSuggestionCatalog.options(for: libraryGame.game.platformSystem)
+                            ForEach(options) { option in
+                                Text(
+                                    option.isRecommended
+                                        ? "\(option.suggestion.displayName) (Recommended)"
+                                        : option.suggestion.displayName
+                                )
+                                .tag(RunnerID?.some(option.suggestion.runnerID))
+                            }
+                        } else {
+                            Text(RunnerID.nativeMacOS.displayName).tag(RunnerID?.some(.nativeMacOS))
+                            Text(RunnerID.windowsProton.displayName).tag(RunnerID?.some(.windowsProton))
+                        }
                     }
                     Picker("Display Mode", selection: displayChoice) {
                         Text("Default (\(defaultDisplayPolicy.title))").tag(DisplayPolicy?.none)

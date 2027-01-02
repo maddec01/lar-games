@@ -230,11 +230,28 @@ extension RuntimeInstallProgress {
     var fraction: Double? { fractionCompleted.map { min(max($0, 0), 1) } }
 }
 
+extension LaunchPreparationPhase {
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
 extension GameLaunchPreparation {
+    /// Whether any runtime/core installation step is required before launching.
+    var hasInstallSteps: Bool {
+        steps.contains {
+            switch $0.kind {
+            case .runtime, .retroArchCore: return true
+            case .launch: return false
+            }
+        }
+    }
+
     /// What its main button does now, for the sheet and a controller's hints; nil while there is nothing to confirm.
     var confirmTitle: String? {
         switch phase {
-        case .awaitingConfirmation: "Install and Play"
+        case .awaitingConfirmation: hasInstallSteps ? "Install and Play" : "Play"
         case .failed, .cancelled: "Try Again"
         case .completed: "Done"
         case .preparing, .launching: nil

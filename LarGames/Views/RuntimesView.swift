@@ -2,15 +2,15 @@ import AppKit
 import LarGamesCore
 import SwiftUI
 
-/// What plays the library's games: the app and this Mac, each emulator and runtime with its version and updates, and
-/// where they're kept.
+/// What plays the library's games: the app and this Mac, PC runtimes, installed emulators, and optional Apple Silicon
+/// native emulator suggestions per console.
 struct RuntimesView: View {
     @Bindable var appState: AppState
     @State private var feedbackMessage: String?
     @State private var pendingUninstallTarget: (id: String, name: String)?
     @State private var pendingReinstallTarget: (id: String, name: String)?
     @State private var isUpdatingAll = false
-    @State private var isInstallingMissing = false
+    @State private var selectedConsoleFilter: PlatformSystem? = nil
 
     private static let depotDownloaderID = "depotdownloader-arm64"
 
@@ -18,27 +18,121 @@ struct RuntimesView: View {
         appState.runtimeInstalls.filter { $0.id.hasPrefix("retroarch-core:") }
     }
 
+    private var emulatedConsoles: [PlatformSystem] {
+        PlatformSystem.allCases.filter { $0.isEmulated && $0 != .other }
+    }
+
     /// A runtime or tool as its row shows it.
     private struct Item: Identifiable {
         let id: String
+        let runnerID: RunnerID?
         let name: String
         let symbol: String
         let status: RuntimeStatus
         let detail: String
+        var scopeTag: String? = nil
+        var isRecommended = false
+        var isSystemDefault = false
         var isBuiltIn = false
         var reinstallableID: String?
         var rollbackID: String?
+        var releasesPageURL: URL? = nil
+        var isExternalOnly = false
     }
 
-    private var runtimes: [Item] {
-        appState.runtimeSummaries.map { summary in
-            Item(
-                id: summary.runnerID.rawValue, name: summary.displayName, symbol: summary.runnerID.symbolName,
-                status: summary.status, detail: summary.detail, isBuiltIn: summary.runnerID == .nativeMacOS,
-                reinstallableID: managedReinstallableRuntimeID(for: summary.runnerID),
-                rollbackID: summary.canRollback ? managedRuntimeID(for: summary.runnerID) : nil
-            )
+    private var pcRuntimes: [Item] {
+        appState.runtimeSummaries
+            .filter { !$0.runnerID.isEmulator }
+            .map { summary in
+                Item(
+                    id: summary.runnerID.rawValue,
+                    runnerID: summary.runnerID,
+                    name: summary.displayName,
+                    symbol: summary.runnerID.symbolName,
+                    status: summary.status,
+                    detail: summary.detail,
+                    isBuiltIn: summary.runnerID == .nativeMacOS,
+                    reinstallableID: summary.runnerID.managedRuntimeID,
+                    rollbackID: summary.canRollback ? summary.runnerID.managedRuntimeID : nil
+                )
+            }
+    }
+
+    private var installedEmulators: [Item] {
+        appState.runtimeSummaries
+            .filter { $0.runnerID.isEmulator && ($0.status.isReady || appState.activeRuntimeInstalls[$0.runnerID.rawValue] != nil) }
+            .map { summary in
+                let suggestion = EmulatorSuggestionCatalog.suggestion(for: summary.runnerID)
+                return Item(
+                    id: summary.runnerID.rawValue,
+                    runnerID: summary.runnerID,
+                    name: summary.displayName,
+                    symbol: summary.runnerID.symbolName,
+                    status: summary.status,
+                    detail: summary.detail,
+                    scopeTag: suggestion?.scopeSummary,
+                    reinstallableID: summary.runnerID.managedRuntimeID,
+                    rollbackID: summary.canRollback ? summary.runnerID.managedRuntimeID : nil,
+                    releasesPageURL: suggestion?.releasesPageURL,
+                    isExternalOnly: isExternalOnly(suggestion)
+                )
+            }
+    }
+
+    private var suggestedEmulators: [Item] {
+        let summariesByID = Dictionary(uniqueKeysWithValues: appState.runtimeSummaries.map { ($0.runnerID, $0) })
+        if let console = selectedConsoleFilter {
+            let activeDefault = appState.resolvedRunnerID(for: console)
+            return EmulatorSuggestionCatalog.options(for: console).map { option in
+                let suggestion = option.suggestion
+                let summary = summariesByID[suggestion.runnerID]
+                let status = summary?.status ?? .missing(guidance: suggestion.tagline)
+                return Item(
+                    id: suggestion.runnerID.rawValue,
+                    runnerID: suggestion.runnerID,
+                    name: suggestion.displayName,
+                    symbol: suggestion.runnerID.symbolName,
+                    status: status,
+                    detail: option.note,
+                    scopeTag: suggestion.scopeSummary,
+                    isRecommended: option.isRecommended,
+                    isSystemDefault: activeDefault == suggestion.runnerID,
+                    reinstallableID: suggestion.managedRuntimeID,
+                    rollbackID: (summary?.canRollback == true) ? suggestion.managedRuntimeID : nil,
+                    releasesPageURL: suggestion.releasesPageURL,
+                    isExternalOnly: isExternalOnly(suggestion)
+                )
+            }
         }
+        return EmulatorSuggestionCatalog.allSuggestions
+            .filter { suggestion in
+                let ready = summariesByID[suggestion.runnerID]?.status.isReady ?? false
+                let installing = appState.activeRuntimeInstalls[suggestion.runnerID.rawValue] != nil
+                return !ready && !installing
+            }
+            .map { suggestion in
+                let summary = summariesByID[suggestion.runnerID]
+                let status = summary?.status ?? .missing(guidance: suggestion.tagline)
+                return Item(
+                    id: suggestion.runnerID.rawValue,
+                    runnerID: suggestion.runnerID,
+                    name: suggestion.displayName,
+                    symbol: suggestion.runnerID.symbolName,
+                    status: status,
+                    detail: suggestion.tagline,
+                    scopeTag: suggestion.scopeSummary,
+                    reinstallableID: suggestion.managedRuntimeID,
+                    rollbackID: (summary?.canRollback == true) ? suggestion.managedRuntimeID : nil,
+                    releasesPageURL: suggestion.releasesPageURL,
+                    isExternalOnly: isExternalOnly(suggestion)
+                )
+            }
+    }
+
+    private func isExternalOnly(_ suggestion: EmulatorSuggestion?) -> Bool {
+        guard let suggestion else { return false }
+        if case .externalReleasesPage = suggestion.upstreamSource { return true }
+        return false
     }
 
     var body: some View {
@@ -63,23 +157,17 @@ struct RuntimesView: View {
                 }
             }
             VStack(alignment: .leading, spacing: LarSpacing.standard) {
-                LarSectionHeader("Emulators and Runtimes") {
-                    Toggle("Install Missing Automatically", isOn: $appState.autoInstallMissingRuntimes)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .help("Installs missing emulators and cores automatically in the background and when you click Play. When off, Play asks before downloading.")
-                }
+                LarSectionHeader("System and PC Runtimes")
                 LarRowGroup(dividerInset: 64) {
-                    ForEach(runtimes) { row($0) }
-                }
-            }
-            VStack(alignment: .leading, spacing: LarSpacing.standard) {
-                LarSectionHeader("Tools")
-                LarRowGroup(dividerInset: 64) {
+                    ForEach(pcRuntimes) { row($0) }
                     row(
                         Item(
-                            id: Self.depotDownloaderID, name: "Windows Steam Downloader", symbol: "arrow.down.circle",
-                            status: appState.depotDownloaderStatus, detail: depotDetailText,
+                            id: Self.depotDownloaderID,
+                            runnerID: nil,
+                            name: "Windows Steam Downloader",
+                            symbol: "arrow.down.circle",
+                            status: appState.depotDownloaderStatus,
+                            detail: depotDetailText,
                             reinstallableID: Self.depotDownloaderID
                         )
                     )
@@ -94,27 +182,48 @@ struct RuntimesView: View {
                     }
                 }
             }
+            if !installedEmulators.isEmpty {
+                VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                    LarSectionHeader(
+                        "Installed Emulators",
+                        subtitle: "Apple Silicon native emulators detected on this Mac or installed by your choice."
+                    )
+                    LarRowGroup(dividerInset: 64) {
+                        ForEach(installedEmulators) { row($0) }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                LarSectionHeader(
+                    "Suggested Apple Silicon Emulators",
+                    subtitle: "Optional third-party native emulators. Lar Games never bundles or auto-installs emulators — pick what you want for each console."
+                ) {
+                    Picker("Console", selection: $selectedConsoleFilter) {
+                        Text("All Consoles").tag(PlatformSystem?.none)
+                        Divider()
+                        ForEach(emulatedConsoles) { console in
+                            Text(console.displayName).tag(PlatformSystem?.some(console))
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(maxWidth: 210)
+                }
+                if suggestedEmulators.isEmpty {
+                    Text("Every suggested emulator is already installed.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LarRowGroup(dividerInset: 64) {
+                        ForEach(suggestedEmulators) { row($0, consoleContext: selectedConsoleFilter) }
+                    }
+                }
+            }
             storage
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                let missingCount = appState.missingInstallableRuntimeIDs.count
                 let updatableCount = appState.updatableRuntimeIDs.count
-                if missingCount >= 2 {
-                    Button {
-                        isInstallingMissing = true
-                        Task {
-                            feedbackMessage = await appState.installAllMissingRuntimes()
-                            isInstallingMissing = false
-                        }
-                    } label: {
-                        Label(
-                            isInstallingMissing ? "Installing…" : "Install Missing (\(missingCount))",
-                            systemImage: "arrow.down.circle.fill"
-                        )
-                    }
-                    .disabled(isInstallingMissing || isUpdatingAll || appState.isCheckingRuntimeUpdates || appState.isChangingRuntimeLocation)
-                }
                 if updatableCount >= 2 {
                     Button {
                         isUpdatingAll = true
@@ -128,7 +237,7 @@ struct RuntimesView: View {
                             systemImage: "arrow.down.circle.fill"
                         )
                     }
-                    .disabled(isUpdatingAll || isInstallingMissing || appState.isCheckingRuntimeUpdates || appState.isChangingRuntimeLocation)
+                    .disabled(isUpdatingAll || appState.isCheckingRuntimeUpdates || appState.isChangingRuntimeLocation)
                 }
                 Button("Check for Updates", systemImage: "arrow.triangle.2.circlepath") {
                     Task {
@@ -239,8 +348,8 @@ struct RuntimesView: View {
                         !host.supportsNativeAndEmulators
                             ? "Lar Games needs macOS 26 or later on Apple silicon."
                             : host.supportsWindowsARM64Runtime
-                                ? "Plays Mac, emulated and Windows games."
-                                : "Plays Mac and emulated games. Windows games need macOS 27 or later."
+                                ? "Plays Mac, Apple Silicon emulated, and Windows games."
+                                : "Plays Mac and Apple Silicon emulated games. Windows games need macOS 27 or later."
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -273,7 +382,7 @@ struct RuntimesView: View {
 
     // MARK: - Rows
 
-    private func row(_ item: Item) -> some View {
+    private func row(_ item: Item, consoleContext: PlatformSystem? = nil) -> some View {
         let update = appState.runtimeUpdatesByID[item.id]
         let progress = appState.activeRuntimeInstalls[item.id]
         return HStack(spacing: LarSpacing.standard) {
@@ -281,6 +390,15 @@ struct RuntimesView: View {
             VStack(alignment: .leading, spacing: LarSpacing.hairline) {
                 HStack(spacing: LarSpacing.related) {
                     Text(item.name).font(.callout.weight(.semibold)).larSingleLine()
+                    if item.isRecommended {
+                        LarTag("Recommended", tint: LarColor.accent)
+                    }
+                    if item.isSystemDefault, consoleContext != nil {
+                        LarTag("Default", tint: LarColor.success)
+                    }
+                    if let scope = item.scopeTag {
+                        LarTag(scope)
+                    }
                     primaryRowTag(item: item, update: update, progress: progress)
                 }
                 if let progress {
@@ -306,8 +424,17 @@ struct RuntimesView: View {
             }
             Spacer(minLength: LarSpacing.standard)
             if progress == nil {
-                mainAction(item, update: update)
-                if !item.isBuiltIn { moreMenu(item) }
+                HStack(spacing: LarSpacing.related) {
+                    if let consoleContext, let rid = item.runnerID, !item.isSystemDefault {
+                        Button("Set Default") {
+                            appState.setPreferredEmulator(rid, for: consoleContext)
+                            feedbackMessage = "\(item.name) is now the default for \(consoleContext.displayName)."
+                        }
+                        .controlSize(.small)
+                    }
+                    mainAction(item, update: update)
+                    if !item.isBuiltIn { moreMenu(item) }
+                }
             }
         }
     }
@@ -320,6 +447,8 @@ struct RuntimesView: View {
             LarTag("Update \(version)", tint: LarColor.accent)
         } else if !item.isBuiltIn, case .checking = update?.state, !item.status.isReady {
             LarTag("Checking…")
+        } else if item.runnerID?.isEmulator == true && !item.status.isReady {
+            LarTag("Optional")
         } else {
             statusTag(item.status)
         }
@@ -345,7 +474,7 @@ struct RuntimesView: View {
             if let state = update?.state {
                 switch state {
                 case let .installAvailable(version, _, _, _):
-                    return "Latest v\(version) ready to install directly inside Lar Games."
+                    return "\(item.detail) · Latest v\(version) ready to install in-app."
                 case .checking:
                     return "Checking latest release…"
                 case let .checkFailed(reason):
@@ -364,22 +493,38 @@ struct RuntimesView: View {
 
     @ViewBuilder
     private func mainAction(_ item: Item, update: RuntimeUpdateInfo?) -> some View {
-        if !item.status.isUnsupportedHost, let update {
-            switch update.state {
-            case .installAvailable(_, .some, _, _):
-                installButton("Install", item)
-            case let .updateAvailable(version, .some, _, _):
-                installButton("Update to \(version)", item)
-            case .checkFailed, .manualRecommendation:
-                Button("Retry Check") {
-                    Task {
-                        await appState.refreshSingleRuntimeUpdateInfo(id: item.id)
-                        feedbackMessage = "Rechecked \(item.name)."
+        if !item.status.isUnsupportedHost {
+            if let update {
+                switch update.state {
+                case .installAvailable(_, .some, _, _):
+                    installButton("Install", item)
+                case let .updateAvailable(version, .some, _, _):
+                    installButton("Update to \(version)", item)
+                case let .manualRecommendation(_, pageURL, _):
+                    Button("Official Releases…") {
+                        NSWorkspace.shared.open(pageURL)
                     }
+                    .controlSize(.small)
+                case .checkFailed:
+                    Button("Retry Check") {
+                        Task {
+                            await appState.refreshSingleRuntimeUpdateInfo(id: item.id)
+                            feedbackMessage = "Rechecked \(item.name)."
+                        }
+                    }
+                    .controlSize(.small)
+                default:
+                    EmptyView()
                 }
-                .controlSize(.small)
-            default:
-                EmptyView()
+            } else if !item.status.isReady, item.runnerID?.isEmulator == true {
+                if item.isExternalOnly, let url = item.releasesPageURL {
+                    Button("Official Releases…") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .controlSize(.small)
+                } else {
+                    installButton("Install", item)
+                }
             }
         }
     }
@@ -399,8 +544,11 @@ struct RuntimesView: View {
     private func moreMenu(_ item: Item) -> some View {
         let path = item.status.resolvedPath
         let isManaged = item.status.isManaged && item.reinstallableID != nil
-        if path != nil || isManaged || item.rollbackID != nil {
+        if path != nil || isManaged || item.rollbackID != nil || item.releasesPageURL != nil {
             Menu("More", systemImage: "ellipsis") {
+                if let url = item.releasesPageURL {
+                    Button("Open Official Releases…") { NSWorkspace.shared.open(url) }
+                }
                 if let path {
                     Button("Show in Finder") { NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "") }
                 }
@@ -476,32 +624,11 @@ struct RuntimesView: View {
         case .externalProtium: return trimmed.isEmpty ? "Protium" : trimmed
         case .managed: return (appState.paths.isUsingCustomRuntimesRoot ? "Custom Location" : "Managed") + suffix
         case .systemApplication:
-            // A command-line tool may come from Homebrew, which its version then says.
-            guard path.hasPrefix("/Applications/") else { return trimmed.isEmpty ? path : trimmed }
+            guard path.hasPrefix("/Applications/") || path.contains("/Applications/") else {
+                return trimmed.isEmpty ? path : trimmed
+            }
             return "/Applications" + suffix
         case .builtin: return trimmed.isEmpty ? "Built-in" : trimmed
-        }
-    }
-
-    private func managedReinstallableRuntimeID(for runner: RunnerID) -> String? {
-        switch runner {
-        case .windowsProton: return "proton-arm64"
-        case .retroArch: return "retroarch"
-        case .ppsspp: return "ppsspp"
-        case .dolphin: return "dolphin"
-        case .switchMetal: return "switch-metal"
-        case .nativeMacOS: return nil
-        }
-    }
-
-    private func managedRuntimeID(for runner: RunnerID) -> String? {
-        switch runner {
-        case .windowsProton: return "proton-arm64"
-        case .retroArch: return "retroarch"
-        case .ppsspp: return "ppsspp"
-        case .dolphin: return "dolphin"
-        case .switchMetal: return "switch-metal"
-        case .nativeMacOS: return nil
         }
     }
 
@@ -526,9 +653,9 @@ struct RuntimesView: View {
                         }
                         Text(
                             !isCustom
-                                ? "Emulators and cores are kept on this Mac."
+                                ? "Runtimes and cores you install are kept on this Mac."
                                 : isAvailable
-                                    ? "New emulators and cores are installed here. Ones in the previous location aren’t moved or used."
+                                    ? "New runtimes and cores are installed here. Ones in the previous location aren’t moved or used."
                                     : "Reconnect the drive, or switch back to this Mac."
                         )
                         .font(.caption)
@@ -553,7 +680,7 @@ struct RuntimesView: View {
                         Button("Use This Mac") {
                             Task {
                                 feedbackMessage = await appState.setCustomRuntimesRoot(nil)
-                                    ?? "Emulators and cores are kept on this Mac again."
+                                    ?? "Runtimes and cores are kept on this Mac again."
                             }
                         }
                         .controlSize(.small)

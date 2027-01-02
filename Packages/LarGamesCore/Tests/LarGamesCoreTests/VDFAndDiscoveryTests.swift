@@ -291,4 +291,42 @@ struct VDFAndDiscoveryTests {
         #expect(zeldas.count == 2)
         #expect(zeldas[0].canonicalKey != zeldas[1].canonicalKey)
     }
+
+    @Test("ROMScanner recognizes expanded Apple Silicon consoles including Switch 2, Wii U, PS2, PS3, Vita, Xbox, and retro add-ons")
+    func testROMScannerExpandedConsoles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("lar-expanded-roms-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let fixtures: [(subdir: String, filename: String, expected: PlatformSystem)] = [
+            ("switch", "Mario Odyssey.nsp", .nintendoSwitch),
+            ("switch2", "Mario Kart World.nsp", .nintendoSwitch2),
+            ("wiiu", "Xenoblade X.wua", .wiiU),
+            ("ps2", "Shadow of the Colossus.chd", .ps2),
+            ("ps3", "Demon's Souls.iso", .ps3),
+            ("psvita", "Persona 4 Golden.vpk", .psVita),
+            ("xbox", "Halo Combat Evolved.xiso", .xbox),
+            ("segacd", "Sonic CD.chd", .segaCD),
+            ("sega32x", "Knuckles Chaotix.32x", .sega32X),
+            ("atari7800", "Food Fight.a78", .atari7800),
+            ("atarilynx", "California Games.lnx", .atariLynx),
+            ("wonderswan", "Gunpey.wsc", .wonderSwan),
+            ("virtualboy", "Wario Land.vb", .virtualBoy),
+        ]
+
+        for f in fixtures {
+            let dir = root.appendingPathComponent(f.subdir, isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            fm.createFile(atPath: dir.appendingPathComponent(f.filename).path, contents: Data())
+        }
+
+        let items = ROMScanner().scan(folders: [LibraryFolder(path: root.path, kind: .roms)])
+        #expect(items.count == fixtures.count)
+        for f in fixtures {
+            #expect(
+                items.contains { $0.platformSystem == f.expected },
+                "Expected ROMScanner to detect \(f.expected.rawValue) for \(f.subdir)/\(f.filename)"
+            )
+        }
+    }
 }

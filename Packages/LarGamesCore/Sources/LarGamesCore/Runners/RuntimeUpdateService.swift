@@ -335,17 +335,214 @@ public actor RuntimeUpdateService {
 
         async let appInfo = checkLarGamesUpdate(installedVersion: appVersion)
         async let depotInfo = checkDepotDownloaderUpdate(status: depotDownloaderStatus)
-        async let raInfo = checkRetroArchUpdate(status: summaries.first { $0.runnerID == .retroArch }?.status)
-        async let ppssppInfo = checkPPSSPPUpdate(status: summaries.first { $0.runnerID == .ppsspp }?.status)
-        async let dolphinInfo = checkDolphinUpdate(status: summaries.first { $0.runnerID == .dolphin }?.status)
         async let protonInfo = checkProtiumUpdate(status: summaries.first { $0.runnerID == .windowsProton }?.status)
-        async let switchInfo = checkSwitchRecommendation(status: summaries.first { $0.runnerID == .switchMetal }?.status)
 
-        let all = await [appInfo, depotInfo, raInfo, ppssppInfo, dolphinInfo, protonInfo, switchInfo]
-        for item in all {
+        let base = await [appInfo, depotInfo, protonInfo]
+        for item in base {
             results[item.id] = item
         }
+
+        // Check updates for installed emulators only so we never exhaust GitHub's unauthenticated rate limit
+        // querying dozens of uninstalled optional emulator suggestions. Uninstalled suggestions are checked
+        // on demand when the user explicitly selects one to install.
+        let installedEmulators = summaries.filter { $0.runnerID.isEmulator && $0.status.isReady }
+        await withTaskGroup(of: RuntimeUpdateInfo?.self) { group in
+            for summary in installedEmulators {
+                group.addTask {
+                    await self.checkEmulatorUpdate(for: summary.runnerID, status: summary.status)
+                }
+            }
+            for await item in group {
+                if let item {
+                    results[item.id] = item
+                }
+            }
+        }
         return results
+    }
+
+    /// Checks upstream release availability for ANY suggested Apple Silicon native emulator on demand.
+    public func checkEmulatorUpdate(for runnerID: RunnerID, status: RuntimeStatus?) async -> RuntimeUpdateInfo {
+        switch runnerID {
+        case .retroArch:
+            return await checkRetroArchUpdate(status: status)
+        case .ppsspp:
+            return await checkPPSSPPUpdate(status: status)
+        case .dolphin:
+            return await checkDolphinUpdate(status: status)
+        case .switchMetal:
+            return await checkSwitchRecommendation(status: status)
+        default:
+            break
+        }
+
+        let now = Date()
+        guard let suggestion = EmulatorSuggestionCatalog.suggestion(for: runnerID) else {
+            return RuntimeUpdateInfo(
+                id: runnerID.rawValue,
+                displayName: runnerID.displayName,
+                installedVersion: status.flatMap(Self.installedVersionString(from:)),
+                state: .checkFailed("Unknown emulator."),
+                checkedAt: now
+            )
+        }
+
+        let installed = status.flatMap(Self.installedVersionString(from:))
+        let isReady = status?.isReady ?? false
+
+        switch suggestion.upstreamSource {
+        case .retroArchStableMetal:
+            return await checkRetroArchUpdate(status: status)
+        case .dolphinStableTags:
+            return await checkDolphinUpdate(status: status)
+        case let .externalReleasesPage(url):
+            let state: RuntimeUpdateState = isReady
+                ? .installedUnknownVersion(latestVersion: "Installed", releasePageURL: url)
+                : .manualRecommendation(
+                    latestVersion: nil,
+                    releasePageURL: url,
+                    note: "Download \(suggestion.displayName) from its official releases page and place it in /Applications."
+                )
+            return RuntimeUpdateInfo(
+                id: runnerID.rawValue,
+                displayName: suggestion.displayName,
+                installedVersion: installed,
+                state: state,
+                checkedAt: now
+            )
+        case let .githubRelease(owner, repo, includePrereleases, assetNameSubstrings, allowedExtensions):
+            do {
+                let fetch = try await fetchLatestGitHubRelease(
+                    owner: owner,
+                    repo: repo,
+                    allowPrereleaseFallback: true,
+                    scanRecentReleases: true,
+                    includePrereleases: includePrereleases,
+                    assetFilter: { release in
+                        Self.selectAppleSiliconAsset(
+                            from: release.assets,
+                            substrings: assetNameSubstrings,
+                            allowedExtensions: allowedExtensions,
+                            requireSHA256: true
+                        ) != nil
+                    }
+                )
+                guard case let .found(release) = fetch else {
+                    return RuntimeUpdateInfo(
+                        id: runnerID.rawValue,
+                        displayName: suggestion.displayName,
+                        installedVersion: installed,
+                        state: .manualRecommendation(
+                            latestVersion: nil,
+                            releasePageURL: suggestion.releasesPageURL,
+                            note: "No verified macOS Apple Silicon release could be checked automatically. Open the official releases page to download."
+                        ),
+                        checkedAt: now
+                    )
+                }
+                let latest = Self.normalizedVersionString(release.tagName)
+                if let asset = Self.selectAppleSiliconAsset(
+                    from: release.assets,
+                    substrings: assetNameSubstrings,
+                    allowedExtensions: allowedExtensions,
+                    requireSHA256: true
+                ), let sha = asset.sha256Digest, !sha.isEmpty {
+                    let state = Self.computeManagedState(
+                        isReady: isReady,
+                        installed: installed,
+                        latest: latest,
+                        downloadURL: asset.downloadURL,
+                        releasePageURL: release.htmlURL,
+                        expectedSHA256: sha
+                    )
+                    return RuntimeUpdateInfo(
+                        id: runnerID.rawValue,
+                        displayName: suggestion.displayName,
+                        installedVersion: installed,
+                        state: state,
+                        checkedAt: now
+                    )
+                }
+                if isReady, let installed, !Self.isNewerVersion(latest, than: installed) {
+                    return RuntimeUpdateInfo(
+                        id: runnerID.rawValue,
+                        displayName: suggestion.displayName,
+                        installedVersion: installed,
+                        state: .upToDate(latestVersion: latest),
+                        checkedAt: now
+                    )
+                }
+                return RuntimeUpdateInfo(
+                    id: runnerID.rawValue,
+                    displayName: suggestion.displayName,
+                    installedVersion: installed,
+                    state: .manualRecommendation(
+                        latestVersion: latest,
+                        releasePageURL: release.htmlURL,
+                        note: "Version \(latest) doesn't publish an automated SHA-256 digest yet. Download directly from the official releases page."
+                    ),
+                    checkedAt: now
+                )
+            } catch {
+                return RuntimeUpdateInfo(
+                    id: runnerID.rawValue,
+                    displayName: suggestion.displayName,
+                    installedVersion: installed,
+                    state: .checkFailed("Couldn't check for updates right now."),
+                    checkedAt: now
+                )
+            }
+        }
+    }
+
+    /// Selects the best Apple Silicon native (`arm64` / `universal`) release asset, strictly rejecting
+    /// Intel/x86_64-only builds so Rosetta binaries are never downloaded.
+    private nonisolated static func selectAppleSiliconAsset(
+        from assets: [GitHubAsset],
+        substrings: [String],
+        allowedExtensions: [String],
+        requireSHA256: Bool
+    ) -> GitHubAsset? {
+        let disallowedArchTokens = ["x86_64", "x86-64", "amd64", "intel", "win64", "win32", "windows", "linux", "android", "appimage", "flatpak", "ios"]
+        let candidates = assets.filter { asset in
+            let lower = asset.name.lowercased()
+            if requireSHA256 && (asset.sha256Digest?.isEmpty ?? true) {
+                return false
+            }
+            guard allowedExtensions.contains(where: { lower.hasSuffix(".\($0)") }) else {
+                return false
+            }
+            if disallowedArchTokens.contains(where: { lower.contains($0) }) {
+                return false
+            }
+            if lower.contains("x64") && !lower.contains("universal") && !lower.contains("arm64") {
+                return false
+            }
+            return substrings.contains { lower.contains($0.lowercased()) }
+        }
+        guard !candidates.isEmpty else { return nil }
+        return candidates.max { lhs, rhs in
+            assetScore(lhs.name.lowercased()) < assetScore(rhs.name.lowercased())
+        }
+    }
+
+    private nonisolated static func assetScore(_ lowerName: String) -> Int {
+        var score = 0
+        if lowerName.contains("arm64") || lowerName.contains("aarch64") || lowerName.contains("apple-silicon") {
+            score += 50
+        } else if lowerName.contains("universal") {
+            score += 40
+        } else if lowerName.contains("macos") || lowerName.contains("osx") || lowerName.contains("mac") {
+            score += 20
+        }
+        if lowerName.hasSuffix(".dmg") { score += 10 }
+        if lowerName.hasSuffix(".zip") { score += 8 }
+        if lowerName.hasSuffix(".tar.xz") || lowerName.hasSuffix(".tar.gz") { score += 5 }
+        if lowerName.contains("qt") { score += 2 }
+        if lowerName.contains("debug") || lowerName.contains("symbols") || lowerName.contains("dsym") {
+            score -= 100
+        }
+        return score
     }
 
     public func checkLarGamesUpdate(installedVersion: String) async -> RuntimeUpdateInfo {
@@ -845,11 +1042,11 @@ public actor RuntimeUpdateService {
         switch runtimeID {
         case "depotdownloader-arm64": return "Windows Steam Downloader"
         case "proton-arm64": return "Windows Runtime (Protium)"
-        case "retroarch": return "RetroArch"
-        case "ppsspp": return "PPSSPP"
-        case "dolphin": return "Dolphin"
-        case "switch-metal": return "MacGlantine"
-        default: return runtimeID.capitalized
+        default:
+            if let runner = RunnerID(rawValue: runtimeID) {
+                return runner.displayName
+            }
+            return runtimeID.capitalized
         }
     }
 

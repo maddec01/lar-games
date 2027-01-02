@@ -4,11 +4,17 @@ import Foundation
 public enum LibretroSystemMapping: Sendable {
     public static func libretroDirectory(for system: PlatformSystem) -> String? {
         switch system {
-        case .nintendoSwitch: return nil
+        case .nintendoSwitch, .nintendoSwitch2: return nil
+        case .wiiU: return "Nintendo - Wii U"
         case .psp: return "Sony - PlayStation Portable"
+        case .psVita: return "Sony - PlayStation Vita"
+        case .ps2: return "Sony - PlayStation 2"
+        case .ps3: return "Sony - PlayStation 3"
+        case .xbox: return "Microsoft - Xbox"
         case .gameBoy: return "Nintendo - Game Boy"
         case .gameBoyColor: return "Nintendo - Game Boy Color"
         case .gameBoyAdvance: return "Nintendo - Game Boy Advance"
+        case .virtualBoy: return "Nintendo - Virtual Boy"
         case .gameCube: return "Nintendo - GameCube"
         case .wii: return "Nintendo - Wii"
         case .snes: return "Nintendo - Super Nintendo Entertainment System"
@@ -20,12 +26,17 @@ public enum LibretroSystemMapping: Sendable {
         case .saturn: return "Sega - Saturn"
         case .dreamcast: return "Sega - Dreamcast"
         case .genesis: return "Sega - Mega Drive - Genesis"
+        case .segaCD: return "Sega - Mega-CD - Sega CD"
+        case .sega32X: return "Sega - 32X"
         case .masterSystem: return "Sega - Master System - Mark III"
         case .gameGear: return "Sega - Game Gear"
         case .pcEngine: return "NEC - PC Engine - TurboGrafx 16"
         case .atari2600: return "Atari - 2600"
+        case .atari7800: return "Atari - 7800"
+        case .atariLynx: return "Atari - Lynx"
         case .neoGeo: return "SNK - Neo Geo"
         case .neoGeoPocket: return "SNK - Neo Geo Pocket Color"
+        case .wonderSwan: return "Bandai - WonderSwan Color"
         case .arcade: return "MAME"
         case .macOS, .windows, .other: return nil
         }
@@ -355,21 +366,28 @@ public struct RetroAchievementsArtworkProvider: ArtworkProvider, Sendable {
         case .gameBoyColor: return 6
         case .nes: return 7
         case .pcEngine: return 8
+        case .segaCD: return 9
+        case .sega32X: return 10
         case .masterSystem: return 11
         case .psx: return 12
+        case .atariLynx: return 13
         case .neoGeoPocket: return 14
         case .gameGear: return 15
         case .gameCube: return 16
         case .nds: return 18
         case .wii: return 19
+        case .ps2: return 21
         case .atari2600: return 25
         case .arcade: return 27
         case .neoGeo: return 27
+        case .virtualBoy: return 28
         case .saturn: return 39
         case .dreamcast: return 40
         case .psp: return 41
+        case .atari7800: return 51
+        case .wonderSwan: return 53
         case .n3ds: return 62
-        case .macOS, .windows, .nintendoSwitch, .other: return nil
+        case .macOS, .windows, .nintendoSwitch, .nintendoSwitch2, .wiiU, .ps3, .psVita, .xbox, .other: return nil
         }
     }
 }
@@ -745,23 +763,34 @@ public struct ScreenScraperArtworkProvider: ArtworkProvider, Sendable {
         case .snes: return 4
         case .gameBoy: return 9
         case .gameBoyColor: return 10
+        case .virtualBoy: return 11
         case .gameBoyAdvance: return 12
         case .gameCube: return 13
         case .n64: return 14
         case .nds: return 15
         case .wii: return 16
         case .n3ds: return 17
+        case .wiiU: return 18
+        case .sega32X: return 19
+        case .segaCD: return 20
         case .gameGear: return 21
         case .saturn: return 22
         case .dreamcast: return 23
         case .atari2600: return 26
+        case .atariLynx: return 28
         case .pcEngine: return 31
+        case .xbox: return 32
+        case .atari7800: return 41
+        case .wonderSwan: return 45
         case .psx: return 57
+        case .ps2: return 58
+        case .ps3: return 59
         case .psp: return 61
+        case .psVita: return 62
         case .arcade: return 75
         case .neoGeoPocket: return 82
         case .neoGeo: return 142
-        case .nintendoSwitch: return 225
+        case .nintendoSwitch, .nintendoSwitch2: return 225
         case .macOS, .windows, .other: return nil
         }
     }
