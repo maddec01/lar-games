@@ -24,6 +24,8 @@ public struct EmulatorLaunchSpec: Sendable, Equatable {
         case flagged(String)
     }
 
+    /// Passed in every display mode, such as the option to open the game without the emulator's own window.
+    public let baseArguments: [String]
     public let fullscreenFlag: String?
     public let windowedFlag: String?
     public let romStyle: ROMArgumentStyle
@@ -31,12 +33,14 @@ public struct EmulatorLaunchSpec: Sendable, Equatable {
     public let saveNote: String?
 
     public init(
+        baseArguments: [String] = [],
         fullscreenFlag: String? = nil,
         windowedFlag: String? = nil,
         romStyle: ROMArgumentStyle = .positional,
         defaultSaveSubpathRelativeToHome: String? = nil,
         saveNote: String? = nil
     ) {
+        self.baseArguments = baseArguments
         self.fullscreenFlag = fullscreenFlag
         self.windowedFlag = windowedFlag
         self.romStyle = romStyle
@@ -437,7 +441,8 @@ public enum EmulatorSuggestionCatalog: Sendable {
                 allowedExtensions: ["dmg", "zip", "tar.gz"]
             ),
             launchSpec: EmulatorLaunchSpec(
-                fullscreenFlag: "--no-gui",
+                baseArguments: ["--no-gui"],
+                fullscreenFlag: "--fullscreen",
                 romStyle: .positional,
                 defaultSaveSubpathRelativeToHome: "Library/Application Support/rpcs3/dev_hdd0/home/00000001/savedata",
                 saveNote: "Shared RPCS3 PlayStation 3 save container."

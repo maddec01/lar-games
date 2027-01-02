@@ -363,10 +363,10 @@ struct CouchModeView: View {
                     isEmpty: game == nil, playTitle: game.flatMap { appState.playState(for: $0).hint }, model: model,
                     symbols: gamepad.symbols
                 )
-                .opacity(appState.activeLaunchPreparation == nil ? 1 : 0)
+                .opacity(appState.visibleLaunchPreparation == nil ? 1 : 0)
             }
 
-            if let preparation = appState.activeLaunchPreparation {
+            if let preparation = appState.visibleLaunchPreparation {
                 Color.black.opacity(0.6)
                     .ignoresSafeArea()
                     .overlay {
@@ -394,7 +394,7 @@ struct CouchModeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { backdrop(for: game) }
         .environment(\.colorScheme, .dark)
-        .animation(LarMotion.reveal, value: appState.activeLaunchPreparation?.id)
+        .animation(LarMotion.reveal, value: appState.visibleLaunchPreparation?.id)
         .onChange(of: appState.library.revision) { model.reconcile(with: appState.library) }
     }
 

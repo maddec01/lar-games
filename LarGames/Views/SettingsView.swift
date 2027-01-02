@@ -42,7 +42,7 @@ enum SettingsTab: String, Hashable, CaseIterable, Identifiable {
         case .accounts:
             return ["steam", "qr", "sign in", "login", "retroachievements", "screenscraper", "steamgriddb", "igdb", "keychain", "password"]
         case .display:
-            return ["display", "display mode", "window", "fullscreen", "menu bar", "couch", "borderless", "screen"]
+            return ["display", "display mode", "window", "fullscreen", "menu bar", "couch", "borderless", "screen", "notch", "camera", "accessibility", "permission", "steam", "start"]
         case .appearance:
             return ["appearance", "shelf", "grid", "poster", "aspect", "layout", "cards"]
         case .library:
@@ -369,6 +369,7 @@ struct SettingsView: View {
             } footer: {
                 Text("Change it for one game on its page. Some games manage their own window.")
             }
+            PresentationSettingsSections(settings: appState.presentationSettings)
         }
     }
 
@@ -754,6 +755,49 @@ struct SettingsView: View {
         panel.prompt = "Choose Folder"
         if panel.runModal() == .OK, let url = panel.url {
             appState.customConsoleArtFolderPath = url.path
+        }
+    }
+}
+
+/// Settings → Display: how games take over the screen, and how Couch Mode opens.
+private struct PresentationSettingsSections: View {
+    @Bindable var settings: PresentationSettings
+
+    var body: some View {
+        Section {
+            Toggle(isOn: $settings.windowControl) {
+                Text("Arrange game windows")
+                Text("Brings Mac games, Windows games, and emulators to your display mode when they open.")
+            }
+            if settings.windowControl {
+                LabeledContent {
+                    if settings.isWindowControlGranted {
+                        Label("Allowed", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(LarColor.success)
+                    } else {
+                        Button("Allow…") {
+                            settings.hasAskedForWindowControl = true
+                            WindowControlPermission.request()
+                        }
+                    }
+                } label: {
+                    Text("Accessibility permission")
+                    Text("Used only to move, resize, and fullscreen windows of games you start here.")
+                }
+            }
+            Toggle(isOn: $settings.seamlessLaunch) {
+                Text("Show a launch screen")
+                Text("Shows the game’s artwork here until it opens, keeps Steam in the background, and returns here when you quit.")
+            }
+        } header: {
+            Text("Opening Games")
+        }
+
+        Section {
+            Toggle("Open in Couch Mode", isOn: $settings.startsInCouchMode)
+            Toggle("Use fullscreen in Couch Mode", isOn: $settings.couchModeEntersFullScreen)
+        } header: {
+            Text("Couch Mode")
         }
     }
 }

@@ -14,7 +14,8 @@ Install one app, point at your libraries or sign in to Steam, and press Play.
 - **Consistent display and windowing.** Pick how you want to play once, with interactive visual previews in Settings:
   - **Desktop Window** — clean resizable macOS windows.
   - **Fullscreen + Menu Bar** — borderless/sized fullscreen below the macOS menu bar so the menu bar stays visible and reachable where supported (with transparent fallback badges when a runner approximates it).
-  - **Couch Fullscreen** — edge-to-edge, controller-first mode built for a gamepad or TV.
+  - **Couch Fullscreen** — fullscreen with no menu bar, built for a gamepad or TV.
+  - **Entire Screen** — the whole display, including beside a MacBook's camera, for games that support it.
 - **Unified playtime and achievements.** Every session is tracked the same way (excluding Mac sleep) whether it runs natively, through the Windows runtime, or in an emulator. **Steam Achievements** and **RetroAchievements** (including Hardcore mode) appear together in one feed and per-game progress view.
 - **Unified Save Vault.** Automatically snapshots your saves when a game exits across macOS app folders, isolated Wine prefixes (using Ludusavi filesystem manifests), and emulator save directories. Browse timestamped history, roll back any save safely in one click (with automatic pre-restore safety snapshots and rollback protection), and keep everything locally on your Mac or synced via iCloud Drive (or Lar Server in the future).
 - **Controller-ready everywhere.** Navigate the library and launch games with DualSense, Xbox, or Nintendo controllers, with consistent bindings carried into every runner and emulator.
@@ -57,7 +58,7 @@ Every platform backend implements the same `GameRunner` contract:
 Per-game fixes (Metal/DXMT/`MTLD3D_CONFIG` tuning, frame caps, emulator core mappings) live in a plain, community-maintained JSON compatibility database with strict environment allowlisting so fixing a game never requires shipping a new app build.
 
 ### 4. Display policy engine
-Before launching any game, Lar Games translates your chosen display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) into the exact launch flags, temporary emulator config overrides, and Wine/Metal settings supported by that runner — and transparently shows when a runner uses an approximate fallback. Individual games can override the global policy in **Per-Game Overrides**.
+Before launching any game, Lar Games translates your chosen display mode (**Desktop Window**, **Fullscreen + Menu Bar**, **Couch Fullscreen**, or **Entire Screen**) into the exact launch flags, temporary emulator config overrides, and Wine/Metal settings supported by that runner — and transparently shows when a runner uses an approximate fallback. Individual games can override the global policy in **Per-Game Overrides**.
 
 ### 5. Save Vault and zero-polling session tracking
 An event-driven session monitor (`NSWorkspace`, `DispatchSource`, and `wineserver -w`) tracks active gameplay time with zero idle polling and excludes Mac sleep. When a session ends and writes settle, Lar Games hash-diffs the game's save locations and writes a deduplicated SHA-256 snapshot to your Save Vault (ignoring unmounted external volumes so saves are never misread as deleted). Restoring any snapshot verifies all blobs, takes a pre-restore safety snapshot, and uses a crash-recoverable journal with automatic rollback on failure.
@@ -76,7 +77,7 @@ Lar Games follows the same principle as the rest of [Lar](https://lar.works): **
    - Native macOS games and emulators require macOS 26+.
    - Windows Steam games via the native ARM64 FEX runtime require macOS 27+.
 2. Open Lar Games — your existing local Steam libraries and emulators are detected automatically, or add your ROM folders and connect Steam / RetroAchievements in Settings.
-3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, or **Couch Fullscreen**) and grid layout (**Adaptive Shelf** or **Uniform 2:3 Posters**).
+3. Choose your default display mode (**Desktop Window**, **Fullscreen + Menu Bar**, **Couch Fullscreen**, or **Entire Screen**) and grid layout (**Adaptive Shelf** or **Uniform 2:3 Posters**).
 4. Pick a game and click **Install** or **Play**.
 
 ## Building & testing from source

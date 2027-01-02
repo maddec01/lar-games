@@ -269,6 +269,15 @@ extension GameLaunchPreparation {
 }
 
 extension AppState {
+    /// What the preparation sheet shows. Once the game itself is starting, the launch screen takes over.
+    var visibleLaunchPreparation: GameLaunchPreparation? {
+        guard presentationSettings.seamlessLaunch else { return activeLaunchPreparation }
+        return switch activeLaunchPreparation?.phase {
+        case .launching, .completed: nil
+        default: activeLaunchPreparation
+        }
+    }
+
     /// Presses the main button of the sheet that gets a game ready.
     func confirmLaunchPreparation() {
         switch activeLaunchPreparation?.phase {

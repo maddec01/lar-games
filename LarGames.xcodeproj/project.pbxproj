@@ -23,6 +23,11 @@
 		B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000E0000000000000001 /* AdaptiveShelfLayout.swift */; };
 		B100000F0000000000000001 /* ChangeArtworkSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200000F0000000000000001 /* ChangeArtworkSheet.swift */; };
 		B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */; };
+		B10005010000000000000001 /* CouchFullScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20005010000000000000001 /* CouchFullScreen.swift */; };
+		B10005020000000000000001 /* GamePresentationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20005020000000000000001 /* GamePresentationController.swift */; };
+		B10005030000000000000001 /* GameStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20005030000000000000001 /* GameStage.swift */; };
+		B10005040000000000000001 /* GameWindowAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20005040000000000000001 /* GameWindowAccess.swift */; };
+		B10005050000000000000001 /* PresentationSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20005050000000000000001 /* PresentationSettings.swift */; };
 		B10000140000000000000001 /* RuntimesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000140000000000000001 /* RuntimesView.swift */; };
 		B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000150000000000000001 /* ExecutablePickerSheet.swift */; };
 		B10000160000000000000001 /* InstallProgressSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000160000000000000001 /* InstallProgressSheet.swift */; };
@@ -70,6 +75,11 @@
 		B200000E0000000000000001 /* AdaptiveShelfLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveShelfLayout.swift; sourceTree = "<group>"; };
 		B200000F0000000000000001 /* ChangeArtworkSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChangeArtworkSheet.swift; sourceTree = "<group>"; };
 		B20000130000000000000001 /* WorkspaceSessionBridgeImpl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceSessionBridgeImpl.swift; sourceTree = "<group>"; };
+		B20005010000000000000001 /* CouchFullScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CouchFullScreen.swift; sourceTree = "<group>"; };
+		B20005020000000000000001 /* GamePresentationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GamePresentationController.swift; sourceTree = "<group>"; };
+		B20005030000000000000001 /* GameStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameStage.swift; sourceTree = "<group>"; };
+		B20005040000000000000001 /* GameWindowAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameWindowAccess.swift; sourceTree = "<group>"; };
+		B20005050000000000000001 /* PresentationSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresentationSettings.swift; sourceTree = "<group>"; };
 		B20000140000000000000001 /* RuntimesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimesView.swift; sourceTree = "<group>"; };
 		B20000150000000000000001 /* ExecutablePickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExecutablePickerSheet.swift; sourceTree = "<group>"; };
 		B20000160000000000000001 /* InstallProgressSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InstallProgressSheet.swift; sourceTree = "<group>"; };
@@ -132,6 +142,7 @@
 				B70000050000000000000001 /* State */,
 				B70000060000000000000001 /* Controller */,
 				B70000080000000000000001 /* Services */,
+				B70005000000000000000001 /* Presentation */,
 				B70000070000000000000001 /* Views */,
 				B20000100000000000000001 /* Assets.xcassets */,
 				B20000110000000000000001 /* Info.plist */,
@@ -177,6 +188,18 @@
 				B20000050000000000000001 /* GamepadNavigator.swift */,
 			);
 			path = Controller;
+			sourceTree = "<group>";
+		};
+		B70005000000000000000001 /* Presentation */ = {
+			isa = PBXGroup;
+			children = (
+				B20005010000000000000001 /* CouchFullScreen.swift */,
+				B20005020000000000000001 /* GamePresentationController.swift */,
+				B20005030000000000000001 /* GameStage.swift */,
+				B20005040000000000000001 /* GameWindowAccess.swift */,
+				B20005050000000000000001 /* PresentationSettings.swift */,
+			);
+			path = Presentation;
 			sourceTree = "<group>";
 		};
 		B70000080000000000000001 /* Services */ = {
@@ -317,6 +340,11 @@
 				B100000E0000000000000001 /* AdaptiveShelfLayout.swift in Sources */,
 				B100000F0000000000000001 /* ChangeArtworkSheet.swift in Sources */,
 				B10000130000000000000001 /* WorkspaceSessionBridgeImpl.swift in Sources */,
+				B10005010000000000000001 /* CouchFullScreen.swift in Sources */,
+				B10005020000000000000001 /* GamePresentationController.swift in Sources */,
+				B10005030000000000000001 /* GameStage.swift in Sources */,
+				B10005040000000000000001 /* GameWindowAccess.swift in Sources */,
+				B10005050000000000000001 /* PresentationSettings.swift in Sources */,
 				B10000140000000000000001 /* RuntimesView.swift in Sources */,
 				B10000150000000000000001 /* ExecutablePickerSheet.swift in Sources */,
 				B10000160000000000000001 /* InstallProgressSheet.swift in Sources */,

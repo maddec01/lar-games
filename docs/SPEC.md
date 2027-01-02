@@ -19,10 +19,20 @@ All your games, native on Mac.
 
 ## Display Modes
 1. **Desktop Window** — Standard resizable macOS window with title bar and macOS window controls.
-2. **Fullscreen + Menu Bar** — Borderless/sized window filling the display frame below the macOS menu bar so Control Center, clock, and menus remain reachable. RetroArch is live-verified **Supported** (borderless below menu bar); PPSSPP and Dolphin apply per-session window geometry and remain transparently labeled **May Vary** where OS title bars or game-controlled windowing apply.
-3. **Couch Fullscreen** — Edge-to-edge fullscreen with controller-first navigation and zero desktop chrome.
+2. **Fullscreen + Menu Bar** — The game fills the screen below the macOS menu bar with no title bar or window border, so Control Center, the clock, and menus stay reachable.
+3. **Couch Fullscreen** — Fullscreen with no menu bar. On a MacBook, the picture sits below the camera.
+4. **Entire Screen** — Covers the whole display, including the area beside the camera. This is up to each game: PPSSPP, borderless Windows games, and some Mac games support it; the rest open in fullscreen just below the camera and are labeled **May Vary**.
 
 Settings displays interactive visual mockups illustrating each display mode on a Mac display. Individual games may override the global mode inside **Game Options**, and each game's detail view transparently displays if a runner falls back to an approximate mode.
+
+### Opening and closing games
+- **Launch screen** (on by default): pressing Play turns Lar Games' own window into the game's artwork until the game's window is ready. The game then takes over directly, with no window of Lar Games' in between, and quitting returns to the library. Esc or controller B goes back to the library at any time, and a slow start offers **Show Steam** and **Back to Library**.
+- From a fullscreen library or fullscreen Couch Mode the same screen covers the display, so the desktop never shows on the way to the game or back. A black surround sits behind games that cannot fill the screen.
+- **Arrange game windows** (on by default): Lar Games brings Mac games, Windows games, and emulators to the chosen mode through macOS Accessibility. Permission is asked for once, before the first game that needs it, and everything else works without it. Games keep control of their own resolution and graphics settings.
+- A message box that opens before the game comes to the front of the launch screen, so it can be answered.
+- A game that closes before showing a window is reported in Lar Games.
+- Steam starts with its own `-silent` option and stays in the background. Its settings and files are never changed.
+- **Couch Mode** can open at launch and can use fullscreen. Both are off by default.
 
 ## Game & Console Artwork
 - Every game has four distinct artwork slots: `cover` (grid), `hero` (detail & Couch backdrop), `logo` (transparent overlay), and `icon` (compact rows / macOS apps), plus a per-game **Change Artwork** picker for candidate browsing, re-scraping, and custom local image overrides.

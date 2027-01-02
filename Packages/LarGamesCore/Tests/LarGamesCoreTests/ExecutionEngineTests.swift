@@ -531,6 +531,86 @@ struct ExecutionEngineTests {
         #expect(FileManager.default.fileExists(atPath: seeded.savedConfigsDirectory.appendingPathComponent("Snes9x/Snes9x.opt").path))
     }
 
+    @Test("RetroArch per-core overrides and shader presets are kept, without the keys Lar Games manages")
+    func testRetroArchCoreOverrides() throws {
+        let root = try makeTempDir("retroarch-overrides")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coreDir = root.appendingPathComponent("config/Snes9x", isDirectory: true)
+        let shader = root.appendingPathComponent("shaders/crt.slangp")
+        try FileManager.default.createDirectory(at: coreDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shader.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "shaders = 0".write(to: shader, atomically: true, encoding: .utf8)
+        try """
+        video_driver = "glcore"
+        video_fullscreen = "true"
+        cheevos_token = "secret"
+        savefile_directory = "/elsewhere"
+        #include "more.cfg"
+        """.write(to: coreDir.appendingPathComponent("Snes9x.cfg"), atomically: true, encoding: .utf8)
+        try "#reference \"../../shaders/crt.slangp\"\nname = \"CRT\""
+            .write(to: coreDir.appendingPathComponent("Snes9x.slangp"), atomically: true, encoding: .utf8)
+
+        let result = try RetroArchConfigIsolator.prepareSessionConfig(
+            sessionID: "overrides",
+            ephemeralRunRoot: root.appendingPathComponent("RunTmp", isDirectory: true),
+            userBaseConfigURL: root.appendingPathComponent("config/retroarch.cfg"),
+            userCoreOptionsURL: root.appendingPathComponent("config/options.cfg"),
+            displayPolicy: .desktopWindow,
+            credentialHandoff: nil
+        )
+        let seeded = result.savedConfigsDirectory.appendingPathComponent("Snes9x", isDirectory: true)
+        let override = try String(contentsOf: seeded.appendingPathComponent("Snes9x.cfg"), encoding: .utf8)
+        #expect(override == "video_driver = \"glcore\"")
+        let preset = try String(contentsOf: seeded.appendingPathComponent("Snes9x.slangp"), encoding: .utf8)
+        #expect(preset == "#reference \"\(shader.standardizedFileURL.path)\"\nname = \"CRT\"")
+    }
+
+    @Test("A half-finished Windows setup is repaired before launch, keeping the files already there")
+    func testWinePrefixRepair() async throws {
+        let root = try makeTempDir("wine-repair")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let prefix = root.appendingPathComponent("prefix", isDirectory: true)
+        let runtime = root.appendingPathComponent("runtime", isDirectory: true)
+        func put(_ base: URL, _ path: String, _ text: String = "") throws {
+            let url = base.appendingPathComponent(path)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        try put(runtime, "lib/wine/i386-windows/kernel32.dll")
+        // Like Wine, skips setup while its marker exists.
+        try put(runtime, "bin/wine", """
+        #!/bin/sh
+        echo run >> "$WINEPREFIX/runs"
+        [ -n "$FAIL" ] && exit 1
+        [ -e "$WINEPREFIX/.update-timestamp" ] && exit 0
+        mkdir -p "$WINEPREFIX/drive_c/windows/syswow64"
+        touch "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" "$WINEPREFIX/.update-timestamp"
+        """)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: runtime.appendingPathComponent("bin/wine").path)
+        try put(prefix, "system.reg")
+        try put(prefix, ".update-timestamp")
+        try put(prefix, "drive_c/windows/system32/kernel32.dll")
+        try put(prefix, "drive_c/users/steamuser/save.dat", "progress")
+        let environment = ["WINEPREFIX": prefix.path, "PATH": "/usr/bin:/bin"]
+
+        #expect(WinePrefixPreparer.needsSetup(prefixURL: prefix, runtimeURL: runtime))
+        await #expect(throws: RunnerError.self) {
+            try await WinePrefixPreparer.prepare(
+                prefixURL: prefix, runtimeURL: runtime, environment: environment.merging(["FAIL": "1"]) { $1 }
+            )
+        }
+        #expect(WinePrefixPreparer.needsSetup(prefixURL: prefix, runtimeURL: runtime))
+
+        for _ in 0..<2 {
+            try await WinePrefixPreparer.prepare(prefixURL: prefix, runtimeURL: runtime, environment: environment)
+        }
+        #expect(!WinePrefixPreparer.needsSetup(prefixURL: prefix, runtimeURL: runtime))
+        #expect(try String(contentsOf: prefix.appendingPathComponent("drive_c/users/steamuser/save.dat"), encoding: .utf8) == "progress")
+        // One failed run, one repair, and nothing once the prefix is healthy.
+        #expect(try String(contentsOf: prefix.appendingPathComponent("runs"), encoding: .utf8) == "run\nrun\n")
+    }
+
     // MARK: 6. ExecutableResolver & Runner Launch Plans
 
     @Test("ExecutableResolver excludes redistributables, contains profile targets, and routes Steam vs Lar-owned installs")

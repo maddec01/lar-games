@@ -5,6 +5,7 @@ public enum DisplayPolicy: String, Codable, CaseIterable, Sendable, Identifiable
     case desktopWindow = "desktop_window"
     case fullscreenWithMenuBar = "fullscreen_with_menu_bar"
     case couchFullscreen = "couch_fullscreen"
+    case entireScreen = "entire_screen"
 
     public var id: String { rawValue }
 
@@ -16,6 +17,8 @@ public enum DisplayPolicy: String, Codable, CaseIterable, Sendable, Identifiable
             return "Fullscreen + Menu Bar"
         case .couchFullscreen:
             return "Couch Fullscreen"
+        case .entireScreen:
+            return "Entire Screen"
         }
     }
 
@@ -26,7 +29,9 @@ public enum DisplayPolicy: String, Codable, CaseIterable, Sendable, Identifiable
         case .fullscreenWithMenuBar:
             return "Fills the screen below the macOS menu bar so system menus stay reachable."
         case .couchFullscreen:
-            return "Edge-to-edge fullscreen built for controllers and TVs."
+            return "Fullscreen with no menu bar. On a MacBook, the picture sits below the camera."
+        case .entireScreen:
+            return "Covers the whole display, including beside the camera, in games that support it."
         }
     }
 }

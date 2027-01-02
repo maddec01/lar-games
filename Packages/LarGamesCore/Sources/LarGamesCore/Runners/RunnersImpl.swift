@@ -193,6 +193,67 @@ public enum WinePrefixIsolator: Sendable {
     }
 }
 
+/// Finishes setting up a game's Windows environment before the game starts.
+///
+/// Wine sets up a new prefix on first launch and marks it done *before* copying the 32-bit system files. If the
+/// game is closed in those first seconds, Wine never finishes the job and 32-bit games can't start again.
+public enum WinePrefixPreparer: Sendable {
+    /// Present while setup runs, so an interrupted one is noticed even if the system files look complete.
+    static let pendingMarker = ".lar-setup-pending"
+    private static let wineMarker = ".update-timestamp"
+    private static let timeLimit = Duration.seconds(180)
+
+    public static func needsSetup(prefixURL: URL, runtimeURL: URL) -> Bool {
+        let fm = FileManager.default
+        func exists(_ url: URL, _ path: String) -> Bool { fm.fileExists(atPath: url.appendingPathComponent(path).path) }
+        if exists(prefixURL, pendingMarker) || !exists(prefixURL, "system.reg") { return true }
+        if !exists(prefixURL, "drive_c/windows/system32/kernel32.dll") { return true }
+        return exists(runtimeURL, "lib/wine/i386-windows/kernel32.dll")
+            && !exists(prefixURL, "drive_c/windows/syswow64/kernel32.dll")
+    }
+
+    /// Runs Wine's own setup if needed. Saves and settings already in the prefix are kept.
+    public static func prepare(
+        prefixURL: URL,
+        runtimeURL: URL,
+        environment: [String: String]
+    ) async throws {
+        guard needsSetup(prefixURL: prefixURL, runtimeURL: runtimeURL) else { return }
+        let fm = FileManager.default
+        let pending = prefixURL.appendingPathComponent(pendingMarker)
+        try Data().write(to: pending)
+        // Wine skips setup while its own marker looks current.
+        let marker = prefixURL.appendingPathComponent(wineMarker)
+        if fm.fileExists(atPath: marker.path) { try fm.removeItem(at: marker) }
+
+        let process = Process()
+        process.executableURL = runtimeURL.appendingPathComponent("bin/wine")
+        process.arguments = ["wineboot", "-u"]
+        process.environment = environment
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let (exits, continuation) = AsyncStream<Int32>.makeStream()
+        process.terminationHandler = {
+            continuation.yield($0.terminationStatus)
+            continuation.finish()
+        }
+        try process.run()
+        let timeout = Task {
+            try await Task.sleep(for: timeLimit)
+            process.terminate()
+        }
+        // Finish even if the launch is cancelled: stopping halfway is what breaks a prefix.
+        let status = await Task.detached { await exits.first { _ in true } }.value
+        timeout.cancel()
+
+        try? fm.removeItem(at: pending)
+        guard status == 0, !needsSetup(prefixURL: prefixURL, runtimeURL: runtimeURL) else {
+            try? Data().write(to: pending)
+            throw RunnerError.runtimeUnavailable("Windows setup for this game didn't finish. Try again, or reinstall the Windows runtime in Runtimes & Updates.")
+        }
+    }
+}
+
 // MARK: - RetroArch Isolated Session Config (`docs/ARCHITECTURE.md` §6)
 
 public enum RetroArchConfigIsolator: Sendable {
@@ -228,6 +289,37 @@ public enum RetroArchConfigIsolator: Sendable {
         public let configURL: URL
         public let savedConfigsDirectory: URL
         public let coreOptionsURL: URL
+    }
+
+    private static func seed(_ source: URL, to destination: URL, transform: (String) -> String) {
+        guard let text = try? String(contentsOf: source, encoding: .utf8) else { return }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data(transform(text).utf8).write(to: destination, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+    }
+
+    /// Drops includes, keys Lar Games manages, and save locations, which Save Vault reads from the main config.
+    static func keptOverrideLines(_ text: String) -> String {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().hasPrefix("#include") { return false }
+            guard let equals = trimmed.firstIndex(of: "=") else { return true }
+            let key = trimmed[..<equals].trimmingCharacters(in: .whitespaces).lowercased()
+            return !managedExactKeys.contains(key)
+                && !(managedKeyPrefixes + ["savefile", "savestate", "sort_save"]).contains { key.hasPrefix($0) }
+        }.joined(separator: "\n")
+    }
+
+    /// Presets point at shaders relative to their own folder, which changes in the session copy.
+    static func absoluteShaderPaths(_ text: String, presetDirectory: URL) -> String {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { line -> String in
+            let parts = line.split(separator: "\"", omittingEmptySubsequences: false)
+            guard parts.count == 3, !parts[1].isEmpty, !parts[1].hasPrefix("/") else { return String(line) }
+            let target = presetDirectory.appendingPathComponent(String(parts[1])).standardizedFileURL
+            guard parts[1].contains("."), FileManager.default.fileExists(atPath: target.path) else { return String(line) }
+            return "\(parts[0])\"\(target.path)\"\(parts[2])"
+        }.joined(separator: "\n")
     }
 
     /// Creates `RunTmp/<sessionId>/` (`0700`), copies & strips the user's base `retroarch.cfg`
@@ -270,12 +362,21 @@ public enum RetroArchConfigIsolator: Sendable {
                 guard (try? sub.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
                       let files = try? fm.contentsOfDirectory(at: sub, includingPropertiesForKeys: nil)
                 else { continue }
-                let optFiles = files.filter { $0.pathExtension.lowercased() == "opt" }
-                guard !optFiles.isEmpty else { continue }
                 let destCoreDir = savedConfigsDir.appendingPathComponent(sub.lastPathComponent, isDirectory: true)
-                try? fm.createDirectory(at: destCoreDir, withIntermediateDirectories: true)
-                for opt in optFiles {
-                    try? fm.copyItem(at: opt, to: destCoreDir.appendingPathComponent(opt.lastPathComponent))
+                for file in files {
+                    let destination = destCoreDir.appendingPathComponent(file.lastPathComponent)
+                    switch file.pathExtension.lowercased() {
+                    case "opt":
+                        try? fm.createDirectory(at: destCoreDir, withIntermediateDirectories: true)
+                        try? fm.copyItem(at: file, to: destination)
+                    case "cfg":
+                        // Overrides load after the session config, so they must not carry keys Lar Games manages.
+                        seed(file, to: destination) { keptOverrideLines($0) }
+                    case "slangp", "glslp", "cgp":
+                        seed(file, to: destination) { absoluteShaderPaths($0, presetDirectory: sub) }
+                    default:
+                        continue
+                    }
                 }
             }
         }
@@ -317,7 +418,7 @@ public enum RetroArchConfigIsolator: Sendable {
                 "video_windowed_position_width = \"\(frame.width)\"",
                 "video_windowed_position_height = \"\(frame.height)\"",
             ])
-        case .couchFullscreen:
+        case .couchFullscreen, .entireScreen:
             headerLines.append(contentsOf: [
                 "video_fullscreen = \"true\"",
                 "video_windowed_fullscreen = \"true\"",
@@ -530,6 +631,8 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
             runnerOwned["SteamAppId"] = "\(appID)"
             runnerOwned["SteamGameId"] = "\(appID)"
         }
+
+        runnerOwned.merge(displayPolicy.sdlEnvironment) { _, new in new }
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
             bundledProfileEnv: effectiveProfile?.envVars ?? [:],
@@ -834,6 +937,7 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
 
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
         let pinnedPath = (runtimeSource == .managed) ? runtimePath : nil
+        try await WinePrefixPreparer.prepare(prefixURL: prefixURL, runtimeURL: runtimeURL, environment: env)
 
         return LaunchPlan(
             sessionID: sessionID,
@@ -899,6 +1003,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
     private let profileStore: CompatibilityProfileStore
     private let userConfigDirectory: URL
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
+    private let windowControlProvider: @Sendable () async -> Bool
 
     public init(
         runtimeManager: RuntimeManager,
@@ -906,13 +1011,15 @@ public struct RetroArchRunner: GameRunner, Sendable {
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         userConfigDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/RetroArch", isDirectory: true),
-        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
+        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay },
+        windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
         self.profileStore = profileStore
         self.userConfigDirectory = userConfigDirectory
         self.screenMetricsProvider = screenMetricsProvider
+        self.windowControlProvider = windowControlProvider
     }
 
     public static func coreFilename(for system: PlatformSystem) -> String? {
@@ -1019,6 +1126,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
         let userBaseConfig = userConfigDirectory.appendingPathComponent("config/retroarch.cfg")
         let userCoreOpts = userConfigDirectory.appendingPathComponent("config/retroarch-core-options.cfg")
         let liveMetrics = await screenMetricsProvider()
+        let startPolicy = displayPolicy.startPolicy(windowControl: await windowControlProvider())
         let isolated: RetroArchConfigIsolator.SessionConfigResult
         do {
             isolated = try RetroArchConfigIsolator.prepareSessionConfig(
@@ -1026,7 +1134,7 @@ public struct RetroArchRunner: GameRunner, Sendable {
                 ephemeralRunRoot: paths.ephemeralRunDirectory,
                 userBaseConfigURL: userBaseConfig,
                 userCoreOptionsURL: userCoreOpts,
-                displayPolicy: displayPolicy,
+                displayPolicy: startPolicy,
                 screenMetrics: liveMetrics,
                 libretroDirectory: coreURL.deletingLastPathComponent(),
                 credentialHandoff: credentialHandoff
@@ -1243,7 +1351,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         let env = try EnvironmentAllowlist.mergeEnvironment(
             bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
-            runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
+            runnerOwnedLast: ["LAR_SESSION_ID": sessionID].merging(displayPolicy.sdlEnvironment) { _, new in new }
         )
 
         // Write an ephemeral per-session `--appendconfig=<path>` file (single-argument `=` syntax
@@ -1256,7 +1364,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         let iniContent: String
         var arguments: [String] = []
         switch displayPolicy {
-        case .couchFullscreen:
+        case .couchFullscreen, .entireScreen:
             arguments.append("--fullscreen")
             iniContent = """
             [Graphics]
@@ -1363,18 +1471,21 @@ public struct DolphinRunner: GameRunner, Sendable {
     private let profileStore: CompatibilityProfileStore
     private let dolphinUserDir: URL
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
+    private let windowControlProvider: @Sendable () async -> Bool
 
     public init(
         runtimeManager: RuntimeManager,
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         dolphinUserDir: URL = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Dolphin", isDirectory: true),
-        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
+        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay },
+        windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.runtimeManager = runtimeManager
         self.profileStore = profileStore
         self.dolphinUserDir = dolphinUserDir
         self.screenMetricsProvider = screenMetricsProvider
+        self.windowControlProvider = windowControlProvider
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -1426,7 +1537,8 @@ public struct DolphinRunner: GameRunner, Sendable {
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
 
-        let fullscreenFlag = (displayPolicy == .couchFullscreen) ? "True" : "False"
+        let startPolicy = displayPolicy.startPolicy(windowControl: await windowControlProvider())
+        let fullscreenFlag = startPolicy.startsFullscreen ? "True" : "False"
         var arguments = [
             "-b",
             "-C", "Dolphin.Analytics.Enabled=False",
@@ -1436,7 +1548,7 @@ public struct DolphinRunner: GameRunner, Sendable {
             "-C", "Dolphin.Display.RenderToMain=False",
             "-C", "Dolphin.Display.RenderWindowAutoSize=False",
         ]
-        switch displayPolicy {
+        switch startPolicy {
         case .desktopWindow:
             arguments.append(contentsOf: [
                 "-C", "Dolphin.Display.RenderWindowWidth=1280",
@@ -1450,7 +1562,7 @@ public struct DolphinRunner: GameRunner, Sendable {
                 "-C", "Dolphin.Display.RenderWindowWidth=\(frame.width)",
                 "-C", "Dolphin.Display.RenderWindowHeight=\(frame.height)",
             ])
-        case .couchFullscreen:
+        case .couchFullscreen, .entireScreen:
             break
         }
         arguments.append(contentsOf: ["-e", romURL.path])
@@ -1508,13 +1620,16 @@ public struct SwitchRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let profileStore: CompatibilityProfileStore
+    private let windowControlProvider: @Sendable () async -> Bool
 
     public init(
         runtimeManager: RuntimeManager,
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore()
+        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
+        windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.runtimeManager = runtimeManager
         self.profileStore = profileStore
+        self.windowControlProvider = windowControlProvider
     }
 
     public static let detectedSwitchAppNames: [String] = ["MacGlantine"]
@@ -1563,14 +1678,15 @@ public struct SwitchRunner: GameRunner, Sendable {
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
+        let startPolicy = displayPolicy.startPolicy(windowControl: await windowControlProvider())
         var arguments: [String] = []
         if isMacGlantine && binaryURL.lastPathComponent == "glantine-cli" {
-            if displayPolicy == .couchFullscreen {
+            if startPolicy.startsFullscreen {
                 arguments.append("--fullscreen")
             }
             arguments.append(contentsOf: ["-g", romURL.path])
         } else {
-            if displayPolicy == .couchFullscreen {
+            if startPolicy.startsFullscreen {
                 arguments.append("--fullscreen")
             }
             arguments.append(romURL.path)
@@ -1647,17 +1763,20 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
     private let runtimeManager: RuntimeManager
     private let profileStore: CompatibilityProfileStore
     private let homeDirectory: URL
+    private let windowControlProvider: @Sendable () async -> Bool
 
     public init(
         suggestion: EmulatorSuggestion,
         runtimeManager: RuntimeManager,
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.suggestion = suggestion
         self.runtimeManager = runtimeManager
         self.profileStore = profileStore
         self.homeDirectory = homeDirectory
+        self.windowControlProvider = windowControlProvider
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -1712,11 +1831,10 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
 
-        var arguments: [String] = []
         let spec = suggestion.launchSpec
-        if displayPolicy == .couchFullscreen, let flag = spec.fullscreenFlag {
-            arguments.append(flag)
-        } else if displayPolicy != .couchFullscreen, let flag = spec.windowedFlag {
+        let startPolicy = displayPolicy.startPolicy(windowControl: await windowControlProvider())
+        var arguments = spec.baseArguments
+        if let flag = startPolicy.startsFullscreen ? spec.fullscreenFlag : spec.windowedFlag {
             arguments.append(flag)
         }
         switch spec.romStyle {
@@ -1786,21 +1904,22 @@ public struct RunnerRegistry: Sendable {
         paths: LarGamesPaths = .defaultLocal(),
         hostCapabilities: HostCapabilities = .current,
         profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
-        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
+        screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay },
+        windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.profileStore = profileStore
         let specialized: [any GameRunner] = [
             NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities, profileStore: profileStore),
             WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore),
-            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
+            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
             PPSSPPRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
-            DolphinRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
-            SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore),
+            DolphinRunner(runtimeManager: runtimeManager, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
+            SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore, windowControlProvider: windowControlProvider),
         ]
         let specializedIDs = Set(specialized.map(\.id))
         let standalone: [any GameRunner] = EmulatorSuggestionCatalog.allSuggestions
             .filter { !specializedIDs.contains($0.runnerID) }
-            .map { StandaloneEmulatorRunner(suggestion: $0, runtimeManager: runtimeManager, profileStore: profileStore) }
+            .map { StandaloneEmulatorRunner(suggestion: $0, runtimeManager: runtimeManager, profileStore: profileStore, windowControlProvider: windowControlProvider) }
         self.runners = Dictionary(uniqueKeysWithValues: (specialized + standalone).map { ($0.id, $0) })
     }
 
