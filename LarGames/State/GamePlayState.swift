@@ -311,9 +311,19 @@ extension AppState {
         return version
     }
 
-    /// Runtimes stay where they are while any is being installed.
+    /// Storage location stays locked while games are running/launching or downloads/migrations are active.
+    var canChangeStorageLocation: Bool {
+        !isChangingRuntimeLocation
+            && activeRuntimeInstalls.isEmpty
+            && activeLaunchPreparation == nil
+            && activeSessionsByGameID.isEmpty
+            && launchingGameIDs.isEmpty
+            && installingGameID == nil
+            && !isPerformingSaveVaultOp
+    }
+
     var canChangeRuntimeLocation: Bool {
-        !isChangingRuntimeLocation && activeRuntimeInstalls.isEmpty && activeLaunchPreparation == nil
+        canChangeStorageLocation
     }
 }
 

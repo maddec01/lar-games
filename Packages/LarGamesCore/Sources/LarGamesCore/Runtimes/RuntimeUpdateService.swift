@@ -85,6 +85,17 @@ public enum RuntimeInstallOperation: String, Sendable, Equatable {
     }
 }
 
+public struct RuntimeInstallOutcome: Sendable, Equatable {
+    public let installedDirectory: URL
+    /// Non-nil if the runtime was verified and installed, but post-install configuration failed.
+    public let configurationError: String?
+
+    public init(installedDirectory: URL, configurationError: String? = nil) {
+        self.installedDirectory = installedDirectory
+        self.configurationError = configurationError
+    }
+}
+
 public struct RuntimeInstallProgress: Sendable, Equatable {
     public let runtimeID: String
     public let displayName: String
@@ -124,16 +135,27 @@ public struct PortableDriveInspection: Sendable, Equatable {
     public let foundRuntimes: [String]
     public let coreCount: Int
     public let hasSaveVault: Bool
+    public let emulatorDataCount: Int
+    public let prefixCount: Int
 
-    public init(rootPath: String, foundRuntimes: [String], coreCount: Int, hasSaveVault: Bool) {
+    public init(
+        rootPath: String,
+        foundRuntimes: [String],
+        coreCount: Int,
+        hasSaveVault: Bool,
+        emulatorDataCount: Int = 0,
+        prefixCount: Int = 0
+    ) {
         self.rootPath = rootPath
         self.foundRuntimes = foundRuntimes
         self.coreCount = coreCount
         self.hasSaveVault = hasSaveVault
+        self.emulatorDataCount = emulatorDataCount
+        self.prefixCount = prefixCount
     }
 
     public var isEmpty: Bool {
-        foundRuntimes.isEmpty && coreCount == 0 && !hasSaveVault
+        foundRuntimes.isEmpty && coreCount == 0 && !hasSaveVault && emulatorDataCount == 0 && prefixCount == 0
     }
 
     public var summaryText: String {
@@ -144,6 +166,12 @@ public struct PortableDriveInspection: Sendable, Equatable {
         if coreCount > 0 {
             readyParts.append("\(coreCount) emulator \(coreCount == 1 ? "core" : "cores")")
         }
+        if emulatorDataCount > 0 {
+            readyParts.append("\(emulatorDataCount) configured \(emulatorDataCount == 1 ? "emulator profile" : "emulator profiles")")
+        }
+        if prefixCount > 0 {
+            readyParts.append("\(prefixCount) Windows \(prefixCount == 1 ? "prefix" : "prefixes")")
+        }
         var segments: [String] = []
         if !readyParts.isEmpty {
             segments.append("Found in this folder: \(readyParts.joined(separator: " · ")) — ready to use.")
@@ -152,7 +180,7 @@ public struct PortableDriveInspection: Sendable, Equatable {
             segments.append("Existing Save Vault folder detected.")
         }
         if segments.isEmpty {
-            return "Ready to use — emulators and cores will be installed in this folder."
+            return "Ready to use — runtimes, cores, emulator configs & saves, Save Vault, prefixes, and artwork cache will be kept here."
         }
         return segments.joined(separator: " ")
     }
@@ -895,20 +923,27 @@ public actor RuntimeUpdateService {
 
     // MARK: - Background Managed Runtime & Core Installation
 
-    /// Installs or updates a managed runtime (`depotdownloader-arm64`, `proton-arm64`, `ppsspp`, `retroarch`, `dolphin`, `switch-metal`)
-    /// from its strict-HTTPS allowlisted upstream release into `~/Library/Application Support/Lar Games/Runtimes/<id>/<version>/`.
+    /// Installs or updates a managed runtime (`depotdownloader-arm64`, `proton-arm64`, `ppsspp`, `retroarch`, `dolphin`, `switch-metal`, etc.)
+    /// from its strict-HTTPS allowlisted upstream release into `<StorageRoot>/Runtimes/<id>/<version>/`,
+    /// then automatically applies its modular post-install configuration via `RuntimeConfigurationService`.
     /// Every install requires an independently trusted SHA-256 digest and/or verified Developer ID Team signature.
+    ///
+    /// If post-install configuration fails AFTER atomic promotion, the runtime remains installed and
+    /// `RuntimeInstallOutcome.configurationError` reports the exact failure so the caller can refresh state
+    /// and offer a retry instead of falsely reporting a failed install.
+    @discardableResult
     public func installManagedRuntime(
         id: String,
         version: String,
         downloadURL: URL,
         expectedSHA256: String? = nil,
         operation: RuntimeInstallOperation = .install,
+        appSettingsProvider: (@Sendable () async -> AppRuntimeSettings)? = nil,
         progress: @escaping @Sendable (RuntimeInstallProgress) -> Void
-    ) async throws -> URL {
+    ) async throws -> RuntimeInstallOutcome {
         let currentPaths = await runtimeManager.paths
-        if currentPaths.isUsingCustomRuntimesRoot && !currentPaths.isCustomRuntimesRootAvailable {
-            throw RuntimeManagerError.downloadFailed("Your runtime location isn't available. Reconnect the drive or choose another location before installing or updating runtimes.")
+        if currentPaths.isUsingCustomStorageRoot && !currentPaths.isStorageRootAvailable {
+            throw RuntimeManagerError.downloadFailed("Your storage location isn't available. Reconnect the drive or choose another location before installing or updating runtimes.")
         }
 
         guard downloadURL.scheme?.lowercased() == "https",
@@ -984,15 +1019,15 @@ public actor RuntimeUpdateService {
                     ))
                 }
             )
-            progress(RuntimeInstallProgress(
-                runtimeID: id,
+            return await configurePromotedRuntime(
+                id: id,
+                safeVersion: safeVersion,
+                installedDirectory: installed,
                 displayName: displayName,
-                message: "\(operation.completedVerb) \(displayName) \(safeVersion).",
-                fractionCompleted: 1.0,
-                stage: "Done",
-                operation: operation
-            ))
-            return installed
+                operation: operation,
+                appSettingsProvider: appSettingsProvider,
+                progress: progress
+            )
         }
 
         progress(RuntimeInstallProgress(
@@ -1021,15 +1056,89 @@ public actor RuntimeUpdateService {
             }
         }
 
+        return await configurePromotedRuntime(
+            id: id,
+            safeVersion: safeVersion,
+            installedDirectory: dest,
+            displayName: displayName,
+            operation: operation,
+            appSettingsProvider: appSettingsProvider,
+            progress: progress
+        )
+    }
+
+    /// Shared post-promotion configurator hook for both DMG and archive installs.
+    /// Protects pre-upgrade legacy managed installs: when updating or reinstalling an unconfigured runtime
+    /// that already has saves in its standard macOS directory, preserves those saves instead of silently
+    /// creating a fresh isolated profile.
+    private func configurePromotedRuntime(
+        id: String,
+        safeVersion: String,
+        installedDirectory: URL,
+        displayName: String,
+        operation: RuntimeInstallOperation,
+        appSettingsProvider: (@Sendable () async -> AppRuntimeSettings)?,
+        progress: @escaping @Sendable (RuntimeInstallProgress) -> Void
+    ) async -> RuntimeInstallOutcome {
+        let latestPaths = await runtimeManager.paths
+        let effectiveSettings: AppRuntimeSettings
+        if let appSettingsProvider {
+            effectiveSettings = await appSettingsProvider()
+        } else {
+            effectiveSettings = AppRuntimeSettings(paths: latestPaths)
+        }
+
+        let configService = RuntimeConfigurationService()
+        let hasExistingMarker = RuntimeConfigurationMarker.read(
+            in: effectiveSettings.paths.emulatorDataDirectory(for: id)
+        ) != nil
+        if (operation == .update || operation == .reinstall),
+           !hasExistingMarker,
+           configService.hasExistingStandardMacOSData(runtimeID: id) {
+            progress(RuntimeInstallProgress(
+                runtimeID: id,
+                displayName: displayName,
+                message: "\(operation.completedVerb) \(displayName) \(safeVersion) (kept existing macOS saves).",
+                fractionCompleted: 1.0,
+                stage: "Done",
+                operation: operation
+            ))
+            return RuntimeInstallOutcome(installedDirectory: installedDirectory, configurationError: nil)
+        }
+
         progress(RuntimeInstallProgress(
             runtimeID: id,
             displayName: displayName,
-            message: "\(operation.completedVerb) \(displayName) \(safeVersion).",
+            message: "Configuring \(displayName)…",
+            fractionCompleted: 0.96,
+            stage: "Configuring",
+            operation: operation
+        ))
+        let appBundlePath = await runtimeManager.resolvedAppBundlePath(inside: installedDirectory) ?? installedDirectory.path
+        var configErr: String?
+        do {
+            _ = try configService.apply(
+                runtimeID: id,
+                settings: effectiveSettings,
+                installedRuntimePath: appBundlePath,
+                installedVersion: safeVersion,
+                installedSource: .managed
+            )
+        } catch {
+            configErr = error.localizedDescription
+        }
+
+        progress(RuntimeInstallProgress(
+            runtimeID: id,
+            displayName: displayName,
+            message: configErr == nil
+                ? "\(operation.completedVerb) and configured \(displayName) \(safeVersion)."
+                : "\(operation.completedVerb) \(displayName) \(safeVersion) (configuration needs retry).",
             fractionCompleted: 1.0,
             stage: "Done",
             operation: operation
         ))
-        return dest
+        return RuntimeInstallOutcome(installedDirectory: installedDirectory, configurationError: configErr)
     }
 
     private struct VerificationPolicy {

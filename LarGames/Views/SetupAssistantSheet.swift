@@ -71,8 +71,7 @@ struct SetupAssistantSheet: View {
     @State private var ssPassword = ""
     @State private var ssFeedback: String?
     @State private var isSavingSS = false
-    @State private var alsoMoveSaveVaultToPortable = true
-    @State private var pendingCustomRuntimesPath: String?
+    @State private var pendingStorageRootPath: String?
     @State private var hasInitializedStorageChoice = false
     @State private var portableScanSummary: String?
     @State private var portableVolumeWarning: String?
@@ -276,23 +275,25 @@ struct SetupAssistantSheet: View {
             DisplayPolicyPicker(selection: $appState.globalDisplayPolicy)
             LarRowGroup(dividerInset: 64) {
                 VStack(alignment: .leading, spacing: LarSpacing.standard) {
-                    let path = pendingCustomRuntimesPath.flatMap { $0.isEmpty ? nil : $0 }
+                    let path = pendingStorageRootPath.flatMap { $0.isEmpty ? nil : $0 }
                     LarActionRow(
-                        "Keep Runtimes On", detail: path ?? "This Mac",
+                        "App Storage Location",
+                        detail: path.map { ($0 as NSString).abbreviatingWithTildeInPath } ?? "This Mac — emulators, configs, saves, Save Vault, prefixes, and artwork stay in one place.",
                         systemImage: path == nil ? "internaldrive.fill" : "externaldrive.fill"
                     ) {
                         if path != nil {
                             Button("Use This Mac") {
-                                pendingCustomRuntimesPath = nil
+                                pendingStorageRootPath = nil
                                 portableScanSummary = nil
                                 portableVolumeWarning = nil
                             }
                         }
-                        Button("Choose Location…") { pickPortableRuntimesFolder() }
+                        Button("Choose Location…") { pickStorageFolder() }
                     }
                     if path != nil {
                         VStack(alignment: .leading, spacing: LarSpacing.related) {
-                            Toggle("Keep the Save Vault there too", isOn: $alsoMoveSaveVaultToPortable)
+                            Text("Runtimes, cores, emulator configs & saves, Save Vault, Windows prefixes, and artwork cache will all live inside this folder.")
+                                .foregroundStyle(.secondary)
                             if let portableScanSummary { Text(portableScanSummary).foregroundStyle(.secondary) }
                             if let portableVolumeWarning {
                                 Text(portableVolumeWarning).foregroundStyle(LarColor.warning)
@@ -309,13 +310,10 @@ struct SetupAssistantSheet: View {
     private func readStorageChoice() {
         guard !hasInitializedStorageChoice else { return }
         hasInitializedStorageChoice = true
-        pendingCustomRuntimesPath = appState.customRuntimesPath
-        guard let existingPath = appState.customRuntimesPath, !existingPath.isEmpty else { return }
+        pendingStorageRootPath = appState.storageRootPath
+        guard let existingPath = appState.storageRootPath, !existingPath.isEmpty else { return }
         portableScanSummary = appState
             .inspectPortableFolder(at: URL(fileURLWithPath: existingPath, isDirectory: true)).summaryText
-        if let vaultPath = appState.customSaveVaultPath {
-            alsoMoveSaveVaultToPortable = vaultPath.hasPrefix(existingPath)
-        }
     }
 
     private func pickFolder(kind: LibraryFolderKind) {
@@ -329,15 +327,15 @@ struct SetupAssistantSheet: View {
         }
     }
 
-    private func pickPortableRuntimesFolder() {
+    private func pickStorageFolder() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "Choose Location"
+        panel.prompt = "Choose Storage Location"
         if panel.runModal() == .OK, let url = panel.url {
-            pendingCustomRuntimesPath = url.path
+            pendingStorageRootPath = url.path
             let inspection = appState.inspectPortableFolder(at: url)
             portableScanSummary = inspection.summaryText
             let supportsSymlinks = (try? url.resourceValues(forKeys: [.volumeSupportsSymbolicLinksKey]).volumeSupportsSymbolicLinks) ?? true
@@ -353,25 +351,13 @@ struct SetupAssistantSheet: View {
             acc.formUnion(cat.targetSystems)
         }
         let wantsSteam = selectedCategories.contains(.steam)
-        let chosenPortablePath = pendingCustomRuntimesPath
-        let shouldMoveVault = (chosenPortablePath != nil && !(chosenPortablePath?.isEmpty ?? true)) && alsoMoveSaveVaultToPortable
-        let vaultCurrentlyInChosenRoot: Bool = {
-            guard let existingRoot = appState.customRuntimesPath, !existingRoot.isEmpty,
-                  let existingVault = appState.customSaveVaultPath, !existingVault.isEmpty
-            else { return false }
-            let normRoot = URL(fileURLWithPath: existingRoot, isDirectory: true).standardizedFileURL.path
-            let normVault = URL(fileURLWithPath: existingVault, isDirectory: true).standardizedFileURL.path
-            let prefix = normRoot.hasSuffix("/") ? normRoot : normRoot + "/"
-            return normVault == normRoot || normVault.hasPrefix(prefix)
-        }()
-        let needsStorageUpdate = (chosenPortablePath != appState.customRuntimesPath)
-            || shouldMoveVault
-            || (vaultCurrentlyInChosenRoot && !alsoMoveSaveVaultToPortable)
+        let chosenStoragePath = pendingStorageRootPath
+        let needsStorageUpdate = chosenStoragePath != appState.storageRootPath
 
         Task {
             var storageFailed = false
             if needsStorageUpdate {
-                if await appState.setCustomRuntimesRoot(chosenPortablePath, alsoMoveSaveVault: shouldMoveVault) != nil {
+                if await appState.setStorageRoot(chosenStoragePath) != nil {
                     storageFailed = true
                 }
             }

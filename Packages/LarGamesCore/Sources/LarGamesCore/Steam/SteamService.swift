@@ -499,7 +499,12 @@ public struct DepotDownloaderInstaller: Sendable {
         let osFlag: String = (buildVariant == .windows) ? "windows" : "macos"
         let installDir = paths.managedLibraryDirectory
             .appendingPathComponent("Steam/\(appID)/\(osFlag)", isDirectory: true)
-        try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
+        do {
+            try ConfigFileWriter.ensureStorageAvailable(paths)
+            try ConfigFileWriter.ensureContainedDirectory(installDir, inside: paths.dataRoot)
+        } catch {
+            throw RunnerError.installFailed(error.localizedDescription)
+        }
 
         var env = ProcessInfo.processInfo.environment
         // Isolate .NET IsolatedStorage session credentials strictly inside app-private 0700 directory.

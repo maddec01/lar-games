@@ -96,7 +96,7 @@ public struct LudusaviManifestStore: Sendable {
         case .windows:
             templates = entry.windowsPaths
             prefixPath = installation.winePrefixPath
-                ?? paths.prefixesDirectory.appendingPathComponent(game.id, isDirectory: true).path
+                ?? paths.effectiveDefaultPrefixDirectory(forGameID: game.id).url.path
         case .macOS:
             templates = entry.macOSPaths
             prefixPath = nil
@@ -360,7 +360,8 @@ public struct SavePathResolver: Sendable {
         for game: GameRecord,
         installation: GameInstallation?,
         override: GameOverride?,
-        profile: CompatibilityProfile? = nil
+        profile: CompatibilityProfile? = nil,
+        preferredSystemRunnerID: RunnerID? = nil
     ) async -> ResolvedSavePlan {
         var specs: [SavePathSpec] = []
         var seenPaths: Set<String> = []
@@ -376,8 +377,32 @@ public struct SavePathResolver: Sendable {
             return a.hasPrefix(bp) || b.hasPrefix(ap)
         }
 
+        func isManagedSubpathConfined(_ path: String, isCustom: Bool) -> Bool {
+            guard !isCustom else { return true }
+            let managedContainers: [(container: URL, anchor: URL)] = [
+                (paths.emulatorDataRootDirectory, paths.dataRoot),
+                (paths.prefixesDirectory, paths.dataRoot),
+                (paths.applicationSupportRoot.appendingPathComponent("Prefixes", isDirectory: true), paths.applicationSupportRoot),
+            ]
+            for (container, anchor) in managedContainers {
+                let containerPath = container.standardizedFileURL.path
+                let prefix = containerPath.hasSuffix("/") ? containerPath : containerPath + "/"
+                if path == containerPath || path.hasPrefix(prefix) {
+                    return (try? ConfigFileWriter.verifyContainedDirectory(
+                        URL(fileURLWithPath: path, isDirectory: true),
+                        inside: anchor
+                    )) != nil
+                }
+            }
+            return true
+        }
+
         func appendUnique(_ spec: SavePathSpec) {
             let norm = URL(fileURLWithPath: spec.path).standardizedFileURL.path
+            guard !norm.isEmpty else { return }
+            guard isManagedSubpathConfined(norm, isCustom: spec.rootID.hasPrefix("custom-")) else {
+                return
+            }
             let canonical = DurableFileIO.resolveDeepestExistingPath(norm)
             let symlinkResolved = DurableFileIO.resolveSymlinkComponentsOnly(norm)
             let isNormMounted = DurableFileIO.isTargetVolumeMounted(forPath: norm)
@@ -386,7 +411,6 @@ public struct SavePathResolver: Sendable {
             if Darwin.lstat(canonical, &st) == 0 {
                 dirIdentity = FileSystemIdentity(dev: st.st_dev, ino: st.st_ino)
             }
-            guard !norm.isEmpty else { return }
 
             // If a duplicate alias matches an already-retained spec:
             // Preserve the alias's availability check path even when both direct path and symlink alias
@@ -497,7 +521,8 @@ public struct SavePathResolver: Sendable {
                 for: game,
                 installation: installation,
                 override: override,
-                profile: profile
+                profile: profile,
+                preferredSystemRunnerID: preferredSystemRunnerID
             ),
             let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
                 // Sort custom specs deterministically by symlink-resolved path so reordering case/symlink aliases

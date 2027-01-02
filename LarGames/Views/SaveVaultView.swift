@@ -199,7 +199,9 @@ struct SaveVaultView: View {
                 Button("Choose Location…") { pickCustomVaultFolder() }
                 Button("Use iCloud Drive") { Task { await appState.useICloudSaveVault() } }
                 if appState.customSaveVaultPath != nil {
-                    Button("Use This Mac") { Task { await appState.useDefaultLocalSaveVault() } }
+                    Button(appState.paths.isUsingCustomStorageRoot ? "Use App Storage Location" : "Use This Mac") {
+                        Task { await appState.useDefaultLocalSaveVault() }
+                    }
                 }
             }
             .disabled(appState.isPerformingSaveVaultOp)
@@ -509,6 +511,12 @@ struct SaveVaultView: View {
         case "wine-prefix-users": return "Windows Saves"
         case "dolphin-gc": return "GameCube Saves"
         case "dolphin-wii": return "Wii Saves"
+        case "ryubing-saves": return "Ryubing Switch Saves"
+        case "vita3k-saves": return "Vita3K Saves"
+        case "xemu-eeprom": return "xemu EEPROM"
+        case "ares-saves": return "ares Saves"
+        case "mgba-saves": return "mGBA Saves"
+        case "mgba-states": return "mGBA Save States"
         default:
             if rootID.hasPrefix("custom-") {
                 return "Custom Save Folder"

@@ -73,14 +73,78 @@ public struct ArtworkCacheDiskUsage: Sendable, Equatable {
 /// reclaims unreferenced custom overrides, and enforces `maxBytes` across automated cache entries.
 public actor ArtworkDiskCache {
     public let rootDirectory: URL
+    public let storageAnchorRoot: URL?
     public let maxBytes: Int64
 
     public init(
         rootDirectory: URL = LarGamesPaths.defaultLocal().artworkCacheDirectory,
+        storageAnchorRoot: URL? = nil,
         maxBytes: Int64 = 512 * 1024 * 1024
     ) {
         self.rootDirectory = rootDirectory.standardizedFileURL
+        self.storageAnchorRoot = storageAnchorRoot?.standardizedFileURL
         self.maxBytes = max(1024, maxBytes)
+    }
+
+    /// Ensures `rootDirectory` is not a symbolic link and (when `storageAnchorRoot` is set) stays
+    /// strictly inside `storageAnchorRoot` so tampered external drives can never redirect cache writes
+    /// or destructive clears/evictions outside the user's storage root.
+    private func verifyCacheRootConfinement() throws {
+        guard ConfigFileWriter.isRealNonSymlinkEntry(at: rootDirectory) else {
+            throw ArtworkDiskCacheError.pathEscapesCacheRoot
+        }
+        if let anchor = storageAnchorRoot {
+            do {
+                try ConfigFileWriter.verifyContainedDirectory(rootDirectory, inside: anchor)
+            } catch {
+                throw ArtworkDiskCacheError.pathEscapesCacheRoot
+            }
+        }
+    }
+
+    /// Copies user-chosen custom artwork overrides (`custom/<slot>/...`) from `oldCacheRoot` to
+    /// `newCacheRoot` with strict symlink confinement so switching App Storage Location preserves
+    /// all custom covers, heroes, logos, and icons without breaking SQLite relative paths.
+    @discardableResult
+    public static func migrateCustomOverrides(
+        from oldCacheRoot: URL,
+        to newCacheRoot: URL,
+        oldAnchor: URL,
+        newAnchor: URL
+    ) throws -> Int {
+        let fm = FileManager.default
+        let oldCustom = oldCacheRoot.appendingPathComponent("custom", isDirectory: true)
+        guard fm.fileExists(atPath: oldCustom.path) else { return 0 }
+        try ConfigFileWriter.verifyContainedDirectory(oldCacheRoot, inside: oldAnchor)
+        try ConfigFileWriter.verifyContainedDirectory(oldCustom, inside: oldAnchor)
+        let newCustom = newCacheRoot.appendingPathComponent("custom", isDirectory: true)
+        try ConfigFileWriter.ensureContainedDirectory(newCustom, inside: newAnchor)
+
+        guard let enumerator = fm.enumerator(
+            at: oldCustom,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        let oldCustomCanon = oldCustom.resolvingSymlinksInPath().standardizedFileURL.path
+        let oldPrefix = oldCustomCanon.hasSuffix("/") ? oldCustomCanon : oldCustomCanon + "/"
+        var copied = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                  vals.isSymbolicLink != true,
+                  vals.isRegularFile == true
+            else { continue }
+            let resolved = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard resolved.hasPrefix(oldPrefix) else { continue }
+            let rel = String(resolved.dropFirst(oldPrefix.count))
+            let destURL = newCustom.appendingPathComponent(rel)
+            if !fm.fileExists(atPath: destURL.path) {
+                let data = try Data(contentsOf: fileURL)
+                try ConfigFileWriter.writeAtomically(data, to: destURL, inside: newAnchor)
+                copied += 1
+            }
+        }
+        return copied
     }
 
     public static func maxPixelDimension(for slot: ArtworkSlot) -> Int {
@@ -101,6 +165,7 @@ public actor ArtworkDiskCache {
         isUserOverride: Bool = false,
         protectedRelativePaths: Set<String> = []
     ) throws -> CachedArtworkEntry {
+        try verifyCacheRootConfinement()
         guard let source = CGImageSourceCreateWithData(rawData as CFData, nil) else {
             throw ArtworkDiskCacheError.unreadableImageData
         }
@@ -308,6 +373,7 @@ public actor ArtworkDiskCache {
 
     /// Removes a specific cached file strictly inside `rootDirectory` if no longer referenced.
     public func removeFileIfPresent(relativePath: String) {
+        guard (try? verifyCacheRootConfinement()) != nil else { return }
         guard let safeURL = try? resolveSafeURL(forRelativePath: relativePath) else { return }
         try? FileManager.default.removeItem(at: safeURL)
     }
@@ -318,6 +384,7 @@ public actor ArtworkDiskCache {
         includeUserOverrides: Bool = false,
         activeCustomRelativePaths: Set<String> = []
     ) throws {
+        try verifyCacheRootConfinement()
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return }
         let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL
@@ -381,6 +448,7 @@ public actor ArtworkDiskCache {
         protectedRelativePaths: Set<String> = [],
         justStoredRelativePath: String? = nil
     ) -> Set<String> {
+        guard (try? verifyCacheRootConfinement()) != nil else { return [] }
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return [] }
         let canonicalRoot = rootDirectory.resolvingSymlinksInPath().standardizedFileURL

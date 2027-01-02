@@ -259,6 +259,7 @@ public enum EmulatorSuggestionCatalog: Sendable {
             ),
             launchSpec: EmulatorLaunchSpec(
                 fullscreenFlag: "-f",
+                windowedFlag: "-w",
                 romStyle: .positional,
                 defaultSaveSubpathRelativeToHome: "Library/Application Support/Azahar/sdmc",
                 saveNote: "Shared Azahar 3DS SD card save container."
