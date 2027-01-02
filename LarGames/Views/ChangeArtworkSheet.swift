@@ -3,11 +3,7 @@ import LarGamesCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Native macOS per-game Change Artwork picker sheet:
-/// - Switch across all 4 slots (`Cover`, `Hero Backdrop`, `Logo`, `Icon`) with structured cancellation
-/// - Preview active artwork at natural proportions (zero cropping), provider source, dimensions, and `Reset to Auto`
-/// - Drag-and-drop or browse a custom local image override bound to the initiating slot
-/// - Browse and one-click apply candidates routed strictly through the guarded HTTPS client
+/// Chooses a game's cover, backdrop, logo and icon: from what the artwork sources have, or an image of the user's own.
 struct ChangeArtworkSheet: View {
     @Bindable var appState: AppState
     let gameID: String
@@ -18,7 +14,6 @@ struct ChangeArtworkSheet: View {
     var initialErrorBanner: String? = nil
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedSlot: ArtworkSlot
     @State private var refreshNonce: Int = 0
@@ -63,10 +58,6 @@ struct ChangeArtworkSheet: View {
         LocalImageCache.resolveLocalPath(for: currentRecord, cacheRoot: appState.paths.artworkCacheDirectory)
     }
 
-    private var accentColor: Color {
-        LarTheme.accent(for: colorScheme)
-    }
-
     private var visibleCandidatesForSelectedSlot: [ArtworkCandidate] {
         candidates.filter { $0.slot == selectedSlot }
     }
@@ -76,34 +67,42 @@ struct ChangeArtworkSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider()
-
-            VStack(spacing: 14) {
+        LarSheet("Artwork", subtitle: currentGame.game.title) {
+            LarPlatformTile(system: currentGame.game.platformSystem, size: 44)
+        } content: {
+            VStack(alignment: .leading, spacing: LarSpacing.control) {
                 Picker("Artwork Type", selection: $selectedSlot) {
-                    ForEach(ArtworkSlot.allCases) { slot in
-                        Text(slot.displayName).tag(slot)
-                    }
+                    ForEach(ArtworkSlot.allCases) { Text($0.displayName).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-
-                if let errorBanner {
-                    inlineNotice(errorBanner, isError: true)
-                } else if let statusBanner {
-                    inlineNotice(statusBanner, isError: false)
+                if let message = errorBanner ?? statusBanner {
+                    LarNotice(errorBanner == nil ? .success : .warning, message) {
+                        Button("Dismiss") {
+                            errorBanner = nil
+                            statusBanner = nil
+                        }
+                    }
                 }
-
-                currentAndDropzoneSection
+                currentArtwork
                 candidatesSection
             }
-            .padding(18)
-
-            Divider()
-            footerBar
+            .padding(.horizontal, LarSpacing.spacious)
+            .padding(.bottom, LarSpacing.control)
+        } footer: {
+            Button(appState.isScrapingArtwork ? "Finding Artwork…" : "Find All Artwork Again") {
+                Task { await performScrapeAll() }
+            }
+            .disabled(isBusyMutating)
+            .help("Looks for a new cover, backdrop, logo and icon. Artwork you chose yourself is kept.")
+            Spacer()
+            if isBusyMutating { ProgressView().controlSize(.small) }
+            Button("Done") { dismiss() }
+                .buttonStyle(.borderedProminent)
+                .tint(LarTheme.brandFill)
+                .keyboardShortcut(.defaultAction)
         }
-        .frame(width: 740, height: 670)
+        .frame(width: 740, height: 680)
         .task(id: "\(selectedSlot.rawValue)|\(currentLocalPath ?? "none")|\(currentRecord?.updatedAt.timeIntervalSince1970 ?? 0)") {
             await loadCurrentSlotPreview()
         }
@@ -112,282 +111,114 @@ struct ChangeArtworkSheet: View {
         }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            PlatformGlyphView(system: currentGame.game.platformSystem, size: 18)
-                .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(currentGame.game.title)
-                    .font(.headline)
-                    .lineLimit(1)
-                Text("\(currentGame.game.platformSystem.displayName) · Artwork")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button {
-                Task { await performScrapeAll() }
-            } label: {
-                Label(
-                    appState.isScrapingArtwork ? "Refreshing…" : "Refresh All Artwork",
-                    systemImage: "sparkles"
-                )
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isApplying || appState.isScrapingArtwork)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
-    }
+    // MARK: - Current
 
-    private func inlineNotice(_ message: String, isError: Bool) -> some View {
-        let tint: Color = isError
-            ? (colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.30, blue: 0.0))
-            : (colorScheme == .dark ? .green : Color(red: 0.06, green: 0.44, blue: 0.18))
-        return HStack(spacing: 8) {
-            Image(systemName: isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                .foregroundStyle(tint)
-            Text(message)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-            Spacer()
-            Button {
-                errorBanner = nil
-                statusBanner = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint.opacity(colorScheme == .dark ? 0.16 : 0.10))
-        )
-    }
-
-    private var currentAndDropzoneSection: some View {
-        HStack(spacing: 14) {
-            // Current slot preview card
-            HStack(spacing: 14) {
-                currentSlotPreviewFrame
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Current \(selectedSlot.displayName)")
-                        .font(.subheadline.weight(.semibold))
-                    if let record = currentRecord {
-                        HStack(spacing: 6) {
-                            Text(ArtworkProviderID(rawValue: record.providerID)?.displayName ?? record.providerID)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            if record.isUserOverride {
-                                Text("Custom")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(accentColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(accentColor.opacity(colorScheme == .dark ? 0.22 : 0.12)))
-                            }
-                        }
-                        if let w = record.width, let h = record.height, w > 0, h > 0 {
-                            Text(verbatim: "\(w) × \(h) px")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Text("Using default artwork")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if currentRecord != nil {
-                        Button("Reset to Automatic") {
-                            let targetSlot = selectedSlot
-                            Task { await performResetSlot(targetSlot) }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isBusyMutating)
-                    }
+    /// The art in use, which is also where an image is dropped to replace it.
+    private var currentArtwork: some View {
+        HStack(spacing: LarSpacing.control) {
+            currentPreview
+            VStack(alignment: .leading, spacing: LarSpacing.compact) {
+                HStack(spacing: LarSpacing.related) {
+                    Text("Current \(selectedSlot.displayName)").font(.headline)
+                    if currentRecord?.isUserOverride == true { LarTag("Yours", tint: LarColor.accent) }
                 }
-                Spacer(minLength: 0)
+                Text(verbatim: currentFacts).foregroundStyle(.secondary).monospacedDigit()
+                Text("Drop an image here to use your own.").font(.caption).foregroundStyle(.secondary)
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 126)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
-
-            // Drag-and-drop custom image override dropzone
-            VStack(spacing: 8) {
-                Image(systemName: isDropTargeted ? "arrow.down.doc.fill" : "photo.badge.plus")
-                    .font(.system(size: 22, weight: .medium))
-                    .foregroundStyle(isDropTargeted ? accentColor : .secondary)
-
-                Text("Drop a local image here")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.primary)
-
-                Button("Choose Image…") {
-                    chooseLocalImage(for: selectedSlot)
+            Spacer(minLength: 0)
+            if currentRecord != nil {
+                Button("Use Automatic") {
+                    let slot = selectedSlot
+                    Task { await performResetSlot(slot) }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
                 .disabled(isBusyMutating)
             }
-            .frame(width: 244, height: 126)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(
-                        isDropTargeted
-                            ? accentColor.opacity(colorScheme == .dark ? 0.20 : 0.10)
-                            : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.40 : 0.65)
-                    )
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(
-                        isDropTargeted ? accentColor : Color.primary.opacity(0.18),
-                        style: StrokeStyle(lineWidth: isDropTargeted ? 1.8 : 1, dash: [5, 4])
-                    )
-            )
-            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                guard !isBusyMutating else { return false }
-                let targetSlot = selectedSlot
-                return handleDrop(providers: providers, for: targetSlot)
-            }
+            Button("Choose Image…") { chooseLocalImage(for: selectedSlot) }.disabled(isBusyMutating)
+        }
+        .frame(height: 100)
+        .larCard(padding: LarSpacing.standard, isSelected: isDropTargeted)
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard !isBusyMutating else { return false }
+            return handleDrop(providers: providers, for: selectedSlot)
         }
     }
 
-    private var currentSlotPreviewFrame: some View {
-        let previewWidth: CGFloat = switch selectedSlot {
-        case .cover: 72
-        case .hero: 176
-        case .logo: 144
-        case .icon: 92
-        }
-        let previewHeight: CGFloat = switch selectedSlot {
-        case .hero: 84
-        default: 100
-        }
+    private var currentFacts: String {
+        guard let record = currentRecord else { return "None yet" }
+        let source = ArtworkProviderID(rawValue: record.providerID)?.displayName ?? record.providerID
+        guard let width = record.width, let height = record.height, width > 0, height > 0 else { return source }
+        return "\(source) · \(width) × \(height)"
+    }
 
-        return Color.clear
-            .frame(width: previewWidth, height: previewHeight)
-            .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+    private var currentPreview: some View {
+        let size: CGSize = switch selectedSlot {
+        case .cover: CGSize(width: 72, height: 100)
+        case .hero: CGSize(width: 176, height: 84)
+        case .logo: CGSize(width: 144, height: 100)
+        case .icon: CGSize(width: 92, height: 92)
+        }
+        return LarColor.track
+            .frame(width: size.width, height: size.height)
             .overlay {
                 if let currentSlotImage {
                     Image(nsImage: currentSlotImage)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
-                        .padding(selectedSlot == .logo ? 6 : 2)
+                        .padding(selectedSlot == .logo ? LarSpacing.related : 0)
                 } else {
-                    PlatformGlyphView(system: currentGame.game.platformSystem, size: 28)
-                        .foregroundStyle(.secondary)
+                    PlatformGlyphView(system: currentGame.game.platformSystem, size: 28).foregroundStyle(.secondary)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-            )
+            .clipShape(.rect(cornerRadius: LarMetrics.smallCornerRadius, style: .continuous))
+            .accessibilityHidden(true)
     }
 
-    private var candidatesSection: some View {
-        let slotCandidates = visibleCandidatesForSelectedSlot
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Available Artwork")
-                    .font(.subheadline.weight(.semibold))
-                if !slotCandidates.isEmpty {
-                    Text(verbatim: "\(slotCandidates.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if isLoadingCandidates {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Button {
-                    refreshNonce += 1
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isLoadingCandidates || isApplying)
-            }
+    // MARK: - Candidates
 
+    private var candidatesSection: some View {
+        let candidates = visibleCandidatesForSelectedSlot
+        return VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            LarSectionHeader("Found Online") {
+                if isLoadingCandidates { ProgressView().controlSize(.small) }
+                Button("Search Again", systemImage: "arrow.clockwise") { refreshNonce += 1 }
+                    .labelStyle(.iconOnly)
+                    .disabled(isLoadingCandidates || isApplying)
+                    .help("Search Again")
+            }
             if !providerErrors.isEmpty {
-                let summary = providerErrors
-                    .sorted { $0.key.rawValue < $1.key.rawValue }
-                    .map { "\($0.key.displayName): \($0.value)" }
-                    .joined(separator: " · ")
-                Text("Some providers did not respond: \(summary)")
+                let names = providerErrors.keys.map(\.displayName).sorted().formatted(.list(type: .and))
+                Text("\(names) didn’t answer.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .help(
+                        providerErrors.map { "\($0.key.displayName): \($0.value)" }.sorted().joined(separator: "\n")
+                    )
             }
-
             Group {
-                if isLoadingCandidates && slotCandidates.isEmpty {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                        Text("Searching enabled artwork providers…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if slotCandidates.isEmpty {
+                if isLoadingCandidates && candidates.isEmpty {
+                    ProgressView("Searching…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if candidates.isEmpty {
                     ContentUnavailableView(
-                        "No Artwork Found",
-                        systemImage: "photo.on.rectangle.angled",
-                        description: Text("Drop a local image above, or enable additional providers in Settings → Artwork.")
+                        "Nothing Found", systemImage: "photo.on.rectangle.angled",
+                        description: Text("Choose an image of your own, or turn on more sources in Settings.")
                     )
                 } else {
-                    let columns = candidateColumns(for: selectedSlot)
                     ScrollView {
-                        LazyVGrid(columns: columns, spacing: 12) {
-                            ForEach(slotCandidates) { candidate in
+                        LazyVGrid(columns: candidateColumns(for: selectedSlot), spacing: LarSpacing.standard) {
+                            ForEach(candidates) { candidate in
                                 CandidateThumbnailCard(
-                                    appState: appState,
-                                    candidate: candidate,
-                                    slot: candidate.slot,
-                                    isCurrent: isCandidateCurrentlyApplied(candidate),
-                                    isApplying: isBusyMutating
+                                    appState: appState, candidate: candidate, slot: candidate.slot,
+                                    isCurrent: isCandidateCurrentlyApplied(candidate), isApplying: isBusyMutating
                                 ) {
                                     Task { await performApplyCandidate(candidate) }
                                 }
                             }
                         }
-                        .padding(12)
                     }
-                    .scrollIndicators(.visible)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.35 : 0.60))
-            // Clip scrolled content cleanly inside the rounded container BEFORE stroking its border.
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
         }
     }
 
@@ -395,35 +226,12 @@ struct ChangeArtworkSheet: View {
         switch slot {
         case .hero, .logo:
             return [
-                GridItem(.flexible(), spacing: 12),
-                GridItem(.flexible(), spacing: 12),
+                GridItem(.flexible(), spacing: LarSpacing.standard),
+                GridItem(.flexible(), spacing: LarSpacing.standard),
             ]
         case .cover, .icon:
-            return [GridItem(.adaptive(minimum: 146, maximum: 184), spacing: 12)]
+            return [GridItem(.adaptive(minimum: 146, maximum: 184), spacing: LarSpacing.standard)]
         }
-    }
-
-    private var footerBar: some View {
-        HStack {
-            if isApplying {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Applying artwork…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Artwork is cached locally on this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Done") { dismiss() }
-                .buttonStyle(.borderedProminent)
-                .tint(LarTheme.brandFill)
-                .keyboardShortcut(.defaultAction)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 13)
     }
 
     private func isCandidateCurrentlyApplied(_ candidate: ArtworkCandidate) -> Bool {
@@ -569,14 +377,8 @@ private struct CandidateThumbnailCard: View {
     let isApplying: Bool
     let onSelect: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var loadedImage: NSImage?
     @State private var loadFailed = false
-    @State private var isHovered = false
-
-    private var accentColor: Color {
-        LarTheme.accent(for: colorScheme)
-    }
 
     private var previewHeight: CGFloat {
         switch slot {
@@ -589,65 +391,37 @@ private struct CandidateThumbnailCard: View {
 
     var body: some View {
         Button(action: onSelect) {
-            VStack(alignment: .leading, spacing: 7) {
-                // Constrain strictly via `Color.clear` + `.overlay` so wide 16:9 / 3:1 thumbnails
-                // never push outside their LazyVGrid column bounds.
-                Color.clear
+            VStack(alignment: .leading, spacing: LarSpacing.related) {
+                // An overlay, so wide art never pushes past its column.
+                LarColor.track
                     .frame(maxWidth: .infinity)
                     .frame(height: previewHeight)
-                    .background(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06))
+                    .overlay { thumbnailContent }
+                    .clipShape(.rect(cornerRadius: LarMetrics.smallCornerRadius, style: .continuous))
                     .overlay {
-                        thumbnailContent
+                        if isCurrent {
+                            RoundedRectangle(cornerRadius: LarMetrics.smallCornerRadius, style: .continuous)
+                                .strokeBorder(LarColor.accent, lineWidth: 2)
+                        }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     .overlay(alignment: .topTrailing) {
                         if isCurrent {
                             Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.white, accentColor)
-                                .padding(6)
+                                .font(.title3)
+                                .foregroundStyle(.white, LarColor.accent)
+                                .padding(LarSpacing.related)
                         }
                     }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                isCurrent ? accentColor : (isHovered ? accentColor.opacity(0.65) : Color.primary.opacity(0.10)),
-                                lineWidth: isCurrent ? 2 : 1
-                            )
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(candidate.providerID.displayName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(candidate.label)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    if let w = candidate.width, let h = candidate.height, w > 0, h > 0 {
-                        Text(verbatim: "\(w) × \(h) px")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                    Text(candidate.providerID.displayName).font(.callout.weight(.medium))
+                    Text(verbatim: facts).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
+                .lineLimit(1)
             }
-            .padding(8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        isCurrent
-                            ? accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08)
-                            : Color(nsColor: .controlBackgroundColor).opacity(isHovered ? 0.95 : 0.72)
-                    )
-            )
-            .clipped()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(LarCardButtonStyle(padding: LarSpacing.related))
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .disabled(isApplying)
-        .onHover { isHovered = $0 }
         .task(id: candidate.id) {
             loadedImage = nil
             loadFailed = false
@@ -674,6 +448,13 @@ private struct CandidateThumbnailCard: View {
                 loadFailed = (img == nil)
             }
         }
+    }
+
+    private var facts: String {
+        guard let width = candidate.width, let height = candidate.height, width > 0, height > 0 else {
+            return candidate.label
+        }
+        return "\(candidate.label) · \(width) × \(height)"
     }
 
     @ViewBuilder

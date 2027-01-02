@@ -20,13 +20,11 @@ struct SnapshotRowViewModel: Identifiable, Equatable {
     let isConsumedPreRestore: Bool
 }
 
-/// Native macOS Unified Save Vault view with vault location controls, off-main-actor declared save root
-/// inspector, explicit Windows Registry & unscoped shared-directory warnings, snapshot timeline, safe
-/// journaled restore, and one-click inverse-write-set Undo Restore (including offline recovery copies).
+/// Every game's save snapshots: the games beside the one selected, with where it saves and what can be restored.
 struct SaveVaultView: View {
     @Bindable var appState: AppState
-    @Environment(\.colorScheme) private var colorScheme
 
+    @State private var games: [LibraryGame] = []
     @State private var selectedGameID: String?
     @State private var resolvedPlan: ResolvedSavePlan?
     @State private var rootStatuses: [SaveRootStatusViewModel] = []
@@ -34,41 +32,8 @@ struct SaveVaultView: View {
     @State private var pendingRestoreTarget: SaveSnapshotRecord?
     @State private var confirmingUndo = false
 
-    private var accent: Color {
-        LarTheme.accent(for: colorScheme)
-    }
-
-    private var successTint: Color {
-        colorScheme == .dark
-            ? Color(red: 0.42, green: 0.88, blue: 0.56)
-            : Color(red: 0.06, green: 0.44, blue: 0.18)
-    }
-
-    private var warningTint: Color {
-        colorScheme == .dark
-            ? .orange
-            : Color(red: 0.66, green: 0.30, blue: 0.0)
-    }
-
-    private var orderedGames: [LibraryGame] {
-        appState.games.sorted { lhs, rhs in
-            let lc = appState.saveSnapshotCountsByGameID[lhs.id]?.count ?? 0
-            let rc = appState.saveSnapshotCountsByGameID[rhs.id]?.count ?? 0
-            if lc != rc { return lc > rc }
-            if lhs.isInstalled != rhs.isInstalled { return lhs.isInstalled }
-            return lhs.game.title.localizedCaseInsensitiveCompare(rhs.game.title) == .orderedAscending
-        }
-    }
-
     private var selectedGame: LibraryGame? {
-        if let selectedGameID, let match = orderedGames.first(where: { $0.id == selectedGameID }) {
-            return match
-        }
-        return orderedGames.first
-    }
-
-    private func canUndo(for gameID: String) -> Bool {
-        appState.undoAvailableByGameID[gameID] == true
+        games.first { $0.id == selectedGameID } ?? games.first
     }
 
     private func isGameLocked(_ gameID: String) -> Bool {
@@ -82,42 +47,43 @@ struct SaveVaultView: View {
         "\(selectedGame?.id ?? "none")|\(appState.saveVaultRefreshToken)"
     }
 
+    private struct ListKey: Equatable {
+        let library: Int
+        let counts: [String: SaveSnapshotCountSummary]
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            topVaultHeader
-                .padding(.horizontal, 24)
-                .padding(.top, 20)
-                .padding(.bottom, 16)
-
-            Divider()
-
-            if orderedGames.isEmpty {
+        Group {
+            if appState.library.all.isEmpty, appState.saveSnapshotCountsByGameID.isEmpty {
                 ContentUnavailableView(
-                    "No Games in Library",
-                    systemImage: "externaldrive.badge.checkmark",
-                    description: Text("Add a Steam library or ROMs folder first to view save locations and create snapshots.")
+                    "No Games Yet", systemImage: "externaldrive",
+                    description: Text("Add your Steam library or a folder of games to keep their saves.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 0) {
-                    gameListColumn
-                        .frame(width: 268)
-                    Divider()
-                    gameVaultDetailColumn
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    gameList.frame(width: 260)
+                    Divider().ignoresSafeArea()
+                    detail
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { locationMenu }
+            CouchModeToolbarItem(appState: appState)
+        }
+        .onChange(
+            of: ListKey(library: appState.library.revision, counts: appState.saveSnapshotCountsByGameID), initial: true
+        ) {
+            sortGames()
+        }
         .task {
-            if selectedGameID == nil {
-                selectedGameID = orderedGames.first?.id
-            }
+            // Opened from a game, the vault starts at that game.
+            if selectedGameID == nil { selectedGameID = appState.selectedGame?.id ?? games.first?.id }
             await appState.refreshSaveVaultSummary()
         }
         .task(id: activeLoadKey) {
-            // Clear stale detail state immediately on game switch so a previous game's timeline rows
-            // can NEVER be paired with the newly selected game while loading!
+            // Cleared first, so one game's snapshots never show beside another's name while they load.
             pendingRestoreTarget = nil
             resolvedPlan = nil
             rootStatuses = []
@@ -173,6 +139,20 @@ struct SaveVaultView: View {
         }
     }
 
+    /// Games with snapshots first, then the installed ones, each by title. Snapshots stay within reach whoever is signed
+    /// in, so a game the other pages hide is here while it has any.
+    private func sortGames() {
+        let counts = appState.saveSnapshotCountsByGameID
+        func rank(_ game: LibraryGame) -> (Int, Int) { (counts[game.id]?.count ?? 0, game.isInstalled ? 1 : 0) }
+        let hidden = appState.games.filter { counts[$0.id] != nil && !appState.library.isVisible($0.id) }
+        games = (appState.library.all + hidden).enumerated()
+            .sorted { lhs, rhs in
+                let (left, right) = (rank(lhs.element), rank(rhs.element))
+                return left == right ? lhs.offset < rhs.offset : left > right
+            }
+            .map(\.element)
+    }
+
     /// Loads snapshots, resolves save roots, checks filesystem availability, and decodes manifests OFF the main actor
     /// so `SaveVaultView.body` performs zero synchronous disk I/O or JSON decoding.
     private func loadSelectedGameState(_ game: LibraryGame) async {
@@ -210,473 +190,315 @@ struct SaveVaultView: View {
         snapshotRows = rows
     }
 
-    // MARK: - Top Vault Location & Status Header
+    // MARK: - Location
 
-    private var topVaultHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Save Vault")
-                        .font(.title.weight(.bold))
-                    Text("Automatic snapshots with safe restore and undo.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-
-                HStack(spacing: 8) {
-                    Button("Choose Location…") {
-                        pickCustomVaultFolder()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(appState.isPerformingSaveVaultOp)
-
-                    Button("Use iCloud Drive") {
-                        Task { await appState.useICloudSaveVault() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(appState.isPerformingSaveVaultOp)
-
-                    if appState.customSaveVaultPath != nil {
-                        Button("Use This Mac") {
-                            Task { await appState.useDefaultLocalSaveVault() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(appState.isPerformingSaveVaultOp)
-                    }
+    private var locationMenu: some View {
+        let stats = appState.saveVaultStats
+        return Menu("Vault Location", systemImage: "externaldrive") {
+            Section((stats.vaultPath as NSString).abbreviatingWithTildeInPath) {
+                Button("Choose Location…") { pickCustomVaultFolder() }
+                Button("Use iCloud Drive") { Task { await appState.useICloudSaveVault() } }
+                if appState.customSaveVaultPath != nil {
+                    Button("Use This Mac") { Task { await appState.useDefaultLocalSaveVault() } }
                 }
             }
-
-            HStack(spacing: 16) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(appState.saveVaultStats.isAvailable ? successTint : warningTint)
-                        .frame(width: 8, height: 8)
-                    Text(appState.saveVaultStats.isAvailable ? "Available" : "Unavailable")
-                        .font(.caption.weight(.semibold))
-                    Text("·")
-                        .foregroundStyle(.secondary)
-                    Text(appState.saveVaultStats.vaultPath)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer()
-                Text("\(appState.saveVaultStats.blobCount) \(appState.saveVaultStats.blobCount == 1 ? "file" : "files") · \(AppState.formatByteCount(appState.saveVaultStats.totalBytes))")
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
+            .disabled(appState.isPerformingSaveVaultOp)
+            Button("Show in Finder") {
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: stats.vaultPath)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
+            .disabled(!stats.isAvailable)
+        }
+        .help("Vault Location")
+    }
 
-            if appState.corruptedRecoveryJournalCount > 0 || appState.globalVaultRecoveryBarrier != nil {
-                let bannerText = appState.globalVaultRecoveryBarrier
-                    ?? "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
-                HStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.octagon.fill")
-                        .foregroundStyle(.red)
-                    Text(bannerText)
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Button("Reveal in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([appState.paths.restoreRecoveryDirectory])
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button("Try Again") {
-                        Task { await appState.retryPendingVaultPromotions() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.red.opacity(colorScheme == .dark ? 0.16 : 0.10))
+    private var vaultStatus: some View {
+        let stats = appState.saveVaultStats
+        return HStack(spacing: LarSpacing.related) {
+            Image(systemName: stats.isAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(stats.isAvailable ? LarColor.success : LarColor.warning)
+            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                Text(stats.isAvailable ? "Vault available" : "Vault unavailable").font(.callout.weight(.medium))
+                Text(
+                    "\(stats.blobCount == 1 ? "1 file" : "\(stats.blobCount) files") · \(AppState.formatByteCount(stats.totalBytes))"
                 )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
             }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, LarSpacing.control)
+        .padding(.vertical, LarSpacing.standard)
+        .help(stats.vaultPath)
+        .accessibilityElement(children: .combine)
+    }
 
-            if !appState.pendingLocalUndos.isEmpty {
-                let pCount = appState.pendingLocalUndos.count
-                let backupWord = pCount == 1 ? "backup" : "backups"
-                HStack(spacing: 10) {
-                    Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
-                        .foregroundStyle(warningTint)
-                    Text("\(pCount) pre-restore \(backupWord) waiting to sync to Save Vault. Undo is available offline.")
-                        .font(.caption.weight(.medium))
-                    Spacer()
-                    Button("Sync Now") {
-                        Task { await appState.retryPendingVaultPromotions() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(warningTint.opacity(colorScheme == .dark ? 0.14 : 0.10))
-                )
-            }
+    // MARK: - Games
 
-            if let msg = appState.saveVaultStatusMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(accent)
-                    Text(msg)
-                        .font(.callout)
+    private var gameList: some View {
+        List(games, selection: $selectedGameID) { game in
+            let count = appState.saveSnapshotCountsByGameID[game.id]?.count ?? 0
+            HStack(spacing: LarSpacing.standard) {
+                LarPlatformTile(system: game.game.platformSystem, size: 30)
+                VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                    Text(verbatim: game.game.title).larSingleLine()
+                    Text(count == 0 ? "No snapshots" : count == 1 ? "1 snapshot" : "\(count) snapshots")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Dismiss") {
-                        appState.saveVaultStatusMessage = nil
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.primary.opacity(0.05))
-                )
+                Spacer(minLength: 0)
+                if isGameLocked(game.id) {
+                    Image(systemName: "lock.fill").font(.caption).foregroundStyle(.secondary).help("Saves are locked")
+                }
             }
+            .padding(.vertical, LarSpacing.compact)
+        }
+        .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                vaultStatus
+            }
+            .background(LarColor.background)
         }
     }
 
-    // MARK: - Left Game Picker Column
+    // MARK: - Detail
 
-    private var gameListColumn: some View {
-        ScrollView {
-            LazyVStack(spacing: 4) {
-                ForEach(orderedGames) { game in
-                    let isSelected = game.id == selectedGame?.id
-                    let count = appState.saveSnapshotCountsByGameID[game.id]?.count ?? 0
-                    let locked = isGameLocked(game.id)
-
-                    Button {
-                        selectedGameID = game.id
-                    } label: {
-                        HStack(spacing: 10) {
-                            PlatformGlyphView(system: game.game.platformSystem, size: 15)
-                                .foregroundStyle(isSelected ? .white : .secondary)
-                                .frame(width: 20)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(game.game.title)
-                                    .font(.callout.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(isSelected ? .white : .primary)
-                                    .lineLimit(1)
-                                Text(count == 0 ? "No snapshots" : (count == 1 ? "1 snapshot" : "\(count) snapshots"))
-                                    .font(.caption2)
-                                    .foregroundStyle(isSelected ? .white.opacity(0.8) : .secondary)
-                            }
-
-                            Spacer(minLength: 0)
-
-                            if locked {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(isSelected ? .white : warningTint)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? LarTheme.brandFill : Color.clear)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(12)
-        }
-        .background(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.25 : 0.45))
-    }
-
-    // MARK: - Right Game Save Vault Detail Column
-
-    private var gameVaultDetailColumn: some View {
-        ScrollView {
+    private var detail: some View {
+        LarPage(maxWidth: 820, spacing: LarSpacing.spacious) {
+            vaultNotices
             if let game = selectedGame {
-                let locked = isGameLocked(game.id)
-                let undoReady = canUndo(for: game.id)
+                let isLocked = isGameLocked(game.id)
+                header(game, isLocked: isLocked)
+                gameNotices(game)
+                snapshots(isLocked: isLocked)
+                locations
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
 
-                VStack(alignment: .leading, spacing: 20) {
-                    // Game Header + Actions
-                    HStack(alignment: .center, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(game.game.title)
-                                    .font(.title2.weight(.bold))
-                                if locked {
-                                    pill("Locked", tint: warningTint)
-                                }
+    private func header(_ game: LibraryGame, isLocked: Bool) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: LarSpacing.control) {
+                title(game)
+                Spacer(minLength: LarSpacing.standard)
+                actions(game, isLocked: isLocked)
+            }
+            VStack(alignment: .leading, spacing: LarSpacing.control) {
+                title(game)
+                actions(game, isLocked: isLocked)
+            }
+        }
+    }
+
+    private func title(_ game: LibraryGame) -> some View {
+        HStack(spacing: LarSpacing.control) {
+            GameCoverView(
+                game: game, width: 56, height: 80, cacheRoot: appState.paths.artworkCacheDirectory,
+                allowsRemoteSteamCover: game.game.source == .steam
+            )
+            VStack(alignment: .leading, spacing: LarSpacing.compact) {
+                Button { appState.open(game) } label: {
+                    HStack(spacing: LarSpacing.compact) {
+                        Text(verbatim: game.game.title).font(.title2.weight(.bold)).lineLimit(2)
+                        Image(systemName: "chevron.forward")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .help("Open \(game.game.title)")
+                Text(game.game.platformSystem.displayName).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func actions(_ game: LibraryGame, isLocked: Bool) -> some View {
+        HStack(spacing: LarSpacing.standard) {
+            Button(appState.isPerformingSaveVaultOp ? "Working…" : "Back Up Now", systemImage: "externaldrive.badge.plus") {
+                Task {
+                    await appState.createManualSaveSnapshot(for: game)
+                    await loadSelectedGameState(game)
+                }
+            }
+            .buttonStyle(LarPrimaryActionStyle())
+            .disabled(isLocked || appState.isPerformingSaveVaultOp || rootStatuses.isEmpty)
+            Button("Undo Last Restore", systemImage: "arrow.uturn.backward") { confirmingUndo = true }
+                .buttonStyle(LarGlassCircleStyle())
+                .disabled(
+                    appState.undoAvailableByGameID[game.id] != true || isLocked || appState.isPerformingSaveVaultOp
+                )
+                .help("Undo Last Restore")
+        }
+        .fixedSize()
+    }
+
+    // MARK: - Notices
+
+    @ViewBuilder
+    private var vaultNotices: some View {
+        if appState.corruptedRecoveryJournalCount > 0 || appState.globalVaultRecoveryBarrier != nil {
+            LarNotice(
+                .critical, "Save recovery isn’t finished",
+                message: appState.globalVaultRecoveryBarrier
+                    ?? "Lar Games couldn't finish recovering your saves. Launching games and Save Vault changes are paused to protect your saves."
+            ) {
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([appState.paths.restoreRecoveryDirectory])
+                }
+                Button("Try Again") { Task { await appState.retryPendingVaultPromotions() } }
+            }
+        }
+        if !appState.pendingLocalUndos.isEmpty {
+            let count = appState.pendingLocalUndos.count
+            LarNotice(
+                .warning, count == 1 ? "1 backup is waiting to sync" : "\(count) backups are waiting to sync",
+                message: "They were kept before a restore. Undo already works without the vault."
+            ) {
+                Button("Sync Now") { Task { await appState.retryPendingVaultPromotions() } }
+            }
+        }
+        if let message = appState.saveVaultStatusMessage {
+            LarNotice(.info, message) { Button("Dismiss") { appState.saveVaultStatusMessage = nil } }
+        }
+    }
+
+    @ViewBuilder
+    private func gameNotices(_ game: LibraryGame) -> some View {
+        let isDirect = appState.pendingRecoveryLockedGameIDs.contains(game.id)
+        if isDirect || appState.sharedPendingRecoveryGameIDs.contains(game.id) {
+            LarNotice(
+                .warning, "Pending Save Recovery",
+                message: isDirect
+                    ? "A restore was interrupted. Your previous saves are backed up, and this game is paused until recovery finishes. Reconnect the save drive, then try again."
+                    : "Save recovery is pending for another game sharing this save folder. Reconnect the save drive, then try again."
+            ) {
+                Button("Try Again") { Task { await appState.retryPendingVaultPromotions() } }
+            }
+        } else if appState.activeSessionsByGameID[game.id] != nil || appState.sharedLockedGameIDs.contains(game.id) {
+            LarNotice(
+                .warning, "Saves Locked While Playing",
+                message: "Snapshots and restores are paused while this game (or another game sharing its save folder) is running."
+            )
+        }
+        if let plan = resolvedPlan {
+            if plan.hasUnscopedSharedRoot {
+                LarNotice(
+                    .warning, "Shared Save Folder",
+                    message: "This emulator stores saves for multiple games in one folder. Restoring a snapshot may affect other games in the same folder, so extra files won't be removed."
+                )
+            }
+            if !plan.unsupportedRegistryPaths.isEmpty {
+                LarNotice(
+                    .warning, "Windows Registry Saves Not Included",
+                    message: "This game also stores data in the Windows Registry, which Save Vault doesn't back up: \(plan.unsupportedRegistryPaths.joined(separator: ", "))."
+                )
+            }
+            if plan.usesSteamCloud {
+                LarNotice(
+                    .info, "Steam Cloud Supported",
+                    message: "Save Vault keeps its own local snapshots. If Steam Cloud is enabled for this game, Steam may ask whether to keep your local or cloud saves after a restore."
+                )
+            }
+        }
+    }
+
+    // MARK: - Locations
+
+    private var locations: some View {
+        VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            LarSectionHeader("Save Locations")
+            if rootStatuses.isEmpty {
+                Text("No save locations found yet. If this game saves somewhere else, add the folder in its Game Options.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                LarRowGroup(dividerInset: 64) {
+                    ForEach(rootStatuses) { root in
+                        HStack(spacing: LarSpacing.standard) {
+                            LarIconTile(systemImage: "folder.fill")
+                            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                                Text(Self.friendlySaveRootName(for: root.rootID)).font(.callout.weight(.semibold))
+                                Text(verbatim: (root.path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(root.path)
                             }
-                            Text(game.game.platformSystem.displayName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-
-                        Button {
-                            confirmingUndo = true
-                        } label: {
-                            Label("Undo Last Restore", systemImage: "arrow.uturn.backward")
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(!undoReady || locked || appState.isPerformingSaveVaultOp)
-
-                        Button {
-                            Task {
-                                await appState.createManualSaveSnapshot(for: game)
-                                await loadSelectedGameState(game)
+                            Spacer(minLength: 0)
+                            if !root.isMounted {
+                                LarTag("Drive Offline", tint: LarColor.warning)
+                            } else if !root.existsOnDisk {
+                                LarTag("Not Created Yet")
                             }
-                        } label: {
-                            Label(
-                                appState.isPerformingSaveVaultOp ? "Working…" : "Snapshot Now",
-                                systemImage: "camera.aperture"
+                            LarTag(
+                                root.isolation == .sharedDirectory ? "Shared" : "This Game Only",
+                                tint: root.isolation == .sharedDirectory ? LarColor.warning : LarColor.accent
                             )
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .disabled(locked || appState.isPerformingSaveVaultOp || rootStatuses.isEmpty)
-                    }
-
-                    // Notices (Locked / Registry Unsupported / Unscoped Shared Dir / Steam Cloud)
-                    if appState.pendingRecoveryLockedGameIDs.contains(game.id) || appState.sharedPendingRecoveryGameIDs.contains(game.id) {
-                        let isDirect = appState.pendingRecoveryLockedGameIDs.contains(game.id)
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "externaldrive.badge.exclamationmark")
-                                .foregroundStyle(warningTint)
-                                .padding(.top, 2)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Pending Save Recovery")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(
-                                    isDirect
-                                        ? "A restore was interrupted. Your previous saves are backed up, and this game is paused until recovery finishes. Reconnect the save drive, then try again."
-                                        : "Save recovery is pending for another game sharing this save folder. Reconnect the save drive, then try again."
-                                )
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Button("Try Again") {
-                                Task { await appState.retryPendingVaultPromotions() }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                        .padding(12)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(warningTint.opacity(colorScheme == .dark ? 0.13 : 0.08))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(warningTint.opacity(0.24), lineWidth: 1)
-                        )
-                    } else if appState.activeSessionsByGameID[game.id] != nil || appState.sharedLockedGameIDs.contains(game.id) {
-                        noticeCard(
-                            icon: "lock.shield.fill",
-                            tint: warningTint,
-                            title: "Saves Locked While Playing",
-                            body: "Snapshots and restores are paused while this game (or another game sharing its save folder) is running."
-                        )
-                    }
-
-                    if let plan = resolvedPlan, plan.hasUnscopedSharedRoot {
-                        noticeCard(
-                            icon: "folder.badge.questionmark",
-                            tint: warningTint,
-                            title: "Shared Save Folder",
-                            body: "This emulator stores saves for multiple games in one folder. Restoring a snapshot may affect other games in the same folder, so extra files won't be removed."
-                        )
-                    }
-
-                    if let plan = resolvedPlan, !plan.unsupportedRegistryPaths.isEmpty {
-                        noticeCard(
-                            icon: "exclamationmark.triangle.fill",
-                            tint: warningTint,
-                            title: "Windows Registry Saves Not Included",
-                            body: "This game also stores data in the Windows Registry, which Save Vault doesn't back up: \(plan.unsupportedRegistryPaths.joined(separator: ", "))."
-                        )
-                    }
-
-                    if let plan = resolvedPlan, plan.usesSteamCloud {
-                        noticeCard(
-                            icon: "icloud",
-                            tint: accent,
-                            title: "Steam Cloud Supported",
-                            body: "Save Vault keeps its own local snapshots. If Steam Cloud is enabled for this game, Steam may ask whether to keep your local or cloud saves after a restore."
-                        )
-                    }
-
-                    // Declared Save Roots (rendered strictly from off-main-actor `rootStatuses`)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Save Locations")
-                            .font(.headline)
-
-                        if !rootStatuses.isEmpty {
-                            VStack(spacing: 0) {
-                                ForEach(Array(rootStatuses.enumerated()), id: \.element.id) { idx, root in
-                                    HStack(spacing: 12) {
-                                        Image(systemName: root.isolation == .sharedDirectory ? "folder.badge.person.crop" : "folder.fill")
-                                            .foregroundStyle(.secondary)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            HStack(spacing: 8) {
-                                                Text(Self.friendlySaveRootName(for: root.rootID))
-                                                    .font(.subheadline.weight(.semibold))
-                                                pill(
-                                                    root.isolation == .sharedDirectory ? "Shared Folder" : "Dedicated Folder",
-                                                    tint: root.isolation == .sharedDirectory ? warningTint : accent
-                                                )
-                                                if !root.isMounted {
-                                                    pill("Drive Offline", tint: warningTint)
-                                                } else if !root.existsOnDisk {
-                                                    pill("Not Created Yet", tint: .secondary)
-                                                }
-                                            }
-                                            Text(root.path)
-                                                .font(.caption.monospaced())
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                                .truncationMode(.middle)
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-
-                                    if idx < rootStatuses.count - 1 {
-                                        Divider().padding(.leading, 40)
-                                    }
-                                }
-                            }
-                            .background(cardBackground)
-                            .overlay(cardBorder)
-                        } else {
-                            Text("No save locations detected yet. Add custom save locations in Game Options if this game saves elsewhere.")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    // Snapshot Timeline (rendered strictly from pre-decoded `snapshotRows`)
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("Snapshots")
-                                .font(.headline)
-                            Spacer()
-                            Text("\(snapshotRows.count) total")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        if snapshotRows.isEmpty {
-                            VStack(spacing: 8) {
-                                Image(systemName: "clock.arrow.circlepath")
-                                    .font(.title2)
-                                    .foregroundStyle(.secondary.opacity(0.65))
-                                Text("No Snapshots Yet")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(rootStatuses.isEmpty
-                                     ? "Add a save location in Game Options to enable snapshots."
-                                     : "Lar Games automatically takes a snapshot when you exit a game, or you can click Snapshot Now above.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 32)
-                            .background(cardBackground)
-                            .overlay(cardBorder)
-                        } else {
-                            VStack(spacing: 0) {
-                                ForEach(Array(snapshotRows.enumerated()), id: \.element.id) { idx, row in
-                                    snapshotRow(row, isLocked: locked)
-                                    if idx < snapshotRows.count - 1 {
-                                        Divider().padding(.leading, 16)
-                                    }
-                                }
-                            }
-                            .background(cardBackground)
-                            .overlay(cardBorder)
-                        }
                     }
                 }
-                .padding(24)
+            }
+        }
+    }
+
+    // MARK: - Snapshots
+
+    private func snapshots(isLocked: Bool) -> some View {
+        VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            LarSectionHeader("Snapshots")
+            if snapshotRows.isEmpty {
+                Text(
+                    rootStatuses.isEmpty
+                        ? "Snapshots start once Lar Games knows where this game saves."
+                        : "One is kept each time you finish playing, or whenever you choose Back Up Now."
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            } else {
+                LarRowGroup(dividerInset: 64) {
+                    ForEach(snapshotRows) { row in snapshotRow(row, isLocked: isLocked) }
+                }
             }
         }
     }
 
     private func snapshotRow(_ row: SnapshotRowViewModel, isLocked: Bool) -> some View {
-        let snap = row.snapshot
-        let triggerTint: Color = {
-            switch snap.trigger {
-            case .postExit: return accent
-            case .manual: return successTint
-            case .preRestore: return warningTint
-            case .undo: return .secondary
+        let snapshot = row.snapshot
+        let (symbol, tint): (String, Color) = switch snapshot.trigger {
+        case .postExit: ("gamecontroller.fill", LarColor.accent)
+        case .manual: ("externaldrive.fill", LarColor.success)
+        case .preRestore: ("clock.arrow.circlepath", LarColor.warning)
+        case .undo: ("arrow.uturn.backward", .secondary)
+        }
+        let facts = [
+            snapshot.trigger.displayName, snapshot.fileCount == 1 ? "1 file" : "\(snapshot.fileCount) files",
+            AppState.formatByteCount(snapshot.totalBytes),
+        ] + (snapshot.trigger == .manual ? [snapshot.note ?? ""].filter { !$0.isEmpty } : [])
+        return HStack(spacing: LarSpacing.standard) {
+            LarIconTile(systemImage: symbol, tint: tint)
+            VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                HStack(spacing: LarSpacing.related) {
+                    Text("\(snapshot.createdAt.larDayTitle), \(snapshot.createdAt.formatted(date: .omitted, time: .shortened))")
+                        .font(.callout.weight(.semibold))
+                        .help(snapshot.createdAt.formatted(date: .complete, time: .standard))
+                    if row.hasUnavailableRoot { LarTag("Incomplete", tint: LarColor.warning) }
+                    if row.isConsumedPreRestore { LarTag("Undone") }
+                }
+                Text(verbatim: facts.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
-        }()
-
-        return HStack(alignment: .center, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    pill(snap.trigger.displayName, tint: triggerTint)
-                    Text(snap.createdAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                    if row.hasUnavailableRoot {
-                        pill("Incomplete Snapshot", tint: warningTint)
-                    }
-                    if row.isConsumedPreRestore {
-                        pill("Undone", tint: .secondary)
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    Text("\(snap.fileCount) \(snap.fileCount == 1 ? "file" : "files")")
-                    Text("·")
-                    Text(AppState.formatByteCount(snap.totalBytes))
-                    if snap.trigger == .manual, let note = snap.note, !note.isEmpty {
-                        Text("·")
-                        Text(note)
-                            .lineLimit(1)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            if snap.trigger != .undo {
-                Button(snap.trigger == .preRestore ? "Undo…" : "Restore…") {
-                    pendingRestoreTarget = snap
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isLocked || appState.isPerformingSaveVaultOp || row.isConsumedPreRestore)
+            Spacer(minLength: LarSpacing.standard)
+            if snapshot.trigger != .undo {
+                Button(snapshot.trigger == .preRestore ? "Undo…" : "Restore…") { pendingRestoreTarget = snapshot }
+                    .controlSize(.small)
+                    .disabled(isLocked || appState.isPerformingSaveVaultOp || row.isConsumedPreRestore)
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
     }
 
     private static func friendlySaveRootName(for rootID: String) -> String {
@@ -702,51 +524,6 @@ struct SaveVaultView: View {
             }
             return "Save Folder"
         }
-    }
-
-    private func noticeCard(icon: String, tint: Color, title: String, body: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                Text(body)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(tint.opacity(colorScheme == .dark ? 0.13 : 0.08))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tint.opacity(0.24), lineWidth: 1)
-        )
-    }
-
-    private func pill(_ title: String, tint: Color) -> some View {
-        Text(title)
-            .font(.system(size: 10.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(tint.opacity(colorScheme == .dark ? 0.20 : 0.12)))
-    }
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
-    }
-
-    private var cardBorder: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
     }
 
     private func pickCustomVaultFolder() {

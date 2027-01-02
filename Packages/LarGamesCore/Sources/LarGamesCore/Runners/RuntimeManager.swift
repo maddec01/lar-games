@@ -903,7 +903,7 @@ public actor RuntimeManager {
                 source: .builtin,
                 isCodeSignVerified: false
             )
-            : .unsupportedHost(reason: "Requires Apple silicon and macOS 15+.")
+            : .unsupportedHost(reason: "Requires Apple silicon and macOS 26+.")
 
         let protonStatus = await resolveWindowsProtonRuntime()
         let retroArchStatus = resolveEmulatorApp(names: ["RetroArch"], managedID: "retroarch")

@@ -13,6 +13,28 @@ enum GamepadCommand: Sendable {
     case previousSection
     case nextSection
     case toggleCouchMode
+    /// Plays the game in focus at once: X on an Xbox controller, Square on a DualSense.
+    case play
+    /// Adds the game in focus to favorites: Y on an Xbox controller, Triangle on a DualSense.
+    case favorite
+
+    /// Whether holding its key or direction goes on doing it. Anything that acts on a game takes a press of its own.
+    var repeats: Bool {
+        switch self {
+        case .moveUp, .moveDown, .moveLeft, .moveRight: true
+        default: false
+        }
+    }
+}
+
+/// The symbols of the connected controller's own buttons, for on-screen hints.
+struct GamepadSymbols: Equatable {
+    var confirm = "a.circle"
+    var back = "b.circle"
+    var play = "x.circle"
+    var favorite = "y.circle"
+    var previousSection = "lb.button.roundedbottom.horizontal"
+    var nextSection = "rb.button.roundedbottom.horizontal"
 }
 
 /// Event-driven Apple GameController listener supporting DualSense, Xbox, and Nintendo controllers.
@@ -23,11 +45,18 @@ enum GamepadCommand: Sendable {
 @Observable
 final class GamepadNavigator {
     private(set) var connectedControllerNames: [String] = []
+    /// Nil without a controller, when hints name keys instead.
+    private(set) var symbols: GamepadSymbols?
     var onCommand: ((GamepadCommand) -> Void)?
+    /// True while a sheet that the controller itself answers (such as launch preparation) is up.
+    var allowsAttachedSheet: (@MainActor () -> Bool)?
     weak var mainWindow: NSWindow?
 
-    private var lastStickEventTime: TimeInterval = 0
-    private let stickDebounceInterval: TimeInterval = 0.22
+    /// Repeats a held direction; it exists only while one is held.
+    private var repeatTask: Task<Void, Never>?
+    private var heldDirection: GamepadCommand?
+    /// The direction each stick or pad points in, while it does.
+    private var steering: [ObjectIdentifier: GamepadCommand] = [:]
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -47,10 +76,20 @@ final class GamepadNavigator {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
+                // The one that left may be the one holding a direction.
+                self?.letGo()
                 self?.refreshControllers()
             }
         }
-        observers = [connectObs, disconnectObs]
+        // In the background the release of a held direction may never arrive.
+        let resignObs = center.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.letGo() }
+        }
+        observers = [connectObs, disconnectObs, resignObs]
         refreshControllers()
     }
 
@@ -59,15 +98,15 @@ final class GamepadNavigator {
             NotificationCenter.default.removeObserver(obs)
         }
         observers.removeAll()
+        hold(nil)
         for controller in GCController.controllers() {
             guard let pad = controller.extendedGamepad else { continue }
-            pad.dpad.up.pressedChangedHandler = nil
-            pad.dpad.down.pressedChangedHandler = nil
-            pad.dpad.left.pressedChangedHandler = nil
-            pad.dpad.right.pressedChangedHandler = nil
+            pad.dpad.valueChangedHandler = nil
             pad.leftThumbstick.valueChangedHandler = nil
             pad.buttonA.pressedChangedHandler = nil
             pad.buttonB.pressedChangedHandler = nil
+            pad.buttonX.pressedChangedHandler = nil
+            pad.buttonY.pressedChangedHandler = nil
             pad.leftShoulder.pressedChangedHandler = nil
             pad.rightShoulder.pressedChangedHandler = nil
             pad.buttonMenu.pressedChangedHandler = nil
@@ -81,42 +120,55 @@ final class GamepadNavigator {
         for controller in controllers {
             bind(controller)
         }
+        symbols = (GCController.current ?? controllers.first)?.extendedGamepad.map { pad in
+            let fallback = GamepadSymbols()
+            return GamepadSymbols(
+                confirm: pad.buttonA.sfSymbolsName ?? fallback.confirm,
+                back: pad.buttonB.sfSymbolsName ?? fallback.back,
+                play: pad.buttonX.sfSymbolsName ?? fallback.play,
+                favorite: pad.buttonY.sfSymbolsName ?? fallback.favorite,
+                previousSection: pad.leftShoulder.sfSymbolsName ?? fallback.previousSection,
+                nextSection: pad.rightShoulder.sfSymbolsName ?? fallback.nextSection
+            )
+        }
+    }
+
+    /// A stick resting off its center goes on reporting, which mustn't let go of a direction held on the other.
+    private func steer(_ stick: ObjectIdentifier, _ direction: GamepadCommand?) {
+        steering[stick] = direction
+        hold(direction ?? steering.values.first)
+    }
+
+    private func letGo() {
+        steering = [:]
+        hold(nil)
+    }
+
+    /// Moves once, then again and again after a pause for as long as the direction is held.
+    private func hold(_ direction: GamepadCommand?) {
+        guard direction != heldDirection else { return }
+        heldDirection = direction
+        repeatTask?.cancel()
+        repeatTask = nil
+        guard let direction else { return }
+        emit(direction)
+        repeatTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            while !Task.isCancelled {
+                self?.emit(direction)
+                try? await Task.sleep(for: .milliseconds(110))
+            }
+        }
     }
 
     private func bind(_ controller: GCController) {
         guard let pad = controller.extendedGamepad else { return }
 
-        pad.dpad.left.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard pressed else { return }
-            Task { @MainActor in self?.emit(.moveLeft) }
-        }
-        pad.dpad.right.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard pressed else { return }
-            Task { @MainActor in self?.emit(.moveRight) }
-        }
-        pad.dpad.up.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard pressed else { return }
-            Task { @MainActor in self?.emit(.moveUp) }
-        }
-        pad.dpad.down.pressedChangedHandler = { [weak self] _, _, pressed in
-            guard pressed else { return }
-            Task { @MainActor in self?.emit(.moveDown) }
-        }
-
-        pad.leftThumbstick.valueChangedHandler = { [weak self] _, x, y in
-            guard abs(x) > 0.7 || abs(y) > 0.7 else { return }
-            let command: GamepadCommand
-            if abs(x) >= abs(y) {
-                command = x < 0 ? .moveLeft : .moveRight
-            } else {
-                command = y > 0 ? .moveUp : .moveDown
-            }
-            Task { @MainActor in
-                guard let self else { return }
-                let now = ProcessInfo.processInfo.systemUptime
-                guard now - self.lastStickEventTime >= self.stickDebounceInterval else { return }
-                self.lastStickEventTime = now
-                self.emit(command)
+        for stick in [pad.dpad, pad.leftThumbstick] {
+            let id = ObjectIdentifier(stick)
+            stick.valueChangedHandler = { [weak self] _, x, y in
+                let direction = Self.direction(x: x, y: y)
+                Task { @MainActor in self?.steer(id, direction) }
             }
         }
 
@@ -127,6 +179,14 @@ final class GamepadNavigator {
         pad.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
             guard pressed else { return }
             Task { @MainActor in self?.emit(.back) }
+        }
+        pad.buttonX.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.play) }
+        }
+        pad.buttonY.pressedChangedHandler = { [weak self] _, _, pressed in
+            guard pressed else { return }
+            Task { @MainActor in self?.emit(.favorite) }
         }
         pad.leftShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
             guard pressed else { return }
@@ -146,18 +206,26 @@ final class GamepadNavigator {
         }
     }
 
+    private nonisolated static func direction(x: Float, y: Float) -> GamepadCommand? {
+        guard max(abs(x), abs(y)) > 0.6 else { return nil }
+        if abs(x) >= abs(y) { return x < 0 ? .moveLeft : .moveRight }
+        return y > 0 ? .moveUp : .moveDown
+    }
+
     private func emit(_ command: GamepadCommand) {
         // Accept gamepad input ONLY when the app is active, the main library window is key
-        // (never Settings, whose title follows the active tab), and no modal sheet is attached.
-        guard NSApp.isActive,
-              let keyWindow = NSApp.keyWindow,
-              keyWindow.attachedSheet == nil
-        else { return }
+        // (never Settings, whose title follows the active tab), and either no sheet is attached
+        // or the attached sheet explicitly handles controller commands.
+        guard NSApp.isActive, let keyWindow = NSApp.keyWindow else { return }
+        let targetWindow = keyWindow.sheetParent ?? keyWindow
+        if keyWindow.sheetParent != nil || targetWindow.attachedSheet != nil {
+            guard allowsAttachedSheet?() == true else { return }
+        }
 
         if let mainWindow {
-            guard keyWindow === mainWindow else { return }
+            guard targetWindow === mainWindow else { return }
         } else {
-            let identifier = keyWindow.identifier?.rawValue ?? ""
+            let identifier = targetWindow.identifier?.rawValue ?? ""
             guard identifier == "main" || identifier.hasPrefix("main-") else { return }
         }
         onCommand?(command)

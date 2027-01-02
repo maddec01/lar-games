@@ -25,8 +25,8 @@ enum AdaptiveShelfPacker {
         games: [LibraryGame],
         availableWidth: CGFloat,
         mode: GridAspectMode,
-        artworkAspects: [String: Double],
-        spacing: CGFloat = 18,
+        probedAspects: [String: Double] = [:],
+        spacing: CGFloat = LarMetrics.shelfSpacing,
         targetRowHeight: CGFloat = 216
     ) -> [ShelfRow] {
         guard !games.isEmpty, availableWidth > 120 else { return [] }
@@ -56,7 +56,8 @@ enum AdaptiveShelfPacker {
 
         case .nativeBoxShape:
             let minRowHeight: CGFloat = 154
-            let maxRowHeight: CGFloat = 244
+            // Tall enough for a row cut short by a wide cover to still reach the trailing edge.
+            let maxRowHeight: CGFloat = 280
             var rows: [ShelfRow] = []
             var currentBatch: [(game: LibraryGame, aspect: CGFloat)] = []
             var aspectSum: CGFloat = 0
@@ -88,7 +89,7 @@ enum AdaptiveShelfPacker {
             }
 
             for game in games {
-                let aspect = CGFloat(resolvedAspect(for: game, artworkAspects: artworkAspects))
+                let aspect = game.coverAspect(mode: mode, probed: probedAspects[game.id])
                 let nextCount = currentBatch.count + 1
                 let nextGaps = CGFloat(max(0, nextCount - 1)) * spacing
                 let nextWidthAtTarget = (aspectSum + aspect) * targetRowHeight + nextGaps
@@ -111,44 +112,26 @@ enum AdaptiveShelfPacker {
         }
     }
 
-    /// Computes true aspect ratio from loaded artwork dimensions when available (so 460x215 Steam headers,
-    /// wide SNES boxes, square GB covers, and tall PSP cases each get their exact uncropped shape!),
-    /// falling back to the platform's authentic physical box ratio.
-    static func resolvedAspect(for game: LibraryGame, artworkAspects: [String: Double]) -> Double {
-        if let measured = artworkAspects[game.id], measured > 0.2 {
-            return min(max(measured, 0.56), 2.20)
-        }
-        return min(max(game.game.platformSystem.nativeBoxAspectRatio, 0.56), 2.20)
-    }
-
     /// Computes natural 2D spatial neighbor when navigating justified variable-width rows with a gamepad.
     static func moveSelection(
         from currentID: String?,
         in rows: [ShelfRow],
         direction: GamepadCommand
     ) -> String? {
-        guard !rows.isEmpty else { return nil }
-        let flat = rows.flatMap(\.entries)
-        guard !flat.isEmpty else { return nil }
-
         guard let currentID,
               let rowIdx = rows.firstIndex(where: { $0.entries.contains { $0.id == currentID } }),
               let colIdx = rows[rowIdx].entries.firstIndex(where: { $0.id == currentID })
         else {
-            return flat.first?.id
+            return rows.first?.entries.first?.id
         }
 
         switch direction {
         case .moveRight:
-            if let flatIdx = flat.firstIndex(where: { $0.id == currentID }) {
-                return flat[min(flatIdx + 1, flat.count - 1)].id
-            }
-            return currentID
+            if colIdx + 1 < rows[rowIdx].entries.count { return rows[rowIdx].entries[colIdx + 1].id }
+            return rowIdx + 1 < rows.count ? rows[rowIdx + 1].entries.first?.id ?? currentID : currentID
         case .moveLeft:
-            if let flatIdx = flat.firstIndex(where: { $0.id == currentID }) {
-                return flat[max(flatIdx - 1, 0)].id
-            }
-            return currentID
+            if colIdx > 0 { return rows[rowIdx].entries[colIdx - 1].id }
+            return rowIdx > 0 ? rows[rowIdx - 1].entries.last?.id ?? currentID : currentID
         case .moveDown, .moveUp:
             let targetRowIdx = direction == .moveDown
                 ? min(rowIdx + 1, rows.count - 1)
@@ -172,7 +155,7 @@ enum AdaptiveShelfPacker {
         }
     }
 
-    private static func centerX(ofColumn col: Int, in row: ShelfRow, spacing: CGFloat = 18) -> CGFloat {
+    private static func centerX(ofColumn col: Int, in row: ShelfRow, spacing: CGFloat = LarMetrics.shelfSpacing) -> CGFloat {
         var x: CGFloat = 0
         for idx in 0..<col {
             x += row.entries[idx].width + spacing

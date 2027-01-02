@@ -34,53 +34,59 @@ struct PlatformGlyphView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: size, height: size)
-                    .accessibilityHidden(true)
             } else {
                 vectorGlyph
             }
         }
-        .task(id: "\(system.rawValue)|\(allowCustomPack ? (customPackPath ?? "builtin") : "disabled")|\(Int(size))") {
-            guard allowCustomPack, let packRoot = customPackPath, !packRoot.isEmpty else {
-                customImage = nil
-                return
-            }
-            let targetSystem = system
-            let resolvedPath = await Task.detached(priority: .utility) {
-                ConsoleArtPackResolver.iconPath(for: targetSystem, in: packRoot)
-            }.value
-            guard !Task.isCancelled else { return }
-            guard let path = resolvedPath else {
-                customImage = nil
-                return
-            }
-            let maxPx = max(48, Int(size * 2.5))
-            let img = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: maxPx)
-            guard !Task.isCancelled else { return }
-            customImage = img
-        }
-    }
-
-    @ViewBuilder
-    private var vectorGlyph: some View {
-        let lineWidth = max(1.1, size * 0.082)
-        let strokeStyle = StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
-
-        let glyph = ZStack {
-            PlatformGlyphShape(system: system, layer: .softFill)
-                .opacity(0.22)
-            PlatformGlyphShape(system: system, layer: .mediumFill)
-                .opacity(0.68)
-            PlatformGlyphShape(system: system, layer: .solidFill)
-            PlatformGlyphShape(system: system, layer: .softStroke)
-                .stroke(style: strokeStyle)
-                .opacity(0.60)
-            PlatformGlyphShape(system: system, layer: .stroke)
-                .stroke(style: strokeStyle)
-        }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+        .task(id: customPack) { await loadCustomImage() }
+    }
 
+    private var customPack: String? {
+        guard allowCustomPack, let customPackPath, !customPackPath.isEmpty else { return nil }
+        return "\(system.rawValue)|\(customPackPath)|\(Int(size))"
+    }
+
+    private func loadCustomImage() async {
+        guard customPack != nil, let packRoot = customPackPath else {
+            if customImage != nil { customImage = nil }
+            return
+        }
+        let targetSystem = system
+        let resolvedPath = await Task.detached(priority: .utility) {
+            ConsoleArtPackResolver.iconPath(for: targetSystem, in: packRoot)
+        }.value
+        guard !Task.isCancelled else { return }
+        guard let path = resolvedPath else {
+            customImage = nil
+            return
+        }
+        let image = await LocalImageCache.shared.loadThumbnail(atPath: path, maxPixelSize: max(48, Int(size * 2.5)))
+        guard !Task.isCancelled else { return }
+        customImage = image
+    }
+
+    /// Every layer in one drawing, in whatever foreground style surrounds it.
+    @ViewBuilder
+    private var vectorGlyph: some View {
+        let glyph = Canvas { context, canvasSize in
+            let rect = CGRect(origin: .zero, size: canvasSize)
+            let stroke = StrokeStyle(lineWidth: max(1.1, size * 0.082), lineCap: .round, lineJoin: .round)
+            func layer(_ layer: PlatformGlyphLayer, opacity: Double) -> (Path, GraphicsContext) {
+                var copy = context
+                copy.opacity = opacity
+                return (PlatformGlyphShape(system: system, layer: layer).path(in: rect), copy)
+            }
+            for (kind, opacity) in [(PlatformGlyphLayer.softFill, 0.22), (.mediumFill, 0.68), (.solidFill, 1)] {
+                let (path, target) = layer(kind, opacity: opacity)
+                target.fill(path, with: .foreground)
+            }
+            for (kind, opacity) in [(PlatformGlyphLayer.softStroke, 0.60), (.stroke, 1)] {
+                let (path, target) = layer(kind, opacity: opacity)
+                target.stroke(path, with: .foreground, style: stroke)
+            }
+        }
         if let color {
             glyph.foregroundStyle(color)
         } else {

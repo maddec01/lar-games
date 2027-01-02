@@ -30,7 +30,6 @@
 		B10000180000000000000001 /* SaveVaultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000180000000000000001 /* SaveVaultView.swift */; };
 		B10000190000000000000001 /* LarArtworkProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000190000000000000001 /* LarArtworkProgress.swift */; };
 		B100001A0000000000000001 /* SteamQRSignInSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001A0000000000000001 /* SteamQRSignInSheet.swift */; };
-		B100001B0000000000000001 /* SteamLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001B0000000000000001 /* SteamLibraryView.swift */; };
 		B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001C0000000000000001 /* SystemsOverviewView.swift */; };
 		B100001D0000000000000001 /* HomeOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001D0000000000000001 /* HomeOverviewView.swift */; };
 		B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200001E0000000000000001 /* SetupAssistantSheet.swift */; };
@@ -38,6 +37,20 @@
 		B10000100000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B20000100000000000000001 /* Assets.xcassets */; };
 		B10000110000000000000001 /* LarGamesCore in Frameworks */ = {isa = PBXBuildFile; productRef = B90000010000000000000001 /* LarGamesCore */; };
 		B10000120000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = B90000020000000000000001 /* Sparkle */; };
+		B10000210000000000000001 /* LarDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000210000000000000001 /* LarDesign.swift */; };
+		B10000220000000000000001 /* LarComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000220000000000000001 /* LarComponents.swift */; };
+		B10000230000000000000001 /* LarActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000230000000000000001 /* LarActions.swift */; };
+		B10000240000000000000001 /* LarSidebarPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000240000000000000001 /* LarSidebarPane.swift */; };
+		B10000250000000000000001 /* LibraryIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000250000000000000001 /* LibraryIndex.swift */; };
+		B10000260000000000000001 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000260000000000000001 /* SidebarView.swift */; };
+		B10000270000000000000001 /* CouchModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000270000000000000001 /* CouchModeView.swift */; };
+		B10000280000000000000001 /* GameCoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000280000000000000001 /* GameCoverView.swift */; };
+		B10000290000000000000001 /* SearchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000290000000000000001 /* SearchView.swift */; };
+		B100002A0000000000000001 /* GamePlayState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200002A0000000000000001 /* GamePlayState.swift */; };
+		B100002B0000000000000001 /* GameHeroView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200002B0000000000000001 /* GameHeroView.swift */; };
+		B100002C0000000000000001 /* AchievementViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200002C0000000000000001 /* AchievementViews.swift */; };
+		B100002D0000000000000001 /* LarWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200002D0000000000000001 /* LarWindow.swift */; };
+		B100002E0000000000000001 /* RuntimeProgressView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B200002E0000000000000001 /* RuntimeProgressView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -64,7 +77,6 @@
 		B20000180000000000000001 /* SaveVaultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SaveVaultView.swift; sourceTree = "<group>"; };
 		B20000190000000000000001 /* LarArtworkProgress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarArtworkProgress.swift; sourceTree = "<group>"; };
 		B200001A0000000000000001 /* SteamQRSignInSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamQRSignInSheet.swift; sourceTree = "<group>"; };
-		B200001B0000000000000001 /* SteamLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SteamLibraryView.swift; sourceTree = "<group>"; };
 		B200001C0000000000000001 /* SystemsOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemsOverviewView.swift; sourceTree = "<group>"; };
 		B200001D0000000000000001 /* HomeOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeOverviewView.swift; sourceTree = "<group>"; };
 		B200001E0000000000000001 /* SetupAssistantSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupAssistantSheet.swift; sourceTree = "<group>"; };
@@ -73,6 +85,20 @@
 		B20000110000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		B20000120000000000000001 /* LarGames.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = LarGames.entitlements; sourceTree = "<group>"; };
 		B20000200000000000000001 /* Lar Games.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Lar Games.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B20000210000000000000001 /* LarDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarDesign.swift; sourceTree = "<group>"; };
+		B20000220000000000000001 /* LarComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarComponents.swift; sourceTree = "<group>"; };
+		B20000230000000000000001 /* LarActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarActions.swift; sourceTree = "<group>"; };
+		B20000240000000000000001 /* LarSidebarPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarSidebarPane.swift; sourceTree = "<group>"; };
+		B20000250000000000000001 /* LibraryIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryIndex.swift; sourceTree = "<group>"; };
+		B20000260000000000000001 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
+		B20000270000000000000001 /* CouchModeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CouchModeView.swift; sourceTree = "<group>"; };
+		B20000280000000000000001 /* GameCoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameCoverView.swift; sourceTree = "<group>"; };
+		B20000290000000000000001 /* SearchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchView.swift; sourceTree = "<group>"; };
+		B200002A0000000000000001 /* GamePlayState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GamePlayState.swift; sourceTree = "<group>"; };
+		B200002B0000000000000001 /* GameHeroView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GameHeroView.swift; sourceTree = "<group>"; };
+		B200002C0000000000000001 /* AchievementViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AchievementViews.swift; sourceTree = "<group>"; };
+		B200002D0000000000000001 /* LarWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LarWindow.swift; sourceTree = "<group>"; };
+		B200002E0000000000000001 /* RuntimeProgressView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RuntimeProgressView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -102,6 +128,7 @@
 				B20000010000000000000001 /* LarGamesApp.swift */,
 				B20000020000000000000001 /* AppDelegate.swift */,
 				B70000030000000000000001 /* Brand */,
+				B70000090000000000000001 /* DesignSystem */,
 				B70000050000000000000001 /* State */,
 				B70000060000000000000001 /* Controller */,
 				B70000080000000000000001 /* Services */,
@@ -122,10 +149,24 @@
 			path = Brand;
 			sourceTree = "<group>";
 		};
+		B70000090000000000000001 /* DesignSystem */ = {
+			isa = PBXGroup;
+			children = (
+				B200002D0000000000000001 /* LarWindow.swift */,
+				B20000210000000000000001 /* LarDesign.swift */,
+				B20000220000000000000001 /* LarComponents.swift */,
+				B20000230000000000000001 /* LarActions.swift */,
+				B20000240000000000000001 /* LarSidebarPane.swift */,
+			);
+			path = DesignSystem;
+			sourceTree = "<group>";
+		};
 		B70000050000000000000001 /* State */ = {
 			isa = PBXGroup;
 			children = (
+				B200002A0000000000000001 /* GamePlayState.swift */,
 				B20000040000000000000001 /* AppState.swift */,
+				B20000250000000000000001 /* LibraryIndex.swift */,
 			);
 			path = State;
 			sourceTree = "<group>";
@@ -149,6 +190,9 @@
 		B70000070000000000000001 /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				B200002E0000000000000001 /* RuntimeProgressView.swift */,
+				B200002C0000000000000001 /* AchievementViews.swift */,
+				B200002B0000000000000001 /* GameHeroView.swift */,
 				B20000060000000000000001 /* MainWindowView.swift */,
 				B20000070000000000000001 /* LibraryGridView.swift */,
 				B20000080000000000000001 /* GameDetailView.swift */,
@@ -165,10 +209,13 @@
 				B20000180000000000000001 /* SaveVaultView.swift */,
 				B20000190000000000000001 /* LarArtworkProgress.swift */,
 				B200001A0000000000000001 /* SteamQRSignInSheet.swift */,
-				B200001B0000000000000001 /* SteamLibraryView.swift */,
 				B200001C0000000000000001 /* SystemsOverviewView.swift */,
 				B200001D0000000000000001 /* HomeOverviewView.swift */,
 				B200001E0000000000000001 /* SetupAssistantSheet.swift */,
+				B20000260000000000000001 /* SidebarView.swift */,
+				B20000270000000000000001 /* CouchModeView.swift */,
+				B20000280000000000000001 /* GameCoverView.swift */,
+				B20000290000000000000001 /* SearchView.swift */,
 				B200001F0000000000000001 /* GameLaunchPreparationSheet.swift */,
 			);
 			path = Views;
@@ -276,8 +323,21 @@
 				B10000170000000000000001 /* AchievementsView.swift in Sources */,
 				B10000180000000000000001 /* SaveVaultView.swift in Sources */,
 				B10000190000000000000001 /* LarArtworkProgress.swift in Sources */,
+				B100002E0000000000000001 /* RuntimeProgressView.swift in Sources */,
+				B100002D0000000000000001 /* LarWindow.swift in Sources */,
+				B100002C0000000000000001 /* AchievementViews.swift in Sources */,
+				B100002B0000000000000001 /* GameHeroView.swift in Sources */,
+				B100002A0000000000000001 /* GamePlayState.swift in Sources */,
+				B10000290000000000000001 /* SearchView.swift in Sources */,
+				B10000280000000000000001 /* GameCoverView.swift in Sources */,
+				B10000270000000000000001 /* CouchModeView.swift in Sources */,
+				B10000260000000000000001 /* SidebarView.swift in Sources */,
+				B10000250000000000000001 /* LibraryIndex.swift in Sources */,
+				B10000240000000000000001 /* LarSidebarPane.swift in Sources */,
+				B10000230000000000000001 /* LarActions.swift in Sources */,
+				B10000220000000000000001 /* LarComponents.swift in Sources */,
+				B10000210000000000000001 /* LarDesign.swift in Sources */,
 				B100001A0000000000000001 /* SteamQRSignInSheet.swift in Sources */,
-				B100001B0000000000000001 /* SteamLibraryView.swift in Sources */,
 				B100001C0000000000000001 /* SystemsOverviewView.swift in Sources */,
 				B100001D0000000000000001 /* HomeOverviewView.swift in Sources */,
 				B100001E0000000000000001 /* SetupAssistantSheet.swift in Sources */,
@@ -300,7 +360,7 @@
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_OPTIMIZATION_LEVEL = 0;
-				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -321,7 +381,7 @@
 				ENABLE_HARDENED_RUNTIME = NO;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
-				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				ONLY_ACTIVE_ARCH = NO;
 				SDKROOT = macosx;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -334,6 +394,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LarGames/LarGames.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;
@@ -352,6 +413,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = LarGames/LarGames.entitlements;
 				CODE_SIGN_IDENTITY = "-";
 				CODE_SIGN_STYLE = Manual;

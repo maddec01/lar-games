@@ -468,7 +468,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
 
     public func runtimeStatus() async -> RuntimeStatus {
         guard hostCapabilities.supportsNativeAndEmulators else {
-            return .unsupportedHost(reason: "Native macOS games require Apple silicon and macOS 15+.")
+            return .unsupportedHost(reason: "Native macOS games require Apple silicon and macOS 26+.")
         }
         return .ready(
             version: "macOS \(hostCapabilities.macOSMajorVersion).\(hostCapabilities.macOSMinorVersion)",
@@ -515,7 +515,7 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
         guard hostCapabilities.supportsNativeAndEmulators else {
-            throw RunnerError.unsupportedHost("Native macOS games require Apple silicon and macOS 15+.")
+            throw RunnerError.unsupportedHost("Native macOS games require Apple silicon and macOS 26+.")
         }
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)

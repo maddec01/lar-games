@@ -57,15 +57,12 @@ enum SetupPlayCategory: String, CaseIterable, Identifiable {
     }
 }
 
-/// Tailored 3-step Setup Assistant that adapts strictly to the games & systems the user wants to play:
-/// 1. Pick what you play
-/// 2. Connect accounts & folders (Steam QR, ROM folders, optional RetroAchievements & ScreenScraper)
-/// 3. Pick Display Policy & auto-install missing managed runtimes in the background (MacGlantine suggested for Switch)
+/// First-run setup in three steps: what the user plays, the accounts and folders it comes from, then how games open
+/// and where emulators are kept.
 struct SetupAssistantSheet: View {
     @Bindable var appState: AppState
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var step: Int = 0
     @State private var selectedCategories: Set<SetupPlayCategory> = [.steam, .retroConsoles]
     @State private var showingSteamSheet = false
@@ -80,521 +77,273 @@ struct SetupAssistantSheet: View {
     @State private var portableScanSummary: String?
     @State private var portableVolumeWarning: String?
 
-    private var accent: Color {
-        LarTheme.accent(for: colorScheme)
-    }
-
     private var wantsROMs: Bool {
         !selectedCategories.intersection([.retroConsoles, .gameCubeWii, .psp, .nintendoSwitch]).isEmpty
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Top bar with step indicator
-            HStack(spacing: 14) {
-                LarMarkView(size: 26)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(stepTitle)
-                        .font(.title3.weight(.bold))
-                    Text(stepSubtitle)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    ForEach(0..<3, id: \.self) { idx in
-                        Capsule()
-                            .fill(idx <= step ? accent : Color.primary.opacity(0.14))
-                            .frame(width: idx == step ? 24 : 8, height: 6)
-                    }
-                }
-            }
-            .padding(22)
-
-            Divider()
-
+        LarSheet(stepTitle, subtitle: stepSubtitle) {
+            LarMarkView(size: 40)
+        } content: {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    if step == 0 {
-                        chooseSystemsStep
-                    } else if step == 1 {
-                        connectAndLocateStep
-                    } else {
-                        displayAndFinishStep
+                Group {
+                    switch step {
+                    case 0: chooseSystemsStep
+                    case 1: connectAndLocateStep
+                    default: displayAndFinishStep
                     }
                 }
-                .padding(24)
+                .padding(.horizontal, LarSpacing.spacious)
+                .padding(.bottom, LarSpacing.spacious)
             }
-
-            Divider()
-
-            HStack {
-                if step > 0 {
-                    Button("Back") {
-                        withAnimation(.easeInOut(duration: 0.16)) { step -= 1 }
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button("Skip for Now") {
-                        appState.hasCompletedOnboarding = true
-                        onDismiss()
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
+            .id(step)
+            .transition(.opacity)
+        } footer: {
+            if step > 0 {
+                Button("Back") { withAnimation(LarMotion.reveal) { step -= 1 } }
+            } else {
+                Button("Set Up Later") {
+                    appState.hasCompletedOnboarding = true
+                    onDismiss()
                 }
-
-                Spacer()
-
-                if step < 2 {
-                    Button("Continue") {
-                        withAnimation(.easeInOut(duration: 0.16)) { step += 1 }
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(LarTheme.brandFill)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(selectedCategories.isEmpty)
-                } else {
-                    Button(appState.autoInstallMissingRuntimes ? "Finish & Install Runtimes" : "Finish") {
-                        finishSetup()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(LarTheme.brandFill)
-                    .keyboardShortcut(.defaultAction)
+                .keyboardShortcut(.cancelAction)
+            }
+            Spacer()
+            HStack(spacing: LarSpacing.related) {
+                ForEach(0..<3, id: \.self) { index in
+                    Circle().fill(index == step ? LarColor.accent : LarColor.track).frame(width: 7, height: 7)
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .accessibilityElement()
+            .accessibilityLabel("Step \(step + 1) of 3")
+            Spacer()
+            Button(step < 2 ? "Continue" : "Done") {
+                if step < 2 { withAnimation(LarMotion.reveal) { step += 1 } } else { finishSetup() }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(LarTheme.brandFill)
+            .keyboardShortcut(.defaultAction)
+            .disabled(step == 0 && selectedCategories.isEmpty)
         }
-        .frame(width: 720, height: 660)
+        .frame(width: 720, height: 600)
         .sheet(isPresented: $showingSteamSheet) {
-            SteamQRSignInSheet(appState: appState) {
-                showingSteamSheet = false
-            }
+            SteamQRSignInSheet(appState: appState) { showingSteamSheet = false }
         }
         .sheet(isPresented: $showingRASheet) {
-            RetroAchievementsSignInSheet(appState: appState) {
-                showingRASheet = false
-            }
+            RetroAchievementsSignInSheet(appState: appState) { showingRASheet = false }
         }
+        .onAppear(perform: readStorageChoice)
     }
 
     private var stepTitle: String {
         switch step {
-        case 0: return "What do you want to play?"
-        case 1: return "Connect Your Libraries"
-        default: return "Display & Storage"
+        case 0: "What do you play?"
+        case 1: "Bring in Your Games"
+        default: "How Games Open"
         }
     }
 
     private var stepSubtitle: String {
         switch step {
-        case 0: return "Select the platforms you play so Lar Games only sets up what you need."
-        case 1: return "Sign in to your accounts and add any local game folders."
-        default: return "Choose your default display mode and where managed emulators are stored."
+        case 0: "Lar Games sets up only what these need."
+        case 1: "Sign in to your accounts and add your game folders. You can do this later too."
+        default: "Everything here can be changed in Settings."
         }
     }
 
-    // MARK: - Step 0: Choose Game Types & Systems
+    // MARK: - What to play
 
     private var chooseSystemsStep: some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 14) {
+        LazyVGrid(
+            columns: Array(repeating: GridItem(.flexible(), spacing: LarSpacing.standard), count: 2),
+            spacing: LarSpacing.standard
+        ) {
             ForEach(SetupPlayCategory.allCases) { category in
                 let isSelected = selectedCategories.contains(category)
                 Button {
-                    if isSelected {
-                        selectedCategories.remove(category)
-                    } else {
-                        selectedCategories.insert(category)
-                    }
+                    if isSelected { selectedCategories.remove(category) } else { selectedCategories.insert(category) }
                 } label: {
-                    HStack(alignment: .top, spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(isSelected ? LarTheme.brandFill : Color.primary.opacity(0.08))
-                                .frame(width: 40, height: 40)
-                            Image(systemName: category.icon)
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(isSelected ? .white : .secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(category.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? accent : .secondary)
-                            }
+                    HStack(spacing: LarSpacing.standard) {
+                        LarIconTile(systemImage: category.icon, tint: isSelected ? LarColor.accent : .secondary, size: 44)
+                        VStack(alignment: .leading, spacing: LarSpacing.hairline) {
+                            Text(category.title).font(.callout.weight(.semibold))
                             Text(category.subtitle)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
+                        Spacer(minLength: 0)
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isSelected ? LarColor.accent : .secondary)
                     }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, minHeight: 86, alignment: .topLeading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isSelected
-                                  ? accent.opacity(colorScheme == .dark ? 0.16 : 0.09)
-                                  : Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.85))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(isSelected ? accent : Color.primary.opacity(0.09), lineWidth: isSelected ? 1.5 : 1)
-                    )
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .larCard(isSelected: isSelected)
+                    .contentShape(.rect(cornerRadius: LarMetrics.cardCornerRadius))
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
     }
 
-    // MARK: - Step 1: Tailored Connect & Folders
+    // MARK: - Accounts and folders
 
     private var connectAndLocateStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        LarRowGroup(dividerInset: 64) {
             if selectedCategories.contains(.steam) {
-                setupCard(
-                    icon: "qrcode.viewfinder",
-                    title: "Steam Library & Achievements",
-                    badge: appState.isSteamConnected ? "Connected (\(appState.steamAccountName ?? "Steam"))" : nil,
-                    description: "Scan a QR code with the Steam Mobile App to browse your games, sync playtime, and track achievements."
+                LarActionRow(
+                    "Steam", detail: "Your games with their playtime and achievements. Scan a code with the Steam app.",
+                    systemImage: "qrcode",
+                    tag: appState.isSteamConnected
+                        ? LarTag(appState.steamAccountName ?? "Signed In", systemImage: "checkmark", tint: LarColor.success)
+                        : nil
                 ) {
                     if appState.isSteamConnected {
-                        Button("Sync Now") {
-                            Task { _ = await appState.syncOwnedSteamGames() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        Button("Sync") { Task { _ = await appState.syncOwnedSteamGames() } }
                     } else {
-                        Button("Sign In with Steam QR…") {
-                            showingSteamSheet = true
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                        .controlSize(.small)
+                        Button("Sign In…") { showingSteamSheet = true }
                     }
                 }
             }
-
             if wantsROMs {
-                let romFolders = appState.folders.filter { $0.kind == .roms }
-                setupCard(
-                    icon: "folder.badge.plus",
-                    title: "ROMs Folder",
-                    badge: romFolders.isEmpty ? nil : "\(romFolders.count) folder\(romFolders.count == 1 ? "" : "s") added",
-                    description: "Choose your ROMs folder. Console subfolders like gba, snes, psx, gc, psp, and switch are detected automatically."
+                let count = appState.folders.count(where: { $0.kind == .roms })
+                LarActionRow(
+                    "Game Folder", detail: "Folders inside it named for a console, like gba, snes or psx, are recognized.",
+                    systemImage: "folder.fill",
+                    tag: count == 0
+                        ? nil : LarTag(count == 1 ? "1 added" : "\(count) added", systemImage: "checkmark", tint: LarColor.success)
                 ) {
-                    Button("Add ROMs Folder…") {
-                        pickFolder(kind: .roms)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(LarTheme.brandFill)
-                    .controlSize(.small)
+                    Button("Add Folder…") { pickFolder(kind: .roms) }
                 }
-
-                setupCard(
-                    icon: "trophy.fill",
-                    title: "RetroAchievements (Optional)",
-                    badge: appState.raSession.map { $0.hasToken ? "Signed in as \($0.username)" : "API key connected (\($0.username))" },
-                    description: "Sign in to earn and track classic console achievements."
+                LarActionRow(
+                    "RetroAchievements", detail: "Optional. Earn achievements in classic games.", systemImage: "trophy.fill",
+                    tag: appState.raSession.map { LarTag($0.username, systemImage: "checkmark", tint: LarColor.success) }
                 ) {
-                    Button(appState.raSession == nil ? "Sign In…" : "Manage…") {
-                        showingRASheet = true
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    Button(appState.raSession == nil ? "Sign In…" : "Manage…") { showingRASheet = true }
                 }
-
-                if appState.hasBundledScreenScraperDevCreds {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Image(systemName: "photo.stack")
-                                .foregroundStyle(accent)
-                            Text("ScreenScraper Box Art (Optional)")
-                                .font(.subheadline.weight(.semibold))
-                            Spacer()
-                            if let user = appState.screenScraperUsername {
-                                Text("Signed in as \(user)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.green)
-                            }
-                        }
-                        Text("Sign in with your ScreenScraper account for retro box art and fanart.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            TextField("Username", text: $ssUsername)
-                                .textFieldStyle(.roundedBorder)
-                                .autocorrectionDisabled(true)
-                                .textContentType(.username)
-                            SecureField("Password", text: $ssPassword)
-                                .textFieldStyle(.roundedBorder)
-                                .textContentType(.password)
-                            Button(isSavingSS ? "Signing In…" : "Sign In") {
-                                Task {
-                                    isSavingSS = true
-                                    let err = await appState.signInScreenScraper(
-                                        username: ssUsername,
-                                        password: ssPassword
-                                    )
-                                    isSavingSS = false
-                                    if let err {
-                                        ssFeedback = err
-                                    } else {
-                                        ssPassword = ""
-                                        ssFeedback = "Signed in to ScreenScraper."
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(isSavingSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
-                        }
-                        if let ssFeedback {
-                            Text(ssFeedback)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(14)
-                    .background(cardBackground)
-                    .overlay(cardBorder)
-                }
+                if appState.hasBundledScreenScraperDevCreds { screenScraper }
             }
-
-            if selectedCategories.contains(.nintendoSwitch) {
-                let switchSummary = appState.runtimeSummaries.first(where: { $0.runnerID == .switchMetal })
-                let switchReady = switchSummary?.status.isReady ?? false
-                let detectedName: String? = switchSummary?.status.resolvedPath.map {
-                    URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-                }
-                let activeSwitchProg = appState.activeRuntimeInstalls[RunnerID.switchMetal.rawValue]
-                VStack(alignment: .leading, spacing: 10) {
-                    setupCard(
-                        icon: "rectangle.on.rectangle.angled",
-                        title: "Nintendo Switch (1 & 2)",
-                        badge: switchReady ? "Ready" : "Installs Automatically",
-                        description: switchReady
-                            ? "\(detectedName ?? "MacGlantine") is ready to launch Switch games."
-                            : "Lar Games will install MacGlantine automatically into your chosen runtime location when you finish setup, or use Ryujinx, Eden, or Sudachi if installed."
-                    ) {
-                        EmptyView()
-                    }
-                    if let activeSwitchProg {
-                        RuntimeProgressInlineView(
-                            progress: activeSwitchProg,
-                            compact: true,
-                            onCancel: {
-                                appState.cancelRuntimeInstall(id: RunnerID.switchMetal.rawValue)
-                            }
-                        )
-                    }
-                }
-            }
-
+            if selectedCategories.contains(.nintendoSwitch) { switchEmulator }
             if selectedCategories.contains(.standaloneMac) {
-                setupCard(
-                    icon: "desktopcomputer",
-                    title: "Standalone macOS Games",
-                    badge: nil,
-                    description: "Add a folder containing macOS .app games."
-                ) {
-                    Button("Add Folder…") {
-                        pickFolder(kind: .standaloneApps)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                LarActionRow("Mac Games", detail: "A folder of games that aren’t from Steam.", systemImage: "desktopcomputer") {
+                    Button("Add Folder…") { pickFolder(kind: .standaloneApps) }
                 }
             }
         }
     }
 
-    // MARK: - Step 2: Display Policy & Automatic Background Runtime Setup
+    private var screenScraper: some View {
+        VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            LarActionRow(
+                "ScreenScraper", detail: ssFeedback ?? "Optional. Finds box art for classic games.",
+                systemImage: "photo.stack.fill",
+                tag: appState.screenScraperUsername.map { LarTag($0, systemImage: "checkmark", tint: LarColor.success) }
+            ) {
+                EmptyView()
+            }
+            HStack(spacing: LarSpacing.related) {
+                TextField("Username", text: $ssUsername).autocorrectionDisabled(true).textContentType(.username)
+                SecureField("Password", text: $ssPassword).textContentType(.password)
+                Button(isSavingSS ? "Signing In…" : "Sign In") {
+                    Task {
+                        isSavingSS = true
+                        let error = await appState.signInScreenScraper(username: ssUsername, password: ssPassword)
+                        isSavingSS = false
+                        if error == nil { ssPassword = "" }
+                        ssFeedback = error ?? "Signed in to ScreenScraper."
+                    }
+                }
+                .disabled(isSavingSS || ssUsername.trimmingCharacters(in: .whitespaces).isEmpty || ssPassword.isEmpty)
+            }
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+            .padding(.leading, 48)
+        }
+    }
+
+    private var switchEmulator: some View {
+        let status = appState.runtimeSummaries.first(where: { $0.runnerID == .switchMetal })?.status
+        let isReady = status?.isReady ?? false
+        let name = status?.resolvedPath.map { URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent }
+        let activeProgress = appState.activeRuntimeInstalls[RunnerID.switchMetal.rawValue]
+        return VStack(alignment: .leading, spacing: LarSpacing.standard) {
+            LarActionRow(
+                "Nintendo Switch (1 & 2)",
+                detail: isReady
+                    ? "\(name ?? "MacGlantine") is ready to launch Switch games."
+                    : "Lar Games installs MacGlantine automatically into your chosen runtime location when you finish setup, or uses Ryujinx, Eden, or Sudachi if installed.",
+                systemImage: "rectangle.on.rectangle.angled",
+                tag: isReady
+                    ? LarTag("Ready", systemImage: "checkmark", tint: LarColor.success)
+                    : LarTag("Installs Automatically", tint: LarColor.accent)
+            ) {
+                EmptyView()
+            }
+            if let activeProgress {
+                RuntimeProgressView(progress: activeProgress) {
+                    appState.cancelRuntimeInstall(id: RunnerID.switchMetal.rawValue)
+                }
+                .padding(.leading, 48)
+            }
+        }
+    }
+
+    // MARK: - Display and storage
 
     private var displayAndFinishStep: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Default Display Mode")
-                    .font(.headline)
-                Text("You can change this anytime in Settings or per game.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(DisplayPolicy.allCases) { policy in
-                    DisplayPolicyPreviewCard(
-                        policy: policy,
-                        isSelected: appState.globalDisplayPolicy == policy
+        VStack(alignment: .leading, spacing: LarSpacing.spacious) {
+            DisplayPolicyPicker(selection: $appState.globalDisplayPolicy)
+            LarRowGroup(dividerInset: 64) {
+                LarActionRow(
+                    "Install What’s Missing", detail: "Gets the emulators and cores your games need in the background.",
+                    systemImage: "arrow.down.circle.fill"
+                ) {
+                    Toggle("Install What’s Missing", isOn: $appState.autoInstallMissingRuntimes)
+                        .toggleStyle(.switch)
+                        .labelsHidden()
+                }
+                VStack(alignment: .leading, spacing: LarSpacing.standard) {
+                    let path = pendingCustomRuntimesPath.flatMap { $0.isEmpty ? nil : $0 }
+                    LarActionRow(
+                        "Keep Emulators On", detail: path ?? "This Mac",
+                        systemImage: path == nil ? "internaldrive.fill" : "externaldrive.fill"
                     ) {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            appState.globalDisplayPolicy = policy
+                        if path != nil {
+                            Button("Use This Mac") {
+                                pendingCustomRuntimesPath = nil
+                                portableScanSummary = nil
+                                portableVolumeWarning = nil
+                            }
                         }
+                        Button("Choose Location…") { pickPortableRuntimesFolder() }
                     }
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-
-            VStack(alignment: .leading, spacing: 10) {
-                let isCustomLocation = pendingCustomRuntimesPath != nil && !(pendingCustomRuntimesPath?.isEmpty ?? true)
-                HStack {
-                    Image(systemName: isCustomLocation ? "folder.fill" : "internaldrive.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Runtime Location")
-                            .font(.subheadline.weight(.semibold))
-                        Text("Store managed emulators and cores on this Mac, or choose another folder such as an external drive.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                }
-
-                HStack(spacing: 10) {
-                    if !isCustomLocation {
-                        Button {
-                            pendingCustomRuntimesPath = nil
-                            portableScanSummary = nil
-                            portableVolumeWarning = nil
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text("This Mac (Default)")
+                    if path != nil {
+                        VStack(alignment: .leading, spacing: LarSpacing.related) {
+                            Toggle("Keep the Save Vault there too", isOn: $alsoMoveSaveVaultToPortable)
+                            if let portableScanSummary { Text(portableScanSummary).foregroundStyle(.secondary) }
+                            if let portableVolumeWarning {
+                                Text(portableVolumeWarning).foregroundStyle(LarColor.warning)
                             }
-                            .font(.callout.weight(.medium))
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-
-                        Button {
-                            pickPortableRuntimesFolder()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "folder.badge.plus")
-                                Text("Choose Location…")
-                            }
-                            .font(.callout.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                    } else {
-                        Button {
-                            pendingCustomRuntimesPath = nil
-                            portableScanSummary = nil
-                            portableVolumeWarning = nil
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "internaldrive")
-                                Text("This Mac (Default)")
-                            }
-                            .font(.callout.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
-                            pickPortableRuntimesFolder()
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text("Change Location…")
-                            }
-                            .font(.callout.weight(.medium))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(LarTheme.brandFill)
-                    }
-                }
-
-                if let customPath = pendingCustomRuntimesPath, !customPath.isEmpty {
-                    Text(customPath)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Toggle("Also store Save Vault in this location", isOn: $alsoMoveSaveVaultToPortable)
                         .font(.caption)
-                }
-                if let portableScanSummary {
-                    Text(portableScanSummary)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(accent)
-                }
-                if let portableVolumeWarning {
-                    Text(portableVolumeWarning)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(cardBackground)
-            .overlay(cardBorder)
-            .onAppear {
-                if !hasInitializedStorageChoice {
-                    hasInitializedStorageChoice = true
-                    pendingCustomRuntimesPath = appState.customRuntimesPath
-                    if let existingPath = appState.customRuntimesPath, !existingPath.isEmpty {
-                        let inspection = appState.inspectPortableFolder(at: URL(fileURLWithPath: existingPath, isDirectory: true))
-                        portableScanSummary = inspection.summaryText
-                        if let vaultPath = appState.customSaveVaultPath {
-                            alsoMoveSaveVaultToPortable = vaultPath.hasPrefix(existingPath)
-                        }
+                        .padding(.leading, 48)
                     }
                 }
             }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Toggle("Automatically install missing emulators and cores", isOn: $appState.autoInstallMissingRuntimes)
-                    .toggleStyle(.switch)
-                Text("Downloads only what's needed for the systems you selected.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(14)
-            .background(cardBackground)
-            .overlay(cardBorder)
         }
     }
 
-    private func setupCard<Trailing: View>(
-        icon: String,
-        title: String,
-        badge: String?,
-        description: String,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: icon)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(accent)
-                .frame(width: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                    if let badge {
-                        Text(badge)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(accent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(accent.opacity(colorScheme == .dark ? 0.20 : 0.12)))
-                    }
-                }
-                Text(description)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 10)
-            trailing()
+    private func readStorageChoice() {
+        guard !hasInitializedStorageChoice else { return }
+        hasInitializedStorageChoice = true
+        pendingCustomRuntimesPath = appState.customRuntimesPath
+        guard let existingPath = appState.customRuntimesPath, !existingPath.isEmpty else { return }
+        portableScanSummary = appState
+            .inspectPortableFolder(at: URL(fileURLWithPath: existingPath, isDirectory: true)).summaryText
+        if let vaultPath = appState.customSaveVaultPath {
+            alsoMoveSaveVaultToPortable = vaultPath.hasPrefix(existingPath)
         }
-        .padding(14)
-        .background(cardBackground)
-        .overlay(cardBorder)
     }
 
     private func pickFolder(kind: LibraryFolderKind) {
@@ -663,15 +412,5 @@ struct SetupAssistantSheet: View {
             }
         }
         onDismiss()
-    }
-
-    private var cardBackground: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.55 : 0.88))
-    }
-
-    private var cardBorder: some View {
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
     }
 }

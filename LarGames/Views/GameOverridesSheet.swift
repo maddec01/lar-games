@@ -7,7 +7,7 @@ import SwiftUI
 /// override + local paths atomically.
 struct GameOverridesSheet: View {
     let libraryGame: LibraryGame
-    let globalDisplayPolicy: DisplayPolicy
+    let defaultDisplayPolicy: DisplayPolicy
     let onSave: (GameOverride, String?, String?, String?) async -> String?
     let onReset: (String?) async -> String?
 
@@ -28,12 +28,12 @@ struct GameOverridesSheet: View {
 
     init(
         libraryGame: LibraryGame,
-        globalDisplayPolicy: DisplayPolicy,
+        defaultDisplayPolicy: DisplayPolicy,
         onSave: @escaping (GameOverride, String?, String?, String?) async -> String?,
         onReset: @escaping (String?) async -> String?
     ) {
         self.libraryGame = libraryGame
-        self.globalDisplayPolicy = globalDisplayPolicy
+        self.defaultDisplayPolicy = defaultDisplayPolicy
         self.onSave = onSave
         self.onReset = onReset
 
@@ -45,7 +45,7 @@ struct GameOverridesSheet: View {
         _useCustomRunner = State(initialValue: ov?.runnerID != nil)
         _runnerID = State(initialValue: ov?.runnerID ?? .nativeMacOS)
         _useCustomDisplayPolicy = State(initialValue: ov?.displayPolicy != nil)
-        _displayPolicy = State(initialValue: ov?.displayPolicy ?? globalDisplayPolicy)
+        _displayPolicy = State(initialValue: ov?.displayPolicy ?? defaultDisplayPolicy)
         _launchArgsText = State(initialValue: (ov?.launchArgs ?? []).joined(separator: "\n"))
         _envVarsText = State(
             initialValue: (ov?.envVars ?? [:])
@@ -63,52 +63,15 @@ struct GameOverridesSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                PlatformGlyphView(system: libraryGame.game.platformSystem, size: 18)
-                    .foregroundStyle(.secondary)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(libraryGame.game.title)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text(libraryGame.game.platformSystem.displayName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Reset to Defaults") {
-                    Task { await performReset() }
-                }
-                .disabled(isSaving)
-                .controlSize(.small)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-
-            Divider()
-
-            if let saveError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text(saveError)
-                        .font(.caption)
-                        .foregroundStyle(.primary)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color.orange.opacity(0.12))
-                Divider()
-            }
-
+        LarSheet("Game Options", subtitle: libraryGame.game.title) {
+            LarPlatformTile(system: libraryGame.game.platformSystem, size: 44)
+        } content: {
             Form {
-                Section("Version & Runner") {
+                if let saveError { LarNotice(.warning, saveError) }
+                Section("How It Runs") {
                     if !libraryGame.game.platformSystem.isEmulated {
                         Picker("Preferred Version", selection: $preferredBuild) {
-                            ForEach(PreferredBuild.allCases) { build in
-                                Text(build.title).tag(build)
-                            }
+                            ForEach(PreferredBuild.allCases) { Text($0.title).tag($0) }
                         }
                         .onChange(of: preferredBuild) { _, newBuild in
                             let inst = libraryGame.installation(for: newBuild)
@@ -116,125 +79,85 @@ struct GameOverridesSheet: View {
                             winePrefixPath = inst?.winePrefixPath ?? ""
                         }
                     }
-
-                    Toggle("Use Custom Runner", isOn: $useCustomRunner)
-                    if useCustomRunner {
-                        Picker("Runner", selection: $runnerID) {
-                            ForEach(RunnerID.allCases) { runner in
-                                Text(runner.displayName).tag(runner)
-                            }
-                        }
+                    Picker("Runs With", selection: runnerChoice) {
+                        Text("Automatic").tag(RunnerID?.none)
+                        Divider()
+                        ForEach(RunnerID.allCases) { Text($0.displayName).tag(RunnerID?.some($0)) }
+                    }
+                    Picker("Display Mode", selection: displayChoice) {
+                        Text("Default (\(defaultDisplayPolicy.title))").tag(DisplayPolicy?.none)
+                        Divider()
+                        ForEach(DisplayPolicy.allCases) { Text($0.title).tag(DisplayPolicy?.some($0)) }
                     }
                 }
-
-                Section("Display Mode") {
-                    Toggle(isOn: $useCustomDisplayPolicy) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Use Custom Display Mode")
-                            Text("Default: \(globalDisplayPolicy.title)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if useCustomDisplayPolicy {
-                        Picker("Display Mode", selection: $displayPolicy) {
-                            ForEach(DisplayPolicy.allCases) { policy in
-                                Text(policy.title).tag(policy)
-                            }
-                        }
-                    }
-                }
-
-                Section("Launch Arguments & Environment") {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Launch Arguments — one per line")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextEditor(text: $launchArgsText)
-                            .font(.system(.caption, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(5)
-                            .frame(height: 58)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                            )
-                    }
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Environment Variables — KEY=VALUE per line")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        TextEditor(text: $envVarsText)
-                            .font(.system(.caption, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(5)
-                            .frame(height: 64)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                            )
-                    }
-                }
-
-                Section("Save Locations") {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Custom Save Locations — one folder per line. Use folders dedicated to this game; restoring a snapshot can remove files added later.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        TextEditor(text: $customSavePathsText)
-                            .font(.system(.caption, design: .monospaced))
-                            .scrollContentBackground(.hidden)
-                            .padding(5)
-                            .frame(height: 56)
-                            .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
-                            )
-                    }
-                }
-
+                editorSection(
+                    "Save Folders", text: $customSavePathsText,
+                    note: "One folder per line, for a game that saves somewhere Lar Games doesn’t know. Use folders only this game saves in, as restoring a snapshot can remove files added later."
+                )
+                editorSection("Launch Arguments", text: $launchArgsText, note: "One per line.")
+                editorSection("Environment Variables", text: $envVarsText, note: "KEY=VALUE, one per line.")
                 if let target = targetInstallation {
-                    Section("Local Paths (This Mac Only)") {
-                        TextField("Custom Executable Path", text: $customExecutablePath)
+                    Section {
+                        TextField("Program", text: $customExecutablePath, prompt: Text("Automatic"))
                         if target.buildVariant == .windows {
-                            TextField("Custom Wine Prefix Path", text: $winePrefixPath)
+                            TextField("Wine Prefix", text: $winePrefixPath, prompt: Text("Automatic"))
                         }
+                    } header: {
+                        Text("Paths")
+                    } footer: {
+                        Text("These stay on this Mac.")
                     }
                 }
             }
             .formStyle(.grouped)
-
-            Divider()
-
-            HStack(spacing: 10) {
-                if isSaving {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .disabled(isSaving)
-                    .keyboardShortcut(.cancelAction)
-                Button("Save") {
-                    Task { await performSave() }
-                }
+            .scrollContentBackground(.hidden)
+        } footer: {
+            Button("Reset to Defaults") { Task { await performReset() } }
+                .disabled(isSaving)
+            Spacer()
+            if isSaving { ProgressView().controlSize(.small) }
+            Button("Cancel") { dismiss() }
+                .disabled(isSaving)
+                .keyboardShortcut(.cancelAction)
+            Button("Save") { Task { await performSave() } }
                 .buttonStyle(.borderedProminent)
                 .tint(LarTheme.brandFill)
                 .disabled(isSaving)
                 .keyboardShortcut(.defaultAction)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
         }
         .frame(width: 560, height: 640)
+    }
+
+    private var runnerChoice: Binding<RunnerID?> {
+        Binding {
+            useCustomRunner ? runnerID : nil
+        } set: { choice in
+            useCustomRunner = choice != nil
+            if let choice { runnerID = choice }
+        }
+    }
+
+    private var displayChoice: Binding<DisplayPolicy?> {
+        Binding {
+            useCustomDisplayPolicy ? displayPolicy : nil
+        } set: { choice in
+            useCustomDisplayPolicy = choice != nil
+            if let choice { displayPolicy = choice }
+        }
+    }
+
+    private func editorSection(_ title: String, text: Binding<String>, note: String) -> some View {
+        Section {
+            TextEditor(text: text)
+                .font(.callout.monospaced())
+                .scrollContentBackground(.hidden)
+                .frame(height: 56)
+                .accessibilityLabel(title)
+        } header: {
+            Text(title)
+        } footer: {
+            Text(note)
+        }
     }
 
     private func performSave() async {
