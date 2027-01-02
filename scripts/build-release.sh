@@ -176,7 +176,7 @@ if [[ -n "${SCREENSCRAPER_DEV_ID:-}" && -n "${SCREENSCRAPER_DEV_PASSWORD:-}" ]];
   /usr/bin/plutil -replace ScreenScraperDevID -string "$SCREENSCRAPER_DEV_ID" "$STAGE_APP/Contents/Info.plist"
   /usr/bin/plutil -replace ScreenScraperDevPassword -string "$SCREENSCRAPER_DEV_PASSWORD" "$STAGE_APP/Contents/Info.plist"
 elif [[ "$UNSIGNED" -eq 0 ]]; then
-  echo "build-release: WARNING — SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are unset; ScreenScraper username/password sign-in will require custom developer keys in this build." >&2
+  echo "build-release: WARNING — SCREENSCRAPER_DEV_ID / SCREENSCRAPER_DEV_PASSWORD are unset; ScreenScraper sign-in will be unavailable in this build." >&2
 fi
 
 # GitHub's "latest" URL excludes prereleases. Nightlies follow the rolling feed.

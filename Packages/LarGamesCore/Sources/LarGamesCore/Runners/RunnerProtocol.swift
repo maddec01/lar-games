@@ -1,6 +1,6 @@
 import Foundation
 
-/// Isolation classification for save roots (shared by PR 4 Runner declarations and PR 5 Save Vault).
+/// Isolation classification for save roots shared by runners and Save Vault.
 public enum SaveIsolationMode: String, Codable, Sendable, Equatable {
     case gameScoped = "game_scoped"
     case sharedDirectory = "shared_directory"

@@ -2,66 +2,74 @@
 
 All your games, native on Mac.
 
-## Product Goals
-- One native Apple silicon macOS app for native macOS Steam games, Windows Steam games, standalone macOS apps, and console/handheld emulators.
-- Zero-friction onboarding & sign-in: guided Setup Assistant tailored to the game types, systems, and unified **App Storage Location** (**This Mac** or a custom folder/external SSD where everything Lar Games downloads or manages — runtimes, RetroArch cores, isolated emulator configs & saves, Save Vault, Windows prefixes, managed Windows Steam games, and artwork cache — lives cleanly together so the Mac keeps a minimal footprint and switching or removing runtimes leaves zero clutter behind), native **Steam QR Code** sign-in (`IAuthenticationService` using `MobileApp` tokens for reliable silent refresh and `IPlayerService/GetGameAchievements` + `GetUserAchievements` for Steam Achievements), **RetroAchievements** username + password sign-in (works with `cheevos_token` alone for both achievements and media, filtering synthetic `CLIENT_WARNING_ID` entries, no Web API key required), and **ScreenScraper** username + password sign-in (build-injected developer credentials in signed CI releases; never exposes developer key UI to end users).
-- Opt-in, Apple Silicon native emulator suggestions, verified in-app installation & modular post-install configuration: Lar Games never bundles or automatically installs emulators in the background. Instead, every supported console presents curated third-party **Apple Silicon native (`arm64` / Universal)** emulator options (excluding Rosetta 2 builds) with one clearly marked **Recommended** — for example, **MacGlantine** (Switch 1 & 2, Recommended) alongside **Ryubing** (Switch 1), **Lichii**, and **Eglantine**; **Azahar** (Recommended), **Panda3DS**, and **RetroArch** for 3DS; **ARMSX2** (Recommended) and **Play!** for PS2; **RPCS3** for PS3; **Vita3K** for PS Vita; **Cemu** for Wii U; **xemu** for Xbox; **Dolphin** and **RetroArch** for GameCube & Wii; **PPSSPP** and **RetroArch** for PSP; **DuckStation**, **RetroArch**, and **ares** for PlayStation; **Flycast** and **RetroArch** for Dreamcast; **melonDS** and **RetroArch** for DS; **SameBoy**, **mGBA**, **RetroArch**, **ares**, and **Mesen** for handheld and retro consoles. Users choose their preferred emulator per console or per game; launching a game whose chosen emulator or RetroArch core isn't installed yet opens an integrated, controller-accessible **Choose an Emulator / Preparing to Play** sheet where the user picks an option and clicks **Install and Play** to download, verify, install, and automatically configure it right inside the app with live download/verification/install/configuration progress (speed, ETA, Safari-style toolbar Downloads popover, and full cancellation), zero external popups (`hdiutil -nobrowse -noverify -noautoopen`, anti-popup RetroArch/Dolphin/PPSSPP/Ryubing/xemu settings), and pin-safe **Uninstall** (with optional full managed-data removal), **Roll Back**, and download-first atomic **Reinstall** of Lar-managed runtimes (never touching user `/Applications`). Every runtime row in **Runtimes & Updates** exposes expandable **Configuration Details** showing its storage isolation mode, applied graphics/display/save settings, which app settings influence them, managed config file paths, and a one-click **Reapply Config** action; changing **Settings → Storage**, Display Mode, Arrange Game Windows, or RetroAchievements Hardcore automatically refreshes managed runtime configs. Also auto-detects already-installed Apple Silicon emulators in `/Applications` and `~/Applications`, and manages non-emulator PC tooling (`Windows Runtime (Protium)` and `Windows Steam Downloader`).
-- Never modifies macOS Steam's `config.vdf` or reverse-engineers its binary AppInfo cache.
-- Unified playtime tracking (excluding Mac sleep, with pre-dispatch launch intent, bundle + executable-path Steam handoff tracking with launcher-exit reattachment, monotonic non-double-counted Steam playtime baselines + `rtime_last_played` persistence, and live-process reattachment across app restarts), unified achievements hub (**Games** completion overview + **Activity** feed across Steam & RetroAchievements including Hardcore mode, strict account isolation across all shelves and Couch Mode, surfaced in Game Details and as a Lar Video–style punched-slot progress bar on game thumbnails), exact **Runs With** transparency and a per-game display mode in Game Details, dedicated **All Systems** and **Steam** pages with plain-English Mac vs. Windows install cards, and **Save Vault** (Ludusavi filesystem manifests + emulator saves) — all local-first and architected for future Lar Account / Lar Server sync.
-- Consistent Display Mode across every runner with interactive visual previews in the same searchable Settings window as Lar Music and Lar Video, live-verified RetroArch borderless below-menu-bar presentation, PPSSPP `--appendconfig=<path>` sizing (1.19+/2.x compatible), and Dolphin `RenderToMain=False` window geometry.
-- Full gamepad support (DualSense, Xbox, Nintendo) in the window and in **Couch Mode**.
+## Goals
 
-## Window and Couch Mode
-- The sidebar is the floating glass pane of Lar Music and Lar Video: **Search** and **Home**, then **Library** (All Games, Recently Played, Favorites, Steam, Achievements), **Manage** (Save Vault, Runtimes & Updates) and **Systems**, which comes last and folds as it grows with the library. What the app is doing in the background shows above the account at its foot, which opens Settings (also ⌘,); an install there opens its sheet again, as it may be waiting for a code to be scanned. One game installs at a time. Beside a game's page, which is dark in every appearance, the sidebar is dark too.
-- Every page is reachable by keyboard: ⌘1–⌘9 for the sidebar's pages, ⌘F to search games and systems, ⌘[ to go back, ⇧⌘F for Couch Mode.
-- A game's page puts its key art, play state and main action first, then playtime, achievements and saves, then what it runs with and where it is installed.
-- **Couch Mode** covers the window, hides its chrome, and is driven by a controller or the keyboard. Sheets it opens, such as an install's, take the keyboard or mouse. Tabs for Home, All Games, Favorites and each system hold shelves of covers under the art and facts of the game in focus. Lists fill each row to the window's width. A game opens onto its own page with Play, Favorite, display mode and Achievements, and panels for achievements, activity, runtime health and saves; on a short window the art gives way first, then the panels. Holding a direction repeats it; anything that acts on a game takes a press of its own. The hints at the foot use the connected controller's own symbols.
+- One lightweight, native Apple silicon macOS app (SwiftUI + AppKit, zero Electron/webviews, zero idle polling) for native macOS Steam games, Windows Steam games, standalone macOS apps, and console/handheld emulators.
+- Zero Steam hacks: read local Steam libraries read-only and never modify macOS Steam's `config.vdf` or reverse-engineer its binary AppInfo cache.
+- Local-first storage that stays on the user's Mac (or a chosen external SSD), structured for future Lar Account / Lar Server sync.
 
-## Display Modes
-1. **Desktop Window** — Standard resizable macOS window with title bar and macOS window controls.
-2. **Fullscreen + Menu Bar** — The game fills the screen below the macOS menu bar with no title bar or window border, so Control Center, the clock, and menus stay reachable.
-3. **Couch Fullscreen** — Fullscreen with no menu bar. On a MacBook, the picture sits below the camera.
-4. **Entire Screen** — Covers the whole display, including the area beside the camera. This is up to each game: PPSSPP, borderless Windows games, and some Mac games support it; the rest open in fullscreen just below the camera and are labeled **May Vary**.
+## Onboarding, Accounts & Storage
 
-Settings displays interactive visual mockups illustrating each display mode on a Mac display. Individual games may override the global mode inside **Game Options**, and each game's detail view transparently displays if a runner falls back to an approximate mode.
+- **Setup Assistant** tailors first-run setup to the user's game types, systems, and **App Storage Location**.
+- **App Storage Location** (**This Mac** or a custom folder/external SSD) holds everything Lar Games downloads or manages: runtimes, RetroArch cores, isolated emulator configs and saves, Save Vault, Windows prefixes, Lar-managed Windows Steam games, and artwork cache. Changing locations copies Save Vault (when following App Storage) and custom artwork overrides, switches active paths live, and offers a confirmed switch-without-copying path if a previous external drive is permanently gone.
+- **Steam sign-in:** native Steam Mobile App QR code sign-in (with automatic token refresh) or optional Steam Web API key.
+- **RetroAchievements:** username + password sign-in exchanged once for a session token (raw password discarded; works without a Web API key).
+- **ScreenScraper:** optional username + password sign-in in signed releases with build-injected developer credentials (hidden when developer credentials are absent; never exposes developer key fields to end users).
 
-### Opening and closing games
-- **Launch screen** (on by default): pressing Play turns Lar Games' own window into the game's artwork until the game's window is ready. The game then takes over directly, with no window of Lar Games' in between, and quitting returns to the library. Esc or controller B goes back to the library at any time, and a slow start offers **Show Steam** and **Back to Library**.
-- From a fullscreen library or fullscreen Couch Mode the same screen covers the display, so the desktop never shows on the way to the game or back. A black surround sits behind games that cannot fill the screen.
-- **Arrange game windows** (on by default): Lar Games brings Mac games, Windows games, and emulators to the chosen mode through macOS Accessibility. Permission is asked for once, before the first game that needs it, and everything else works without it. Games keep control of their own resolution and graphics settings.
-- A message box that opens before the game comes to the front of the launch screen, so it can be answered.
-- A game that closes before showing a window is reported in Lar Games.
-- Steam starts with its own `-silent` option and stays in the background. Its settings and files are never changed.
-- **Couch Mode** can open at launch and can use fullscreen. Both are off by default.
+## Window, Navigation & Couch Mode
 
-## Game & Console Artwork
-- Every game has four distinct artwork slots: `cover` (grid), `hero` (detail & Couch backdrop), `logo` (transparent overlay), and `icon` (compact rows / macOS apps), plus a per-game **Change Artwork** picker for candidate browsing, re-scraping, and custom local image overrides.
-- Users can switch grid layout in Settings → Appearance, or from the grid's own filter menu, between **Adaptive Shelf** (default — equal-row-height shelf preserving each cover's natural box proportions without cropping) and **Uniform 2:3 Posters** (consistent poster frames with fitted blurred backdrops for mismatched art).
-- Settings → Artwork lets users enable/disable and prioritize artwork providers: zero-login local sources (Steam librarycache/custom grid, ROM sidecars, embedded ROM art, macOS `.icns`), Steam, Libretro Thumbnails, and RetroAchievements media by default, plus optional Keychain-authenticated SteamGridDB, ScreenScraper, and IGDB providers.
-- Ships clean Lar-styled minimalist monochrome/tinted vector console glyphs (no trademarked logos committed in the public repo), optional local custom console art packs, procedural fallback cover cards, and a strictly local bounded `CGImageSource`-downsampled disk + `NSCache` memory cache.
+- Floating glass sidebar matching Lar Music and Lar Video: **Search** and **Home**, **Library** (All Games, Recently Played, Favorites, Steam, Achievements), **Manage** (Save Vault, Runtimes & Updates), and a collapsible **Systems** section. Background activity sits above the account footer, which opens Settings (⌘,); clicking an active install reopens its sheet. One game installs at a time. Beside a game's detail page (dark in every appearance), the sidebar is dark too.
+- Keyboard shortcuts: ⌘1–⌘9 for sidebar pages, ⌘F to search, ⌘[ to go back, ⌘R to rescan the library, ⇧⌘F for Couch Mode.
+- A game's page puts key art, play state, and primary action first, then playtime, achievements, and saves, then **Runs With** (runner, build variant, display mode, custom options) and install path.
+- **Couch Mode** fills the window (and can optionally launch at startup or use fullscreen — both off by default), hides window chrome, and is driven by controller (DualSense, Xbox, Nintendo) or keyboard with prompts matching the connected controller. Holding a direction repeats; game actions require a distinct press. Tabs cover Home, All Games, Favorites, and each system; opening a game shows its own detail page with Play, Favorite, Display Mode, Achievements, activity, runtime health, and saves.
+
+## Display Modes & Launch Screen
+
+1. **Desktop Window** — standard resizable macOS window with title bar and window controls.
+2. **Fullscreen + Menu Bar** — fills the screen below the macOS menu bar with no title bar so system menus stay reachable.
+3. **Couch Fullscreen** — fullscreen with no menu bar (sits below the camera housing on MacBooks).
+4. **Entire Screen** — covers the whole display including beside the camera where supported.
+
+Settings shows interactive previews of all four modes. Individual games can override the global mode in **Game Options**, and Game Details shows an inline note where applicable when a runner approximates the selected mode.
+
+- **Launch screen** (on by default): pressing Play turns the app window into the game's artwork until the game's window is ready, then hands focus directly to the game and returns to the library on exit. From fullscreen library or Couch Mode, it covers the display with a black surround behind games that cannot fill the screen. Esc or controller B returns to the library; a slow start offers **Show Steam** and **Back to Library** (or **Show Desktop** in the fullscreen backdrop). Message boxes that appear before the game are brought forward; games that exit before showing a window are reported.
+- **Arrange game windows** (on by default): uses macOS Accessibility (requested once before the first game that needs it) to place games in the chosen display mode without changing their internal resolution or graphics settings.
+- Steam starts with `-silent` and stays in the background.
+
+## Emulators & Runtimes
+
+- Emulators are strictly opt-in and never bundled or installed silently. Every supported console presents curated native Apple Silicon (`arm64` / Universal, zero Rosetta) options with one marked **Recommended**, plus auto-detection of copies in `/Applications` and `~/Applications`.
+- Launching a game whose chosen emulator or RetroArch core is missing opens an integrated, controller-accessible **Choose an Emulator / Preparing to Play** sheet with live download, verification, install, and configuration progress (speed, ETA, sidebar Downloads popover, and full cancellation).
+- Managed runtimes and emulators require an upstream authenticity check (Developer ID Team signature + Apple FEX entitlements — plus GitHub SHA-256 when published — for Protium; Developer ID Team signature for RetroArch and Dolphin; GitHub Release SHA-256 digest for standalone emulators, falling back to an official releases link when no digest is published; GitHub Release or pinned SHA-256 for DepotDownloader, selecting a verifiable release or reporting failure) and verify archives against path/symlink escapes.
+- **Runtimes & Updates** supports pin-safe **Uninstall** (with optional managed-data removal, never touching `/Applications`), **Roll Back**, atomic **Reinstall**, and expandable **Configuration Details** per runtime showing storage isolation mode, applied settings, influencing app settings, managed config files, and **Reapply Config**. Changing **Settings → Storage**, Display Mode, or Arrange Game Windows refreshes managed configs automatically (RetroAchievements Hardcore is applied per session in RetroArch's ephemeral launch config).
 
 ## Game Options
-- Default experience is clutter-free: runners supply sensible defaults (macOS build first when available, `WINEMSYNC=1` on Windows Proton/FEX, and recommended Apple Silicon emulators) with no per-game compatibility database to maintain.
-- Power users can open **Game Options** from any game's detail view to override:
-  - Build variant (Native macOS vs. Windows build)
-  - Runner selection
-  - Display policy
-  - Custom launch arguments and allowlisted environment variables (strict exact-key allowlist; runner-owned isolation variables are always applied last and cannot be overridden)
-  - Custom save paths (and local-only Wine prefix / executable path overrides)
-- When a game has custom launch arguments or environment variables set, **Runs With** in Game Details surfaces them with a direct **Edit…** shortcut so active overrides stay transparent.
 
-## Security, Privacy & Safe Save Restore
-- Credentials live in macOS Data Protection Keychain (`works.lar.games`, enabled by the embedded Developer ID provisioning profile with `keychain-access-groups` — zero `SecurityAgent` password prompts across launches or Sparkle updates), falling back on unsigned local builds to an app-private AES-256-GCM encrypted vault (`~/Library/Application Support/Lar Games/Auth/vault.enc`, `0600` inside `0700`, never touching legacy Login Keychain). RetroAchievements passwords are exchanged once for `cheevos_token` and discarded. When launching RetroArch with RetroAchievements, `cheevos_username` and `cheevos_token` (never raw password) are placed in an isolated per-session `0700` directory (`RunTmp/<sessionId>/retroarch.cfg`, `0600`) with `config_save_on_exit = "false"` and `rgui_config_directory` redirected inside the session directory — recursively deleted on exit and swept on startup, leaving the user's real `retroarch.cfg` and config directories untouched even on manual Save Current Configuration or Save New Configuration.
-- Managed runtime downloads require an independently trusted authenticity anchor before activation: Developer ID Team signature + Apple entitlement verification (`Protium` Team `922Z3D8FB9` + `com.apple.developer.cross-architecture-support` & `com.apple.security.custom-x18-abi-toggle` + GitHub SHA-256 `digest` when published), Developer ID Team signature verification (`RetroArch` Team `UK699V5ZS8`, `Dolphin` Team `97835T4369`), GitHub Releases official SHA-256 asset `digest` (for user-chosen Apple Silicon emulators such as `PPSSPP`, `MacGlantine`, `Lichii`, `Eglantine`, `Azahar`, `Panda3DS`, `melonDS`, `Cemu`, `DuckStation`, `ARMSX2`, `Play!`, `RPCS3`, `Vita3K`, `xemu`, `Flycast`, `mGBA`, `SameBoy`, `ares`, and `Mesen`, rejecting any x86_64/Intel-only assets and falling back to official release links when no SHA-256 digest is published), or pinned SHA-256 digests (`DepotDownloader`). All archives and mounted DMG bundles are verified against path traversal, hardlinks, and multi-hop symlink escapes before promotion, and bounded by strict HTTPS host allowlisting and streaming download size caps. Nightly arm64 libretro cores from `buildbot.libretro.com` do not publish upstream hashes or Developer ID signatures; Lar Games confines them via strict HTTPS host allowlisting, download size cap, and `extractArchiveSafely` pre-extraction validation.
-- Save Vault restores acquire both per-game and shared-container locks, skip unavailable snapshot roots, verify every target root is mounted with a non-nil `volumeUUID` bound via open directory descriptors during apply/rollback and verify every blob passes SHA-256 locally, store a strictly local `preRestore` safety backup and exact write-set journal with a durable `fsync` commit point (`applying` -> `promotingPreRestore`) so startup recovery never rolls back a committed restore, and promote `preRestore` (including `createdPaths` for clean shared-root undo) into the vault before marking `committed` and deleting staging.
-- SQLite stays strictly local; only immutable Save Vault blobs and snapshot manifests may be placed in iCloud Drive or a custom sync folder.
+- Sensible defaults out of the box (macOS build first when available, recommended Apple Silicon emulators, no bundled per-game compatibility database).
+- **Game Options** lets power users override build variant (macOS vs. Windows), runner, display mode, custom launch arguments, allowlisted environment variables (strict exact-key allowlist; runner isolation variables always win), and local save/prefix/executable paths.
+- Active custom arguments or environment variables appear under **Runs With** in Game Details with a direct **Edit…** shortcut.
 
-## Lightness Budget
-Measure and record in PRs:
-- Native SwiftUI + AppKit (zero webviews/Electron).
-- Zero Lar-owned polling loops and negligible quiescent CPU (~0%) while idle (including any Lar-owned helpers), with wakeups limited to configurable Sparkle 2 automatic update checks (enabled by default in signed builds, toggleable in Settings) and launch/user-triggered dependency checks.
-- Minimal dependencies: Sparkle 2 for app updates; Apple system frameworks for everything else.
+## Playtime, Achievements & Save Vault
 
-## Distribution & Updates
-- Apple silicon (`arm64`), non-sandboxed Developer ID + Hardened Runtime, minimum macOS 26 (Windows ARM64 FEX runtime requires macOS 27+).
-- Sparkle 2 automatic updates verifying EdDSA archive signatures against embedded `SUPublicEDKey` over HTTPS GitHub Releases. Manual `Release` workflow (`nightly` from CI-green `main`, `stable` rebuilding latest nightly) matching `lar-awake`.
+- **Playtime:** unified tracking across native, Windows, and emulated launches excluding Mac sleep, surviving app restarts and Steam handoffs without double-counting.
+- **Achievements:** unified **Games** completion overview and **Activity** feed across Steam and RetroAchievements (with separate Softcore/Hardcore tracking, strict per-account isolation, Game Details view, and punched-slot thumbnail progress bars).
+- **Save Vault:** automatic post-exit snapshots (plus manual snapshots) for isolated Windows prefixes, emulators with a known save folder (such as RetroArch, Dolphin, PPSSPP, DuckStation, and RPCS3), and known Mac titles — plus any custom save folders added in **Game Options** (needed for standalone Mac apps and emulators without a default save folder, such as MacGlantine, melonDS, and SameBoy). Supports timestamped history, crash-safe multi-root restore and undo (with confirmation), unavailable-volume protection (never misreading unmounted drives as deleted saves), and optional iCloud Drive or custom sync folder for immutable blobs and manifests.
+
+## Game & Console Artwork
+
+- Four independent slots per game (`cover`, `hero`, `logo`, `icon`) with a per-game **Change Artwork** picker for candidate browsing, re-scraping, and custom local image overrides.
+- Grid layout switches between **Adaptive Shelf** (default, preserving natural box proportions) and **Uniform 2:3 Posters** in Settings → Appearance or the grid filter menu.
+- Configurable provider order in Settings → Artwork: local sources, Steam, Libretro Thumbnails, and RetroAchievements media by default, plus optional Keychain-authenticated SteamGridDB, ScreenScraper, and IGDB.
+- Ships clean Lar-styled vector console glyphs (no trademarked logos), optional local custom console art packs, procedural fallback sleeves, and a strictly local bounded disk + memory cache.
+
+## Privacy & Security
+
+- Signed builds with an embedded provisioning profile store credentials in macOS Data Protection Keychain (`works.lar.games`); other builds fall back to an app-private AES-256-GCM encrypted vault (never prompting via legacy Login Keychain).
+- RetroArch receives `cheevos_username` and `cheevos_token` only via an isolated per-session `0600` config with `config_save_on_exit = "false"`, deleted on exit so the user's real `retroarch.cfg` stays untouched.
+- SQLite stays strictly local; only immutable Save Vault blobs and manifests may live in a sync folder.
+
+## Lightness Budget & Distribution
+
+- Native SwiftUI + AppKit with minimal dependencies (Sparkle 2 for app updates; Apple frameworks for everything else) and ~0% quiescent CPU with zero Lar-owned idle polling.
+- Apple silicon (`arm64`), non-sandboxed Developer ID + Hardened Runtime, macOS 26+ (macOS 27+ for Windows ARM64 FEX runtime).
+- Sparkle 2 automatic update checks with EdDSA signature verification over GitHub Releases (`nightly` from CI-green `main`, `stable` rebuilding latest nightly).

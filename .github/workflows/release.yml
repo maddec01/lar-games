@@ -203,7 +203,7 @@ jobs:
                     fi
                   done
                   if [ "$missing" -ne 0 ]; then
-                    echo "::error::Run bash scripts/release-secrets.sh to set them."
+                    echo "::error::Configure the missing secrets and variables in the GitHub release environment."
                     exit 1
                   fi
                   if [ -z "${SCREENSCRAPER_DEV_ID:-}" ] || [ -z "${SCREENSCRAPER_DEV_PASSWORD:-}" ]; then
