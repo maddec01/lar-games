@@ -9,7 +9,6 @@ public struct PPSSPPRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let paths: LarGamesPaths
-    private let profileStore: CompatibilityProfileStore
     private let explicitSaveRoot: URL?
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
     private let configurator = PPSSPPConfigurator()
@@ -17,13 +16,11 @@ public struct PPSSPPRunner: GameRunner, Sendable {
     public init(
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         ppssppSaveRoot: URL? = nil,
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay }
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
-        self.profileStore = profileStore
         self.explicitSaveRoot = ppssppSaveRoot
         self.screenMetricsProvider = screenMetricsProvider
     }
@@ -70,7 +67,6 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -111,7 +107,6 @@ public struct PPSSPPRunner: GameRunner, Sendable {
             screenMetrics: liveMetrics
         )
 
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         let launchCfg = configurator.launchConfiguration(
             settings: appSettings,
@@ -122,7 +117,6 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         var runnerOwned: [String: String] = ["LAR_SESSION_ID": sessionID]
         runnerOwned.merge(launchCfg.environment) { _, new in new }
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwned
         )
@@ -175,7 +169,7 @@ public struct PPSSPPRunner: GameRunner, Sendable {
         }
 
         arguments.append(contentsOf: ["--appendconfig=\(appendConfigURL.path)", romURL.path])
-        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        arguments.append(contentsOf: override?.launchArgs ?? [])
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)

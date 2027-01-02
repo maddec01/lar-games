@@ -95,20 +95,4 @@ public enum ExecutableResolver: Sendable {
             }
             .map(\.path)
     }
-
-    /// Resolves a relative compatibility-profile `launchTarget` strictly within `installPath`,
-    /// rejecting absolute paths and `..` escapes.
-    public static func resolveContainedProfileTarget(_ relativeTarget: String, inside installPath: String) throws -> String {
-        guard !relativeTarget.hasPrefix("/") else {
-            throw RunnerError.missingExecutable("Couldn't locate a valid executable for this game.")
-        }
-        let canonicalRoot = URL(fileURLWithPath: installPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
-        let rootPrefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
-        let candidate = canonicalRoot.appendingPathComponent(relativeTarget).standardizedFileURL
-        let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
-        guard candidate.path.hasPrefix(rootPrefix), resolvedCandidate.path.hasPrefix(rootPrefix) else {
-            throw RunnerError.missingExecutable("Couldn't locate a valid executable for this game.")
-        }
-        return candidate.path
-    }
 }

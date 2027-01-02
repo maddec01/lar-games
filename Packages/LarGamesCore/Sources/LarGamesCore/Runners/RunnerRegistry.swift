@@ -3,24 +3,21 @@ import Foundation
 /// Central registry assembling all `GameRunner` implementations and resolving which runner handles a game.
 public struct RunnerRegistry: Sendable {
     private let runners: [RunnerID: any GameRunner]
-    private let profileStore: CompatibilityProfileStore
 
     public init(
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
         hostCapabilities: HostCapabilities = .current,
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay },
         windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
-        self.profileStore = profileStore
         let specialized: [any GameRunner] = [
-            NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities, profileStore: profileStore),
-            WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore),
-            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
-            PPSSPPRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider),
-            DolphinRunner(runtimeManager: runtimeManager, paths: paths, profileStore: profileStore, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
-            SwitchRunner(runtimeManager: runtimeManager, profileStore: profileStore, windowControlProvider: windowControlProvider),
+            NativeMacOSRunner(runtimeManager: runtimeManager, paths: paths, hostCapabilities: hostCapabilities),
+            WindowsProtonRunner(runtimeManager: runtimeManager, paths: paths),
+            RetroArchRunner(runtimeManager: runtimeManager, paths: paths, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
+            PPSSPPRunner(runtimeManager: runtimeManager, paths: paths, screenMetricsProvider: screenMetricsProvider),
+            DolphinRunner(runtimeManager: runtimeManager, paths: paths, screenMetricsProvider: screenMetricsProvider, windowControlProvider: windowControlProvider),
+            SwitchRunner(runtimeManager: runtimeManager, windowControlProvider: windowControlProvider),
         ]
         let specializedIDs = Set(specialized.map(\.id))
         let standalone: [any GameRunner] = EmulatorSuggestionCatalog.allSuggestions
@@ -30,7 +27,6 @@ public struct RunnerRegistry: Sendable {
                     suggestion: $0,
                     runtimeManager: runtimeManager,
                     paths: paths,
-                    profileStore: profileStore,
                     windowControlProvider: windowControlProvider
                 )
             }
@@ -41,12 +37,11 @@ public struct RunnerRegistry: Sendable {
         runners[id]
     }
 
-    /// Resolves the appropriate runner for a logical game + selected installation + optional profile/override/system preference.
+    /// Resolves the appropriate runner for a logical game + selected installation + optional override/system preference.
     public func resolveRunner(
         for game: GameRecord,
         installation: GameInstallation?,
         override: GameOverride?,
-        profile: CompatibilityProfile? = nil,
         preferredSystemRunnerID: RunnerID? = nil
     ) -> (any GameRunner)? {
         if let explicitID = override?.runnerID, let explicit = runners[explicitID] {
@@ -58,10 +53,6 @@ public struct RunnerRegistry: Sendable {
             case .windows: return runners[.windowsProton]
             case .rom: break
             }
-        }
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
-        if let profileRunnerID = effectiveProfile?.runnerID, let profRunner = runners[profileRunnerID] {
-            return profRunner
         }
         if let preferredSystemRunnerID,
            EmulatorSuggestionCatalog.isSupported(preferredSystemRunnerID, for: game.platformSystem),

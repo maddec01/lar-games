@@ -318,7 +318,7 @@ struct RuntimeConfigurationTests {
         let gcInst = GameInstallation(gameID: gcGame.id, buildVariant: .rom, installOwner: .user, installPath: romFile.path)
         let dolphinRunner = DolphinRunner(runtimeManager: rtManager, paths: paths)
         let unmanagedPlan = try await dolphinRunner.prepareLaunch(
-            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
         )
         if case let .spawnProcess(_, args, _, _) = unmanagedPlan.action {
             #expect(!args.contains("-u"))
@@ -334,7 +334,7 @@ struct RuntimeConfigurationTests {
             context: RuntimeInstallContext(source: .managed)
         )
         let stillUnmanagedPlan = try await dolphinRunner.prepareLaunch(
-            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
         )
         if case let .spawnProcess(_, args, _, _) = stillUnmanagedPlan.action {
             #expect(!args.contains("-u"))
@@ -348,7 +348,7 @@ struct RuntimeConfigurationTests {
             context: RuntimeInstallContext(source: .systemApplication)
         )
         let configuredPlan = try await dolphinRunner.prepareLaunch(
-            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+            game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
         )
         if case let .spawnProcess(_, args, _, _) = configuredPlan.action {
             #expect(args.contains("-u"))
@@ -387,7 +387,7 @@ struct RuntimeConfigurationTests {
         let gbaInst = GameInstallation(gameID: gbaGame.id, buildVariant: .rom, installOwner: .user, installPath: romFile.path)
         let raRunner = RetroArchRunner(runtimeManager: rtManager, paths: paths)
         let raPlan = try await raRunner.prepareLaunch(
-            game: gbaGame, installation: gbaInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+            game: gbaGame, installation: gbaInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
         )
         #expect(raPlan.protectedSaveRoots.contains(RetroArchConfigurator().savesDirectory(for: paths).path))
         if let ephem = raPlan.ephemeralSessionDirectory {
@@ -416,7 +416,7 @@ struct RuntimeConfigurationTests {
         try FileManager.default.createSymbolicLink(at: dolphinGCDir, withDestinationURL: outsideEscape)
         await #expect(throws: RunnerError.self) {
             _ = try await dolphinRunner.prepareLaunch(
-                game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+                game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
             )
         }
         let escapedSavePlan = await resolver.resolve(for: gcGame, installation: gcInst, override: nil, preferredSystemRunnerID: .dolphin)
@@ -431,7 +431,7 @@ struct RuntimeConfigurationTests {
         let offlineDolphin = DolphinRunner(runtimeManager: offlineRT, paths: offlinePaths)
         await #expect(throws: RunnerError.self) {
             _ = try await offlineDolphin.prepareLaunch(
-                game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, profile: nil, override: nil, credentialHandoff: nil
+                game: gcGame, installation: gcInst, displayPolicy: .desktopWindow, override: nil, credentialHandoff: nil
             )
         }
         let offlineResolver = SavePathResolver(

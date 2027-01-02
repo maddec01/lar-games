@@ -175,15 +175,6 @@ struct RuntimesView: View {
                             reinstallableID: Self.depotDownloaderID
                         )
                     )
-                    HStack(spacing: LarSpacing.standard) {
-                        LarIconTile(systemImage: "checklist")
-                        VStack(alignment: .leading, spacing: LarSpacing.hairline) {
-                            Text("Compatibility Profiles").font(.callout.weight(.semibold))
-                            Text("Ready-made launch settings for \(CompatibilityProfileStore.defaultBundledProfiles.count) games.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
                 }
             }
             if !installedEmulators.isEmpty {

@@ -771,7 +771,6 @@ struct AchievementsAndSaveVaultTests {
             game: snesGame.game,
             installation: try #require(snesGame.primaryInstallation),
             displayPolicy: .desktopWindow,
-            profile: nil,
             override: hostileOverride,
             credentialHandoff: handoff
         )

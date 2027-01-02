@@ -9,18 +9,15 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
     private let runtimeManager: RuntimeManager?
     private let paths: LarGamesPaths
     private let hostCapabilities: HostCapabilities
-    private let profileStore: CompatibilityProfileStore
 
     public init(
         runtimeManager: RuntimeManager? = nil,
         paths: LarGamesPaths = .defaultLocal(),
-        hostCapabilities: HostCapabilities = .current,
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore()
+        hostCapabilities: HostCapabilities = .current
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
         self.hostCapabilities = hostCapabilities
-        self.profileStore = profileStore
     }
 
     public func runtimeStatus() async -> RuntimeStatus {
@@ -67,7 +64,6 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -76,7 +72,6 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         }
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
 
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)
@@ -90,11 +85,10 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         runnerOwned.merge(displayPolicy.sdlEnvironment) { _, new in new }
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwned
         )
-        let args = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let args = override?.launchArgs ?? []
         let nonEmptyCustomExe = installation.customExecutablePath.flatMap { $0.isEmpty ? nil : $0 }
 
         if installation.installOwner == .steam,
@@ -103,10 +97,6 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
            let steamURL = URL(string: "steam://rungameid/\(appID)") {
             let resolvedAppForBundle: String = {
                 if let exe = installation.executablePath, !exe.isEmpty { return exe }
-                if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty,
-                   let contained = try? ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath) {
-                    return contained
-                }
                 if let firstRanked = ExecutableResolver.rankedCandidates(in: installation.installPath, variant: .macOS, gameTitle: game.title).first {
                     return firstRanked
                 }
@@ -133,8 +123,6 @@ public struct NativeMacOSRunner: GameRunner, Sendable {
         let targetPath: String
         if let explicit = nonEmptyCustomExe {
             targetPath = explicit
-        } else if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty {
-            targetPath = try ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath)
         } else if let exe = installation.executablePath, !exe.isEmpty {
             targetPath = exe
         } else {

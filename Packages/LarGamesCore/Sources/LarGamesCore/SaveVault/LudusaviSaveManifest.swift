@@ -360,7 +360,6 @@ public struct SavePathResolver: Sendable {
         for game: GameRecord,
         installation: GameInstallation?,
         override: GameOverride?,
-        profile: CompatibilityProfile? = nil,
         preferredSystemRunnerID: RunnerID? = nil
     ) async -> ResolvedSavePlan {
         var specs: [SavePathSpec] = []
@@ -521,7 +520,6 @@ public struct SavePathResolver: Sendable {
                 for: game,
                 installation: installation,
                 override: override,
-                profile: profile,
                 preferredSystemRunnerID: preferredSystemRunnerID
             ),
             let runnerSpecs = try? await runner.savePathSpecs(for: game, installation: installation, override: override) {
