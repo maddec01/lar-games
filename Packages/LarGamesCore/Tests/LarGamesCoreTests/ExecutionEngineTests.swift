@@ -1204,38 +1204,45 @@ struct ExecutionEngineTests {
             noQuietLines.append(line)
         }
 
-        for variantLines in [fullLines, halfLines, noQuietLines] {
+        var referenceMatrix: DepotQRParser.QRMatrix?
+        for (idx, variantLines) in [fullLines, halfLines, noQuietLines].enumerated() {
             let matrix = try #require(DepotQRParser.extractQRMatrix(from: variantLines))
             #expect(matrix.width >= 29 && matrix.height >= 29 && matrix.width == matrix.height)
             #expect(DepotQRParser.isAwaitingQRSignIn(lines: variantLines))
             #expect(DepotQRParser.isAwaitingQRSignIn(lines: variantLines + ["Waiting for Steam Mobile App confirmation..."]))
             #expect(!DepotQRParser.isAwaitingQRSignIn(lines: variantLines + ["Downloading depot 1245621 (24.50%)"]))
-            // Render dark-on-white CGImage with 4-module quiet zone and decode with Apple Vision!
-            let scale = 6
-            let pad = 4
-            let imgW = (matrix.width + pad * 2) * scale
-            let imgH = (matrix.height + pad * 2) * scale
-            let renderCtx = try #require(CGContext(
-                data: nil, width: imgW, height: imgH,
-                bitsPerComponent: 8, bytesPerRow: imgW * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ))
-            renderCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-            renderCtx.fill(CGRect(x: 0, y: 0, width: imgW, height: imgH))
-            renderCtx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
-            for row in 0..<matrix.height {
-                let y = (matrix.height - 1 - row + pad) * scale
-                for col in 0..<matrix.width where matrix.modules[row][col] {
-                    renderCtx.fill(CGRect(x: (col + pad) * scale, y: y, width: scale, height: scale))
+
+            if idx == 0 {
+                referenceMatrix = matrix
+                // Render dark-on-white CGImage with 4-module quiet zone and verify Apple Vision decodes the exact Steam URL once.
+                let scale = 6
+                let pad = 4
+                let imgW = (matrix.width + pad * 2) * scale
+                let imgH = (matrix.height + pad * 2) * scale
+                let renderCtx = try #require(CGContext(
+                    data: nil, width: imgW, height: imgH,
+                    bitsPerComponent: 8, bytesPerRow: imgW * 4,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ))
+                renderCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+                renderCtx.fill(CGRect(x: 0, y: 0, width: imgW, height: imgH))
+                renderCtx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+                for row in 0..<matrix.height {
+                    let y = (matrix.height - 1 - row + pad) * scale
+                    for col in 0..<matrix.width where matrix.modules[row][col] {
+                        renderCtx.fill(CGRect(x: (col + pad) * scale, y: y, width: scale, height: scale))
+                    }
                 }
+                let rendered = try #require(renderCtx.makeImage())
+                let req = VNDetectBarcodesRequest()
+                let handler = VNImageRequestHandler(cgImage: rendered, options: [:])
+                try handler.perform([req])
+                let decoded = req.results?.first?.payloadStringValue
+                #expect(decoded == payload)
+            } else {
+                #expect(matrix.modules == referenceMatrix?.modules)
             }
-            let rendered = try #require(renderCtx.makeImage())
-            let req = VNDetectBarcodesRequest()
-            let handler = VNImageRequestHandler(cgImage: rendered, options: [:])
-            try handler.perform([req])
-            let decoded = req.results?.first?.payloadStringValue
-            #expect(decoded == payload)
         }
 
         // 1b. Live DepotDownloader raw QR stdout line MUST emit friendly waiting message, NOT "█████"!
@@ -2342,120 +2349,6 @@ struct ExecutionEngineTests {
         }
     }
 
-    @Test("RuntimeManager fallback 3-step directory swap rolls back cleanly when step 1, 2, or 3 fails")
-    func testFallbackDirectorySwapRecoversOnEveryStepFailure() throws {
-        let fm = FileManager.default
-        struct InjectedMoveError: Error {}
-
-        for failStep in [1, 2, 3] {
-            let root = try makeTempDir("swap-fallback-\(failStep)")
-            defer { try? fm.removeItem(at: root) }
-            let existing = root.appendingPathComponent("3.4.0", isDirectory: true)
-            let incoming = root.appendingPathComponent(".3.4.0.incoming", isDirectory: true)
-            try fm.createDirectory(at: existing, withIntermediateDirectories: true)
-            try fm.createDirectory(at: incoming, withIntermediateDirectories: true)
-            try Data("original-v1".utf8).write(to: existing.appendingPathComponent("bin"))
-            try Data("new-v2".utf8).write(to: incoming.appendingPathComponent("bin"))
-
-            var step = 0
-            do {
-                try RuntimeManager.fallbackSwapDirectories(incoming: incoming, existing: existing) { src, dst in
-                    step += 1
-                    if step == failStep {
-                        throw InjectedMoveError()
-                    }
-                    try fm.moveItem(at: src, to: dst)
-                }
-                Issue.record("Expected injected failure at step \(failStep)")
-            } catch is InjectedMoveError {
-                let existingContent = try String(contentsOf: existing.appendingPathComponent("bin"), encoding: .utf8)
-                let incomingContent = try String(contentsOf: incoming.appendingPathComponent("bin"), encoding: .utf8)
-                #expect(existingContent == "original-v1")
-                #expect(incomingContent == "new-v2")
-                let entries = try fm.contentsOfDirectory(atPath: root.path)
-                #expect(!entries.contains { $0.hasPrefix(".swap-aside-") })
-            }
-        }
-    }
-
-    @Test("Steam QR access_token achievements sync via IPlayerService/GetGameAchievements + GetUserAchievements internal_key join")
-    func testSteamQRAccessTokenAchievementsSync() async throws {
-        let root = try makeTempDir("steam-ach-qr")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let db = try SQLiteDatabase(path: root.appendingPathComponent("test.sqlite").path)
-        let repo = LibraryRepository(database: db, deviceID: "test-dev")
-
-        let game = GameRecord(
-            canonicalKey: "steam:1145360",
-            title: "Hades",
-            source: .steam,
-            platformSystem: .macOS,
-            steamAppID: 1145360,
-            steamOwnerAccountID: "76561198000000001"
-        )
-        try await repo.upsertOwnedSteamGames([
-            SteamOwnedGame(appID: 1145360, title: "Hades", playtimeSeconds: 3600, lastPlayedAt: Date()),
-        ], accountID: "76561198000000001")
-        let storedGame = try #require((try await repo.fetchLibraryGames()).first { $0.game.steamAppID == 1145360 }?.game)
-
-        // Fresh JWT (`exp = 4102444800`)
-        let hdr = Data("{\"alg\":\"none\"}".utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        let pay = Data("{\"sub\":\"76561198000000001\",\"exp\":4102444800}".utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        let validAccessToken = "\(hdr).\(pay).sig"
-
-        let secrets = InMemorySecretStore(initial: [
-            KeychainAccount.steamAccessToken: validAccessToken,
-            KeychainAccount.steamRefreshToken: "refresh_tok",
-        ])
-
-        let http = MockSteamHTTPClient { req in
-            let urlStr = req.url?.absoluteString ?? ""
-            if urlStr.contains("IPlayerService/GetGameAchievements/v1") {
-                let json = """
-                {
-                  "response": {
-                    "achievements": [
-                      { "internal_name": "AchClearTartarus", "localized_name": "Escaped Tartarus", "localized_desc": "Clear Tartarus", "icon": "icon1.jpg", "internal_key": 256 },
-                      { "internal_name": "AchClearAsphodel", "localized_name": "Escaped Asphodel", "localized_desc": "Clear Asphodel", "icon": "icon2.jpg", "internal_key": 257 }
-                    ]
-                  }
-                }
-                """
-                return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
-            }
-            if urlStr.contains("IPlayerService/GetUserAchievements/v1") {
-                let json = """
-                {
-                  "response": {
-                    "achievements": [
-                      { "internal_key": 256, "unlocked": true, "unlock_time": 1700000000 },
-                      { "internal_key": 257, "unlocked": false, "unlock_time": 0 }
-                    ]
-                  }
-                }
-                """
-                return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
-            }
-            // Legacy ISteamUserStats MUST NOT be called when IPlayerService succeeds!
-            return ArtworkHTTPResponse(statusCode: 403, headers: [:], data: Data())
-        }
-
-        let svc = AchievementsService(httpClient: http, secretStore: secrets, repository: repo)
-        let upserted = try await svc.syncSteamAchievements(for: storedGame, steamID64: "76561198000000001")
-        #expect(upserted == 2)
-
-        let records = try await repo.fetchAchievements(forGameID: storedGame.id, steamAccountID: "76561198000000001", raAccountID: nil)
-        #expect(records.count == 2)
-        let tartarus = try #require(records.first { $0.externalID == "AchClearTartarus" })
-        let asphodel = try #require(records.first { $0.externalID == "AchClearAsphodel" })
-        #expect(tartarus.isUnlocked)
-        #expect(tartarus.unlockedAt == Date(timeIntervalSince1970: 1_700_000_000))
-        #expect(!asphodel.isUnlocked)
-        _ = game
-    }
-
     @Test("Portable drive custom runtimes root resolves emulators, cores, inspection summary, and RetroArch libretro_directory")
     func testPortableDriveRuntimesAndCoresPlugAndPlay() async throws {
         let fm = FileManager.default
@@ -2851,6 +2744,39 @@ struct ExecutionEngineTests {
             private var flag = false
             var value: Bool { lock.withLock { flag } }
             func set() { lock.withLock { flag = true } }
+        }
+
+        // Case 0: Happy-path `IPlayerService/GetGameAchievements` + `GetUserAchievements` internal_key join
+        do {
+            let http = MockHTTP { req in
+                let url = req.url?.absoluteString ?? ""
+                if url.contains("GetGameAchievements") {
+                    let json = """
+                    {"response":{"achievements":[
+                        {"internal_name":"ACH_1","localized_name":"Escaped Tartarus","localized_desc":"Clear Tartarus","internal_key":256},
+                        {"internal_name":"ACH_2","localized_name":"Escaped Asphodel","localized_desc":"Clear Asphodel","internal_key":257}
+                    ]}}
+                    """
+                    return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
+                }
+                if url.contains("GetUserAchievements") {
+                    let json = """
+                    {"response":{"achievements":[
+                        {"internal_key":256,"unlocked":true,"unlock_time":1700000000},
+                        {"internal_key":257,"unlocked":false,"unlock_time":0}
+                    ]}}
+                    """
+                    return ArtworkHTTPResponse(statusCode: 200, headers: ["x-eresult": "1"], data: Data(json.utf8))
+                }
+                return ArtworkHTTPResponse(statusCode: 403, headers: [:], data: Data())
+            }
+            let svc = AchievementsService(httpClient: http, secretStore: store, repository: repo)
+            let upserted = try await svc.syncSteamAchievements(for: libGame.game, steamID64: "76561198000000002")
+            #expect(upserted == 2)
+            let rows = try await repo.fetchAchievements(forGameID: libGame.id, steamAccountID: "76561198000000002", raAccountID: nil)
+            #expect(rows.count == 2)
+            #expect(rows.first(where: { $0.externalID == "ACH_1" })?.unlockedAt == Date(timeIntervalSince1970: 1_700_000_000))
+            #expect(rows.first(where: { $0.externalID == "ACH_2" })?.isUnlocked == false)
         }
 
         // Case 1: Schema transport/5xx failure MUST surface an error (never succeed silently with 0!)

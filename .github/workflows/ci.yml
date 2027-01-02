@@ -38,24 +38,42 @@ jobs:
             - name: Release secrets wizard tests
               run: bash scripts/release-secrets.test.sh
 
-    macos:
-        name: macOS build and tests
+    core-tests:
+        name: macOS core tests
         runs-on: macos-26
-        timeout-minutes: 35
+        timeout-minutes: 15
         steps:
-            - name: Set git's default branch
-              run: git config --global init.defaultBranch main
-
             - name: Check out repository
               uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
               with:
                   persist-credentials: false
 
             - name: Core unit tests
-              run: swift test --package-path Packages/LarGamesCore --no-parallel
+              run: swift test --package-path Packages/LarGamesCore --no-parallel --disable-index-store
+
+    macos-build:
+        name: macOS arm64 build
+        runs-on: macos-26
+        timeout-minutes: 20
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+              with:
+                  persist-credentials: false
+
+            - name: Cache Sparkle package
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ${{ runner.temp }}/SourcePackages
+                  key: sparkle-source-packages-${{ runner.os }}-${{ hashFiles('LarGames.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
             - name: Build arm64 unsigned app
-              run: bash scripts/build-release.sh --unsigned --version 0.1.0-nightly.20260101.1 --output-dir release-assets
+              run: |
+                  bash scripts/build-release.sh \
+                    --unsigned \
+                    --version 0.1.0-nightly.20260101.1 \
+                    --output-dir release-assets \
+                    --cloned-source-packages-dir "$RUNNER_TEMP/SourcePackages"
 
             - name: Verify app bundle contents
               run: |
@@ -70,7 +88,7 @@ jobs:
 
     tests:
         name: Tests
-        needs: [scripts, macos]
+        needs: [scripts, core-tests, macos-build]
         if: ${{ always() }}
         runs-on: ubuntu-latest
         timeout-minutes: 5
