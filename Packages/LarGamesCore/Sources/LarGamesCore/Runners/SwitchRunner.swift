@@ -7,16 +7,13 @@ public struct SwitchRunner: GameRunner, Sendable {
     public let supportedSystems: Set<PlatformSystem> = [.nintendoSwitch, .nintendoSwitch2]
 
     private let runtimeManager: RuntimeManager
-    private let profileStore: CompatibilityProfileStore
     private let windowControlProvider: @Sendable () async -> Bool
 
     public init(
         runtimeManager: RuntimeManager,
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.runtimeManager = runtimeManager
-        self.profileStore = profileStore
         self.windowControlProvider = windowControlProvider
     }
 
@@ -38,7 +35,6 @@ public struct SwitchRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -59,10 +55,8 @@ public struct SwitchRunner: GameRunner, Sendable {
             throw RunnerError.runtimeUnavailable("MacGlantine appears to be incomplete. Reinstall it in Runtimes & Updates.")
         }
 
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
@@ -79,7 +73,7 @@ public struct SwitchRunner: GameRunner, Sendable {
             }
             arguments.append(romURL.path)
         }
-        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        arguments.append(contentsOf: override?.launchArgs ?? [])
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)

@@ -270,7 +270,6 @@ public struct RetroArchRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let paths: LarGamesPaths
-    private let profileStore: CompatibilityProfileStore
     private let explicitUserConfigDirectory: URL?
     private let screenMetricsProvider: @Sendable () async -> DisplayScreenMetrics
     private let windowControlProvider: @Sendable () async -> Bool
@@ -279,14 +278,12 @@ public struct RetroArchRunner: GameRunner, Sendable {
     public init(
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         userConfigDirectory: URL? = nil,
         screenMetricsProvider: @escaping @Sendable () async -> DisplayScreenMetrics = { .defaultMacDisplay },
         windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
-        self.profileStore = profileStore
         self.explicitUserConfigDirectory = userConfigDirectory
         self.screenMetricsProvider = screenMetricsProvider
         self.windowControlProvider = windowControlProvider
@@ -362,7 +359,6 @@ public struct RetroArchRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -412,13 +408,11 @@ public struct RetroArchRunner: GameRunner, Sendable {
         }
 
         let sessionID = UUID().uuidString.lowercased()
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: ["LAR_SESSION_ID": sessionID]
         )
-        let rawExtraArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let rawExtraArgs = override?.launchArgs ?? []
         let extraArgs = Self.stripUnsafeConfigArgs(rawExtraArgs)
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)

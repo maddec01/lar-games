@@ -8,20 +8,17 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let paths: LarGamesPaths
-    private let profileStore: CompatibilityProfileStore
     private let steamClientInstallPath: String
     private let configurator = WindowsProtonConfigurator()
 
     public init(
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         steamClientInstallPath: String = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Steam").path
     ) {
         self.runtimeManager = runtimeManager
         self.paths = paths
-        self.profileStore = profileStore
         self.steamClientInstallPath = steamClientInstallPath
     }
 
@@ -58,7 +55,6 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -86,13 +82,9 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
             throw RunnerError.runtimeUnavailable("The Windows runtime is incomplete. Reinstall Protium.")
         }
 
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
-
         let targetExePath: String
         if let custom = installation.customExecutablePath, !custom.isEmpty {
             targetExePath = custom
-        } else if let profileTarget = effectiveProfile?.launchTarget, !profileTarget.isEmpty {
-            targetExePath = try ExecutableResolver.resolveContainedProfileTarget(profileTarget, inside: installation.installPath)
         } else if let scanned = installation.executablePath, !scanned.isEmpty {
             targetExePath = scanned
         } else {
@@ -160,12 +152,11 @@ public struct WindowsProtonRunner: GameRunner, Sendable {
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
             runnerDefaults: runnerDefaults,
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwnedLast
         )
 
-        let gameArgs = (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? [])
+        let gameArgs = override?.launchArgs ?? []
         let arguments = [targetExePath] + gameArgs
 
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)

@@ -12,7 +12,6 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
 
     private let runtimeManager: RuntimeManager
     private let paths: LarGamesPaths
-    private let profileStore: CompatibilityProfileStore
     private let homeDirectory: URL
     private let windowControlProvider: @Sendable () async -> Bool
 
@@ -20,14 +19,12 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
         suggestion: EmulatorSuggestion,
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths = .defaultLocal(),
-        profileStore: CompatibilityProfileStore = CompatibilityProfileStore(),
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         windowControlProvider: @escaping @Sendable () async -> Bool = { false }
     ) {
         self.suggestion = suggestion
         self.runtimeManager = runtimeManager
         self.paths = paths
-        self.profileStore = profileStore
         self.homeDirectory = homeDirectory
         self.windowControlProvider = windowControlProvider
     }
@@ -74,7 +71,6 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
         game: GameRecord,
         installation: GameInstallation,
         displayPolicy: DisplayPolicy,
-        profile: CompatibilityProfile?,
         override: GameOverride?,
         credentialHandoff: RunnerCredentialHandoff?
     ) async throws -> LaunchPlan {
@@ -125,13 +121,11 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
             launchCfg = RuntimeLaunchConfiguration()
         }
 
-        let effectiveProfile = profile ?? profileStore.mergedProfile(for: game)
         let sessionID = UUID().uuidString.lowercased()
         var runnerOwned: [String: String] = ["LAR_SESSION_ID": sessionID]
         runnerOwned.merge(launchCfg.environment) { _, new in new }
 
         let env = try EnvironmentAllowlist.mergeEnvironment(
-            bundledProfileEnv: effectiveProfile?.envVars ?? [:],
             overrideEnv: override?.envVars ?? [:],
             runnerOwnedLast: runnerOwned
         )
@@ -148,7 +142,7 @@ public struct StandaloneEmulatorRunner: GameRunner, Sendable {
         case let .flagged(flag):
             arguments.append(contentsOf: [flag, romURL.path])
         }
-        arguments.append(contentsOf: (effectiveProfile?.launchArgs ?? []) + (override?.launchArgs ?? []))
+        arguments.append(contentsOf: override?.launchArgs ?? [])
 
         let resolvedDisplay = DisplayPolicyEngine.resolve(requested: displayPolicy, runnerID: id)
         let saveSpecs = try await savePathSpecs(for: game, installation: installation, override: override)

@@ -182,7 +182,6 @@ final class AppState {
     private let secretStore: any SecretStore
     private let steamCredentialCoordinator: SteamCredentialCoordinator
     private let workspaceBridge: any WorkspaceSessionBridge
-    private let profileStore: CompatibilityProfileStore
     private var repository: LibraryRepository?
     private var scanner: LibraryScannerCoordinator?
     private var artworkManager: ArtworkManager?
@@ -359,7 +358,6 @@ final class AppState {
         game: LibraryGame,
         installation: GameInstallation,
         runner: any GameRunner,
-        mergedProfile: CompatibilityProfile?,
         steps: [LaunchPreparationStep]
     )?
     private var detailArtworkHydratedGameIDs: Set<String> = []
@@ -544,7 +542,6 @@ final class AppState {
         self.secretStore = resolvedSecretStore
         self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: resolvedSecretStore)
         self.workspaceBridge = WorkspaceSessionBridgeImpl()
-        self.profileStore = CompatibilityProfileStore(userOverridesURL: resolvedPaths.compatibilityOverridesURL)
         self.steamClient = SteamWebAPIClient()
         let savedPolicy = UserDefaults.standard.string(forKey: Self.displayPolicyKey)
             .flatMap(DisplayPolicy.init(rawValue:)) ?? .fullscreenWithMenuBar
@@ -632,7 +629,6 @@ final class AppState {
             runtimeManager: rtManager,
             paths: resolvedPaths,
             hostCapabilities: hostCapabilities,
-            profileStore: profileStore,
             presentationSettings: presentationSettings
         )
         self.runnerRegistry = registry
@@ -721,7 +717,6 @@ final class AppState {
         self.secretStore = memStore
         self.steamCredentialCoordinator = SteamCredentialCoordinator(secretStore: memStore)
         self.workspaceBridge = HeadlessWorkspaceBridge()
-        self.profileStore = CompatibilityProfileStore()
         self.steamClient = SteamWebAPIClient()
         self.repository = nil
         self.scanner = nil
@@ -1554,9 +1549,6 @@ final class AppState {
             case .rom: break
             }
         }
-        if let profileRunner = profileStore.mergedProfile(for: game.game)?.runnerID {
-            return profileRunner
-        }
         return resolvedRunnerID(for: game.game.platformSystem)
     }
 
@@ -1606,25 +1598,14 @@ final class AppState {
         game.override?.displayPolicy ?? defaultDisplayPolicy(for: game)
     }
 
-    /// How a game opens without a choice of its own: as its compatibility profile recommends, or as Settings says.
+    /// How a game opens without a choice of its own.
     func defaultDisplayPolicy(for game: LibraryGame) -> DisplayPolicy {
-        profileStore.mergedProfile(for: game.game)?.displayPolicy ?? globalDisplayPolicy
+        globalDisplayPolicy
     }
 
-    /// Selects the active installation honoring per-game override, game preference, and compatibility profile `preferredBuild`.
+    /// Selects the active installation honoring per-game override and game preference.
     func preferredInstallation(for libraryGame: LibraryGame) -> GameInstallation? {
-        guard libraryGame.installations.count > 1 else {
-            return libraryGame.primaryInstallation
-        }
-        if libraryGame.override?.preferredBuild != nil || libraryGame.game.preferredBuild != .auto {
-            return libraryGame.primaryInstallation
-        }
-        if let profilePref = profileStore.mergedProfile(for: libraryGame.game)?.preferredBuild,
-           profilePref != .auto,
-           let match = libraryGame.installation(for: profilePref) {
-            return match
-        }
-        return libraryGame.primaryInstallation
+        libraryGame.primaryInstallation
     }
 
     func resolvedDisplayPolicy(for game: LibraryGame) -> ResolvedDisplayPolicy {
@@ -1891,14 +1872,12 @@ final class AppState {
             }
         }
 
-        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         let preferredSystemRunner = preferredEmulatorBySystem[libraryGame.game.platformSystem]
             ?? (libraryGame.game.platformSystem.isEmulated ? resolvedRunnerID(for: libraryGame.game.platformSystem) : nil)
         guard let runner = runnerRegistry.resolveRunner(
             for: libraryGame.game,
             installation: installation,
             override: libraryGame.override,
-            profile: mergedProfile,
             preferredSystemRunnerID: preferredSystemRunner
         ) else {
             return "No compatible runner found for \(libraryGame.game.platformSystem.displayName)."
@@ -1929,7 +1908,6 @@ final class AppState {
                     game: libraryGame,
                     installation: installation,
                     runner: runner,
-                    mergedProfile: mergedProfile,
                     steps: steps,
                     availableEmulators: emulatorOptions,
                     startImmediately: startImmediately
@@ -1942,7 +1920,6 @@ final class AppState {
             libraryGame: libraryGame,
             installation: installation,
             runner: runner,
-            mergedProfile: mergedProfile,
             sessionMonitor: sessionMonitor
         )
         switch result {
@@ -2022,7 +1999,6 @@ final class AppState {
         game: LibraryGame,
         installation: GameInstallation,
         runner: any GameRunner,
-        mergedProfile: CompatibilityProfile?,
         steps: [LaunchPreparationStep],
         availableEmulators: [ConsoleEmulatorOption] = [],
         startImmediately: Bool
@@ -2030,7 +2006,7 @@ final class AppState {
         activeLaunchPreparationTask?.cancel()
         activeLaunchPreparationInstallKeys.removeAll()
         let prepID = UUID()
-        pendingLaunchPrepExecution = (prepID, game, installation, runner, mergedProfile, steps)
+        pendingLaunchPrepExecution = (prepID, game, installation, runner, steps)
         activeLaunchPreparation = GameLaunchPreparation(
             id: prepID,
             game: game,
@@ -2089,7 +2065,6 @@ final class AppState {
                 pending.game,
                 pending.installation,
                 newRunner,
-                pending.mergedProfile,
                 steps
             )
         }
@@ -2114,7 +2089,6 @@ final class AppState {
         let game = pending.game
         let installation = pending.installation
         let runner = pending.runner
-        let mergedProfile = pending.mergedProfile
         let steps = pending.steps
 
         activeLaunchPreparationTask = Task { @MainActor [weak self] in
@@ -2225,7 +2199,6 @@ final class AppState {
                         libraryGame: game,
                         installation: installation,
                         runner: runner,
-                        mergedProfile: mergedProfile,
                         sessionMonitor: sessionMonitor
                     )
                     self.launchingGameIDs.remove(game.id)
@@ -2309,7 +2282,6 @@ final class AppState {
         libraryGame: LibraryGame,
         installation: GameInstallation,
         runner: any GameRunner,
-        mergedProfile: CompatibilityProfile?,
         sessionMonitor: ProcessSessionMonitor
     ) async -> LaunchExecutionResult {
         if Task.isCancelled { return .cancelled }
@@ -2369,7 +2341,6 @@ final class AppState {
                 game: libraryGame.game,
                 installation: installation,
                 displayPolicy: requestedPolicy,
-                profile: mergedProfile,
                 override: libraryGame.override,
                 credentialHandoff: credentialHandoff
             )
@@ -2438,14 +2409,12 @@ final class AppState {
         runtimeManager: RuntimeManager,
         paths: LarGamesPaths,
         hostCapabilities: HostCapabilities,
-        profileStore: CompatibilityProfileStore,
         presentationSettings: PresentationSettings
     ) -> RunnerRegistry {
         RunnerRegistry(
             runtimeManager: runtimeManager,
             paths: paths,
             hostCapabilities: hostCapabilities,
-            profileStore: profileStore,
             screenMetricsProvider: {
                 await MainActor.run {
                     WorkspaceSessionBridgeImpl.currentMainScreenMetrics()
@@ -2536,10 +2505,8 @@ final class AppState {
             }
         }
 
-        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         let preferred = libraryGame.override?.preferredBuild
             ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
-            ?? mergedProfile?.preferredBuild
             ?? .auto
 
         let defaultBuild: BuildVariant = {
@@ -2675,10 +2642,8 @@ final class AppState {
         }
         if Task.isCancelled { return .cancelled }
 
-        let mergedProfile = profileStore.mergedProfile(for: libraryGame.game)
         let preferred = libraryGame.override?.preferredBuild
             ?? (libraryGame.game.preferredBuild != .auto ? libraryGame.game.preferredBuild : nil)
-            ?? mergedProfile?.preferredBuild
             ?? .auto
 
         let targetVariant: BuildVariant
@@ -3561,7 +3526,6 @@ final class AppState {
                 runtimeManager: runtimeManager,
                 paths: newPaths,
                 hostCapabilities: hostCapabilities,
-                profileStore: profileStore,
                 presentationSettings: presentationSettings
             )
             self.runnerRegistry = registry
@@ -4146,14 +4110,12 @@ final class AppState {
             return ResolvedSavePlan(gameID: libraryGame.id, specs: [])
         }
         let inst = preferredInstallation(for: libraryGame)
-        let profile = profileStore.mergedProfile(for: libraryGame.game)
         let preferredSystemRunner = preferredEmulatorBySystem[libraryGame.game.platformSystem]
             ?? (libraryGame.game.platformSystem.isEmulated ? resolvedRunnerID(for: libraryGame.game.platformSystem) : nil)
         return await savePathResolver.resolve(
             for: libraryGame.game,
             installation: inst,
             override: libraryGame.override,
-            profile: profile,
             preferredSystemRunnerID: preferredSystemRunner
         )
     }

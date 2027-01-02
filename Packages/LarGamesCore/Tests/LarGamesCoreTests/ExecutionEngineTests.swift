@@ -124,7 +124,7 @@ struct ExecutionEngineTests {
         #expect(!EnvironmentAllowlist.isValidWineDLLOverrides("..=n"))
         #expect(!EnvironmentAllowlist.isValidWineDLLOverrides("=n"))
 
-        // Precedence: Sanitized Host Baseline < Runner Defaults < Bundled < User < Override < Runner-Owned Last
+        // Precedence: Sanitized Host Baseline < Runner Defaults < Override < Runner-Owned Last
         let fakeHost: [String: String] = [
             "HOME": "/Users/testuser",
             "TMPDIR": "/tmp/test-tmp",
@@ -137,9 +137,7 @@ struct ExecutionEngineTests {
         let merged = try EnvironmentAllowlist.mergeEnvironment(
             hostEnvironment: fakeHost,
             runnerDefaults: ["WINEMSYNC": "0", "WINEDEBUG": "-all"],
-            bundledProfileEnv: ["WINEMSYNC": "1", "VKD3D_FEATURE_LEVEL": "12_0"],
-            userProfileEnv: ["VKD3D_FEATURE_LEVEL": "12_1"],
-            overrideEnv: ["WINEDLLOVERRIDES": "d3d11=n,b", "MTL_HUD_ENABLED": "1"],
+            overrideEnv: ["WINEMSYNC": "1", "VKD3D_FEATURE_LEVEL": "12_1", "WINEDLLOVERRIDES": "d3d11=n,b", "MTL_HUD_ENABLED": "1"],
             runnerOwnedLast: ["WINEPREFIX": "/isolated/prefix", "WINELOADER": "/signed/wine", "LAR_SESSION_ID": "sess-1"]
         )
         #expect(merged["HOME"] == "/Users/testuser")
@@ -631,14 +629,6 @@ struct ExecutionEngineTests {
         #expect(ranked.count == 2)
         #expect(ranked.first?.hasSuffix("eldenring.exe") == true)
 
-        // Profile target escape rejected
-        #expect(throws: RunnerError.self) {
-            try ExecutableResolver.resolveContainedProfileTarget("../../etc/passwd", inside: gameDir.path)
-        }
-        #expect(throws: RunnerError.self) {
-            try ExecutableResolver.resolveContainedProfileTarget("/bin/sh", inside: gameDir.path)
-        }
-
         // NativeMacOSRunner routes install_owner == .steam to steam://rungameid/<appId>
         let nativeRunner = NativeMacOSRunner(hostCapabilities: HostCapabilities(macOSMajorVersion: 27, macOSMinorVersion: 0, isAppleSilicon: true))
         let steamGame = GameRecord(
@@ -658,7 +648,6 @@ struct ExecutionEngineTests {
             game: steamGame,
             installation: steamInstall,
             displayPolicy: .desktopWindow,
-            profile: nil,
             override: nil,
             credentialHandoff: nil
         )
@@ -1002,27 +991,16 @@ struct ExecutionEngineTests {
         #expect(perms == 0o700)
     }
 
-    // MARK: 9. Live WineServer Restart Reattachment, Nested BundleID, Emulator Flags & Resilient Profiles
+    // MARK: 9. Live WineServer Restart Reattachment, Nested BundleID, Emulator Flags & Per-Game Overrides
 
-    @Test("Startup reattaches live wineserver on dead launcher PID, resolves nested bundleID, and merges user overrides into emulator runners")
-    func testWineServerReattachmentAndProfileLayering() async throws {
+    @Test("Startup reattaches live wineserver on dead launcher PID, resolves nested bundleID, and merges per-game overrides into emulator runners")
+    func testWineServerReattachmentAndOverrideLayering() async throws {
         let root = try makeTempDir("ws-reattach")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = LarGamesPaths(applicationSupportRoot: root)
 
-        // 1. Resilient user compatibility-overrides.json (omitting optional launchArgs/envVars) merges into PPSSPP & Dolphin!
-        try FileManager.default.createDirectory(at: paths.compatibilityOverridesURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let userOverridesJSON = """
-        [
-          {"id":"user-psp-1","canonicalKey":"rom:psp:hash1","title":"Crisis Core","envVars":{"MTL_HUD_ENABLED":"1"}}
-        ]
-        """
-        try Data(userOverridesJSON.utf8).write(to: paths.compatibilityOverridesURL)
-        let profileStore = CompatibilityProfileStore(userOverridesURL: paths.compatibilityOverridesURL)
         let pspGame = GameRecord(canonicalKey: "rom:psp:hash1", title: "Crisis Core", source: .rom, platformSystem: .psp)
-        let merged = try #require(profileStore.mergedProfile(for: pspGame))
-        #expect(merged.envVars["MTL_HUD_ENABLED"] == "1")
-        #expect(merged.launchArgs.isEmpty)
+        let pspOverride = GameOverride(gameID: pspGame.id, envVars: ["MTL_HUD_ENABLED": "1"])
 
         // Fake PPSSPP.app & Dolphin.app + ROMs to verify `--windowed --xres --yres`, `RenderWindow*`, and sanitized host env!
         let appsDir = root.appendingPathComponent("Apps", isDirectory: true)
@@ -1041,13 +1019,12 @@ struct ExecutionEngineTests {
 
         let rtMgr = RuntimeManager(paths: paths, applicationsDirectory: appsDir)
         let metrics = DisplayScreenMetrics(width: 1728, height: 1117, originX: 0, originY: 0, menuBarHeight: 37)
-        let ppssppRunner = PPSSPPRunner(runtimeManager: rtMgr, paths: paths, profileStore: profileStore, screenMetricsProvider: { metrics })
+        let ppssppRunner = PPSSPPRunner(runtimeManager: rtMgr, paths: paths, screenMetricsProvider: { metrics })
         let pspPlan = try await ppssppRunner.prepareLaunch(
             game: pspGame,
             installation: GameInstallation(gameID: pspGame.id, buildVariant: .rom, installOwner: .user, installPath: pspROM.path),
             displayPolicy: .fullscreenWithMenuBar,
-            profile: nil,
-            override: nil,
+            override: pspOverride,
             credentialHandoff: nil
         )
         if case let .spawnProcess(_, args, _, env) = pspPlan.action {
@@ -1070,12 +1047,11 @@ struct ExecutionEngineTests {
         }
 
         let gcGame = GameRecord(canonicalKey: "rom:gc:hash1", title: "Wind Waker", source: .rom, platformSystem: .gameCube)
-        let dolphinRunner = DolphinRunner(runtimeManager: rtMgr, profileStore: profileStore, screenMetricsProvider: { metrics })
+        let dolphinRunner = DolphinRunner(runtimeManager: rtMgr, screenMetricsProvider: { metrics })
         let gcPlan = try await dolphinRunner.prepareLaunch(
             game: gcGame,
             installation: GameInstallation(gameID: gcGame.id, buildVariant: .rom, installOwner: .user, installPath: gcROM.path),
             displayPolicy: .fullscreenWithMenuBar,
-            profile: nil,
             override: nil,
             credentialHandoff: nil
         )
@@ -1113,7 +1089,6 @@ struct ExecutionEngineTests {
                 executablePath: nestedBin.path
             ),
             displayPolicy: .desktopWindow,
-            profile: nil,
             override: nil,
             credentialHandoff: nil
         )
@@ -1403,7 +1378,6 @@ struct ExecutionEngineTests {
                 game: snesGame,
                 installation: snesInst,
                 displayPolicy: .desktopWindow,
-                profile: nil,
                 override: badOverride,
                 credentialHandoff: RunnerCredentialHandoff(retroAchievementsUsername: "u", retroAchievementsToken: "secret-token")
             )
@@ -1412,39 +1386,8 @@ struct ExecutionEngineTests {
         #expect(runTmpContents.isEmpty)
     }
 
-    @Test("All bundled CompatibilityProfiles and LudusaviManifestEntries are unique, valid, and strictly allowlisted")
-    func testBundledCompatibilityProfilesAndLudusaviManifests() throws {
-        let profiles = CompatibilityProfileStore.defaultBundledProfiles
-        #expect(profiles.count >= 20)
-
-        var seenProfileIDs: Set<String> = []
-        var seenCanonicalKeys: Set<String> = []
-        var seenProfileAppIDs: Set<Int> = []
-        for profile in profiles {
-            #expect(!profile.id.isEmpty)
-            #expect(!profile.title.isEmpty)
-            #expect(seenProfileIDs.insert(profile.id).inserted)
-            if let key = profile.canonicalKey {
-                #expect(seenCanonicalKeys.insert(key).inserted)
-            }
-            if let appID = profile.steamAppID {
-                #expect(appID > 0)
-                #expect(seenProfileAppIDs.insert(appID).inserted)
-                if let key = profile.canonicalKey {
-                    #expect(key == "steam:\(appID)")
-                }
-            }
-            if profile.preferredBuild == .macOS {
-                #expect(profile.runnerID == .nativeMacOS)
-            } else if profile.preferredBuild == .windows {
-                #expect(profile.runnerID == .windowsProton)
-            }
-            for (k, v) in profile.envVars {
-                try EnvironmentAllowlist.validate(key: k, value: v)
-                #expect(!EnvironmentAllowlist.runnerOwnedKeys.contains(k))
-            }
-        }
-
+    @Test("All bundled LudusaviManifestEntries are unique and valid")
+    func testBundledLudusaviManifests() throws {
         let manifests = LudusaviManifestStore.curatedEntries
         #expect(manifests.count >= 20)
 
@@ -1678,7 +1621,6 @@ struct ExecutionEngineTests {
             game: switchGame,
             installation: GameInstallation(gameID: switchGame.id, buildVariant: .rom, installOwner: .user, installPath: romURL.path),
             displayPolicy: .couchFullscreen,
-            profile: nil,
             override: nil,
             credentialHandoff: nil
         )
@@ -2476,7 +2418,7 @@ struct ExecutionEngineTests {
         let inst = GameInstallation(gameID: game.id, buildVariant: .rom, installOwner: .user, installPath: romURL.path)
         let strictRunner = RetroArchRunner(runtimeManager: strictRtMgr, paths: secondMacPaths, userConfigDirectory: secondMacSupport.appendingPathComponent("EmptyRA"))
         do {
-            _ = try await strictRunner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, profile: nil, override: nil, credentialHandoff: nil)
+            _ = try await strictRunner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, override: nil, credentialHandoff: nil)
             Issue.record("Expected unsigned/tampered portable RetroArch to be rejected by verifyManagedEmulatorIntegrity")
         } catch let RunnerError.runtimeUnavailable(reason) {
             #expect(reason.contains("signature") || reason.contains("verification"))
@@ -2496,7 +2438,7 @@ struct ExecutionEngineTests {
         #expect(resolvedCore?.path == portablePaths.retroArchCoresDirectory.appendingPathComponent("mgba_libretro.dylib").path)
 
         let runner = RetroArchRunner(runtimeManager: secondMacRtMgr, paths: secondMacPaths, userConfigDirectory: secondMacSupport.appendingPathComponent("EmptyRA"))
-        let plan = try await runner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, profile: nil, override: nil, credentialHandoff: nil)
+        let plan = try await runner.prepareLaunch(game: game, installation: inst, displayPolicy: .fullscreenWithMenuBar, override: nil, credentialHandoff: nil)
         if case let .spawnProcess(_, args, _, _) = plan.action {
             #expect(args.contains(portablePaths.retroArchCoresDirectory.appendingPathComponent("mgba_libretro.dylib").path))
             if let cfgIdx = args.firstIndex(of: "--config"), cfgIdx + 1 < args.count {
@@ -3027,7 +2969,6 @@ struct ExecutionEngineTests {
             game: wiiUGame,
             installation: GameInstallation(gameID: wiiUGame.id, buildVariant: .rom, installOwner: .user, installPath: romURL.path),
             displayPolicy: .couchFullscreen,
-            profile: nil,
             override: nil,
             credentialHandoff: nil
         )

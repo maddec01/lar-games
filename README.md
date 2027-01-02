@@ -49,13 +49,13 @@ Lar Games discovers local Steam libraries strictly read-only (`libraryfolders.vd
 
 At launch, Steamworks DRM and achievements bridge cleanly to standard unmodified macOS Steam (`steam://` for native Steamworks titles, `lsteamclient` IPC for Windows titles) — never by patching macOS Steam's `config.vdf`, reverse-engineering its AppInfo cache, or installing background launch guards.
 
-### 3. Runner protocol and allowlisted compatibility profiles
+### 3. Runner protocol and per-game overrides
 Every platform backend implements the same `GameRunner` contract:
 - `install()` — fetch depots or prepare the runtime/core.
 - `prepareLaunch()` — deterministically build launch flags, allowlisted environment variables, display policy overrides, and exit tracking strategy.
 - `savePathSpecs()` — declare logical save roots watched by the Save Vault.
 
-Per-game fixes (Metal/DXMT/`MTLD3D_CONFIG` tuning, frame caps, emulator core mappings) live in a plain, community-maintained JSON compatibility database with strict environment allowlisting so fixing a game never requires shipping a new app build.
+Games run out of the box with sensible runner defaults, and power users can customize launch arguments, allowlisted environment variables, runner selection, or save paths per game in **Game Options**.
 
 ### 4. Display policy engine
 Before launching any game, Lar Games translates your chosen display mode (**Desktop Window**, **Fullscreen + Menu Bar**, **Couch Fullscreen**, or **Entire Screen**) into the exact launch flags, temporary emulator config overrides, and Wine/Metal settings supported by that runner — and transparently shows when a runner uses an approximate fallback. Individual games can override the global policy in **Per-Game Overrides**.
@@ -67,7 +67,7 @@ An event-driven session monitor (`NSWorkspace`, `DispatchSource`, and `wineserve
 
 Lar Games follows the same principle as the rest of [Lar](https://lar.works): **software that stays home.**
 
-- Your SQLite library database, playtime history, compatibility overrides, and save snapshots stay on your Mac (only immutable Save Vault blobs and manifests are written to an optional iCloud Drive or custom sync folder).
+- Your SQLite library database, playtime history, per-game options, and save snapshots stay on your Mac (only immutable Save Vault blobs and manifests are written to an optional iCloud Drive or custom sync folder).
 - Steam Web API and RetroAchievements credentials are stored in the macOS Keychain (RetroAchievements passwords are exchanged once for a session token and discarded). When launching RetroArch with RetroAchievements enabled, `cheevos_username` and `cheevos_token` are passed via an isolated ephemeral `0600` `--config` file with `config_save_on_exit = "false"` that is deleted immediately on exit — leaving your real `retroarch.cfg` untouched even on manual save.
 - Network requests go only to GitHub Releases for configurable Sparkle 2 app updates (enabled by default in signed builds, toggleable in Settings) and the services you connect (Valve/Steam, RetroAchievements, artwork providers, and pinned runtime/emulator releases). There is no analytics, no tracking, and no Lar relay.
 
@@ -100,7 +100,7 @@ See [docs/SPEC.md](docs/SPEC.md) for the product specification and [docs/ARCHITE
 
 ## Contributing
 
-Lar Games is open source. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Report bugs, suggest improvements, or contribute per-game compatibility profiles in [Issues](https://github.com/maddec01/lar-games/issues).
+Lar Games is open source. See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Report bugs or suggest improvements in [Issues](https://github.com/maddec01/lar-games/issues).
 
 ## Credits and licence
 

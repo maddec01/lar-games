@@ -18,10 +18,6 @@ Note:
 - Sparkle automatic updates require a signed Release build (`SUPublicEDKey` is derived and injected during the Release workflow).
 - Native macOS games and emulators run on macOS 26+. Windows Steam games via an intact signed native ARM64 Proton + FEX + Metal runtime require macOS 27+.
 
-## Compatibility Profiles
-
-Per-game overrides and Metal/DXMT/`MTLD3D_CONFIG` profiles live in `Packages/LarGamesCore/Sources/LarGamesCore/Resources/CompatibilityProfiles.json` (and users can add local overrides without rebuilding the app). All environment variables must conform to the strict exact-key allowlist documented in `docs/ARCHITECTURE.md`.
-
 ## Commits & Pull Requests
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) with scopes `app`, `core`, `runners`, `saves`, `achievements`, `ui`, `ci`, `icon`, or `docs`. Never push directly to `main`; open a PR against `main`.

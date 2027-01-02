@@ -40,14 +40,15 @@ Settings displays interactive visual mockups illustrating each display mode on a
 - Settings → Artwork lets users enable/disable and prioritize artwork providers: zero-login local sources (Steam librarycache/custom grid, ROM sidecars, embedded ROM art, macOS `.icns`), Steam, Libretro Thumbnails, and RetroAchievements media by default, plus optional Keychain-authenticated SteamGridDB, ScreenScraper, and IGDB providers.
 - Ships clean Lar-styled minimalist monochrome/tinted vector console glyphs (no trademarked logos committed in the public repo), optional local custom console art packs, procedural fallback cover cards, and a strictly local bounded `CGImageSource`-downsampled disk + `NSCache` memory cache.
 
-## Compatibility Profiles & Game Options
-- Default experience is clutter-free: bundled JSON compatibility profiles automatically supply per-game Metal/DXMT/`MTLD3D_CONFIG` tuning, launch flags, and emulator core mappings using a strict exact-key environment allowlist (runner-owned isolation variables are always applied last and cannot be overridden).
+## Game Options
+- Default experience is clutter-free: runners supply sensible defaults (macOS build first when available, `WINEMSYNC=1` on Windows Proton/FEX, and recommended Apple Silicon emulators) with no per-game compatibility database to maintain.
 - Power users can open **Game Options** from any game's detail view to override:
   - Build variant (Native macOS vs. Windows build)
   - Runner selection
   - Display policy
-  - Custom launch arguments and allowlisted environment variables
+  - Custom launch arguments and allowlisted environment variables (strict exact-key allowlist; runner-owned isolation variables are always applied last and cannot be overridden)
   - Custom save paths (and local-only Wine prefix / executable path overrides)
+- When a game has custom launch arguments or environment variables set, **Runs With** in Game Details surfaces them with a direct **Edit…** shortcut so active overrides stay transparent.
 
 ## Security, Privacy & Safe Save Restore
 - Credentials live in macOS Data Protection Keychain (`works.lar.games`, enabled by the embedded Developer ID provisioning profile with `keychain-access-groups` — zero `SecurityAgent` password prompts across launches or Sparkle updates), falling back on unsigned local builds to an app-private AES-256-GCM encrypted vault (`~/Library/Application Support/Lar Games/Auth/vault.enc`, `0600` inside `0700`, never touching legacy Login Keychain). RetroAchievements passwords are exchanged once for `cheevos_token` and discarded. When launching RetroArch with RetroAchievements, `cheevos_username` and `cheevos_token` (never raw password) are placed in an isolated per-session `0700` directory (`RunTmp/<sessionId>/retroarch.cfg`, `0600`) with `config_save_on_exit = "false"` and `rgui_config_directory` redirected inside the session directory — recursively deleted on exit and swept on startup, leaving the user's real `retroarch.cfg` and config directories untouched even on manual Save Current Configuration or Save New Configuration.

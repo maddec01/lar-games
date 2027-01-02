@@ -359,7 +359,6 @@ struct GamePresentationTests {
                     game: game,
                     installation: GameInstallation(gameID: game.id, buildVariant: .rom, installOwner: .user, installPath: rom.path),
                     displayPolicy: policy,
-                    profile: nil,
                     override: nil,
                     credentialHandoff: nil
                 )

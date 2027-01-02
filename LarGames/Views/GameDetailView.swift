@@ -471,8 +471,35 @@ struct GameDetailView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                if !customLaunchOptionLines.isEmpty {
+                    VStack(alignment: .leading, spacing: LarSpacing.related) {
+                        LarFactRow("Custom Options") {
+                            Button("Edit…") { showingOptions = true }
+                                .controlSize(.small)
+                        }
+                        Text(customLaunchOptionLines.joined(separator: "\n"))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
+    }
+
+    private var customLaunchOptionLines: [String] {
+        guard let override = libraryGame.override else { return [] }
+        var lines: [String] = []
+        if !override.launchArgs.isEmpty {
+            lines.append(override.launchArgs.joined(separator: " "))
+        }
+        for key in override.envVars.keys.sorted() {
+            if let value = override.envVars[key] {
+                lines.append("\(key)=\(value)")
+            }
+        }
+        return lines
     }
 
     private func emulatorChoiceMenu(options: [ConsoleEmulatorOption]) -> some View {

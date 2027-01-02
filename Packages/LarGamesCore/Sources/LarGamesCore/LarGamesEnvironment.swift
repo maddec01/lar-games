@@ -69,7 +69,7 @@ public struct HostCapabilities: Sendable, Equatable {
 ///
 /// Only small machine-local state that cannot safely live on removable drives stays on this Mac
 /// under `applicationSupportRoot` (`library.sqlite`, `RestoreRecovery/`, `RunTmp/`, `SteamSession/`,
-/// `Auth/`, and `compatibility-overrides.json`).
+/// and `Auth/`).
 public struct LarGamesPaths: Sendable, Equatable {
     public let applicationSupportRoot: URL
     /// Optional user-chosen storage root folder for all portable/managed app data
@@ -245,10 +245,6 @@ public struct LarGamesPaths: Sendable, Equatable {
     /// App-private 0700 directory used as child HOME for DepotDownloader IsolatedStorage.
     public var steamSessionDirectory: URL {
         applicationSupportRoot.appendingPathComponent("SteamSession", isDirectory: true)
-    }
-
-    public var compatibilityOverridesURL: URL {
-        applicationSupportRoot.appendingPathComponent("compatibility-overrides.json", isDirectory: false)
     }
 }
 
